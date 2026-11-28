@@ -1,4 +1,5 @@
-# 每次推送到 main 自动构建，并以 beta 版本发布到 Modrinth。
+# 每次推送到 main 自动构建，并以 beta 版本发布到 Modrinth；
+# 手动触发时可选以正式 release 版本发布（同时打 git tag 并建 GitHub Release）。
 #
 # 前置配置（仓库 Settings → Secrets and variables → Actions）：
 #   secrets.MODRINTH_TOKEN     Modrinth 个人访问令牌，需要 "Create versions" 权限
@@ -8,16 +9,21 @@
 #
 # 前置库 Smile's Lib Box 不随本模组发布，构建前从它自己的仓库检出并发布到 mavenLocal。
 
-name: publish-beta
+name: publish
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release:
+        description: 以正式 release 版本发布（版本号用 gradle.properties 的基础版本）
+        type: boolean
+        default: false
 
 # 不并发发布，但也不取消进行中的一次（上传到一半被 kill 会留下半成品版本）
 concurrency:
-  group: publish-beta
+  group: publish
   cancel-in-progress: false
 
 jobs:
@@ -51,29 +57,40 @@ jobs:
         working-directory: .libbox
         run: ./gradlew :1.20.1:publishToMavenLocal
 
-      # 版本号取自 gradle.properties 的基础版本，加上 run number 与短哈希：
-      # 同一提交重复跑也不会撞号，Modrinth 不会因为版本号重复而拒绝。
-      - name: derive beta version
+      # 版本号取自 gradle.properties 的基础版本：beta 模式加 run number 与短哈希
+      # （同一提交重复跑也不会撞号），release 模式用纯基础版本。
+      - name: derive version
         id: version
         run: |
           base=$(sed -n 's/^version=//p' gradle.properties | head -1)
-          echo "value=${base}-beta.${GITHUB_RUN_NUMBER}+$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+          if [ "${{ inputs.release }}" = "true" ]; then
+            echo "value=${base}" >> "$GITHUB_OUTPUT"
+            echo "type=release" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${base}-beta.${GITHUB_RUN_NUMBER}+$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+            echo "type=beta" >> "$GITHUB_OUTPUT"
+          fi
       - name: build
         run: ./gradlew build -Pversion="${{ steps.version.outputs.value }}"
 
       - name: write changelog
         run: |
-          {
-            echo "自动构建的 beta 版本，对应提交 \`${GITHUB_SHA::7}\`。"
-            echo
-            if [ -n "${{ github.event.before }}" ] && git rev-parse --verify --quiet "${{ github.event.before }}" >/dev/null; then
-              git log --pretty='- %s（`%h`）' "${{ github.event.before }}..HEAD"
-            else
-              git log --pretty='- %s（`%h`）' -1
-            fi
-            echo
-            echo "> beta 为自动构建产物，未经过完整人工验证。客户端另装前置库 Smile's Lib Box 才有配置界面，服务端无需安装。"
-          } > changelog.md
+          notes=".github/release-notes-v${{ steps.version.outputs.value }}.md"
+          if [ "${{ inputs.release }}" = "true" ] && [ -f "$notes" ]; then
+            cp "$notes" changelog.md
+          else
+            {
+              echo "自动构建的 beta 版本，对应提交 \`${GITHUB_SHA::7}\`。"
+              echo
+              if [ -n "${{ github.event.before }}" ] && git rev-parse --verify --quiet "${{ github.event.before }}" >/dev/null; then
+                git log --pretty='- %s（`%h`）' "${{ github.event.before }}..HEAD"
+              else
+                git log --pretty='- %s（`%h`）' -1
+              fi
+              echo
+              echo "> beta 为自动构建产物，未经过完整人工验证。客户端另装前置库 Smile's Lib Box 才有配置界面，服务端无需安装。"
+            } > changelog.md
+          fi
           cat changelog.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: publish to modrinth
@@ -85,7 +102,7 @@ jobs:
           modrinth-token: ${{ env.MODRINTH_TOKEN }}
           name: Smile's Radio ${{ steps.version.outputs.value }}
           version: ${{ steps.version.outputs.value }}
-          version-type: beta
+          version-type: ${{ steps.version.outputs.type }}
           changelog-file: changelog.md
           loaders: fabric
           game-versions: 1.20.1
@@ -99,6 +116,17 @@ jobs:
             P7dR8mSH(required)
             BncFCksV(optional)
             modmenu(optional)
+
+      - name: create github release
+        if: inputs.release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${{ steps.version.outputs.value }}"
+          gh release create "v${version}" \
+            --title "Smile's Radio v${version}" \
+            --notes-file changelog.md \
+            "build/libs/radio-smile-${version}.jar"
 
       - name: explain the skipped publish
         if: env.MODRINTH_TOKEN == '' || env.MODRINTH_PROJECT_ID == ''
