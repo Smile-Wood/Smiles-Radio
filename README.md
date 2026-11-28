@@ -112,6 +112,7 @@ sure it matches the game version.
 |---|---|
 | `ffmpeg` | Path to the ffmpeg executable. **Leave empty to use ffmpeg from `PATH`**; only set it when ffmpeg is not on `PATH` or you need a specific build (e.g. `C:\\tools\\ffmpeg\\bin\\ffmpeg.exe` or `/usr/local/bin/ffmpeg`) |
 | `targetLoudness` | Target level for **per-track loudness normalisation** (LUFS, default `-19`; set `0` to disable). When enabled the server measures every local track with ffmpeg during prewarm and stores the result under `cache/loudness/` (named by file content hash); at playback the gain is derived as "target − measured". **This lines up tracks from different masters**, which a single fixed gain cannot do (so there is no `outputGain` anymore). The default `-19` is the **measured level of an internet radio stream**: local tracks are aligned *to* internet radio, while the stream itself is passed through untouched. Attenuation only, never boosting: tracks already quieter than the target stay as they are (gain is clamped to 0~1). Changing this value takes effect immediately with no re-measurement; to re-measure a track, delete its entry under `cache/loudness/` and reload. Setting `0` plays local tracks **raw, with no processing at all** |
+| `cache_limit_mb` | Optional cap on the **total cache size** in MB. **Leave `0` (recommended)** — the budget then follows free disk space automatically (see [Cache budget and disk pressure](#cache-budget-and-disk-pressure)). A manual value can tighten it (e.g. `300`), but never exceeds 60% of free space |
 
 #### Station fields
 
@@ -147,8 +148,12 @@ config/radio-smile/
 └── cache/               generated automatically, safe to delete
     ├── manifest.json    audio hash manifest (lightweight verification)
     ├── baked/           transcoded MP3 (ffmpeg output)
+    ├── loudness/        measured loudness per track
     └── remote/          remote audio cache + .proof verification files
 ```
+
+Everything under `cache/` is derived data: delete it at any time and it is rebuilt on the
+next start. Its total size is capped automatically — see below.
 
 ---
 
@@ -231,6 +236,48 @@ If a live stream URL appears in a txt, the mod **comments that line out automati
 
 > Downloads are transcoded to MP3 automatically. Entries that are not finished stay **pending**:
 > reaching that line in the playlist **skips straight to the next track** while the download continues in the background.
+
+---
+
+## Cache budget and disk pressure
+
+Neither cache directory has a fixed size: both follow **free disk space** automatically,
+and no configuration is required.
+
+This is not a nicety. On a small VPS disk, an uncapped cache eventually fills the volume, and
+then Minecraft fails to write the world save — the only failure in this system that can cause
+real damage. Cache, by contrast, is derived data and can be rebuilt at any time, so it is
+always the first thing to give way.
+
+**Budget** — the cache may occupy up to **25% of the free space you would have after deleting
+the cache**, and nothing at all is written once less than **800 MB** remains. Of that budget,
+75% goes to `cache/baked` (transcoded output) and 25% to `cache/remote` (downloaded originals).
+
+**Quality ladder** — as free space tightens, *newly transcoded* tracks use a lower bitrate:
+
+| Free space | Bitrate | Output size vs. 128k |
+|---|---|---|
+| ≥ 3 GB | 128k | 100% |
+| 1.5 – 3 GB | 96k | ~75% |
+| 0.8 – 1.5 GB | 64k | ~50% |
+| < 0.8 GB | no new cache is written; everything already cached still plays | — |
+
+The bitrate is part of the cache filename, so **already-transcoded tracks are never touched**:
+a 128k file is not overwritten by a 64k version when space gets tight, and it is not re-encoded
+when space comes back.
+
+**Eviction** — when a directory exceeds its share, files are deleted **oldest access first**.
+"Last access" is the file's modification time, refreshed the moment a track actually starts
+playing, so frequently played tracks stay and long-unplayed ones are dropped. Anything touched
+in the last **45 minutes** is never evicted — the window has to cover the length of a single
+track, otherwise a 20-minute mix would be "overdue" halfway through and get deleted mid-stream.
+
+Two consequences worth knowing:
+
+- The first round of playback after a long gap may re-transcode a few tracks (they were evicted).
+  That costs CPU time, not data.
+- Evicting is logged (`缓存超出预算…`) with sizes, so you can see when the budget is too tight
+  for your library. Raise `cache_limit_mb`, or move `config/radio-smile/` to a larger volume.
 
 ---
 
