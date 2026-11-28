@@ -318,6 +318,19 @@ public final class RadioStationRegistry {
 		stations = java.util.Collections.unmodifiableList(valid);
 		rebuildCacheIfChanged();
 
+		// 开局把上一次运行的缓存压回当前预算。
+		// 放在 rebuildCacheIfChanged 之后：那一步可能刚好生成/校验了产物，
+		// 先让它跑完再统一算账，避免「刚转好的被当成旧文件删掉」。
+		// 这里必须绕过 enforce 的节流（force=true），否则两个目录只有第一个会被处理。
+		try {
+			AudioTranscoder.sweepCache();
+			RemoteAudioCache.sweepCache();
+		} catch (RuntimeException e) {
+			// 缓存清理失败不该拖垮配置加载——缓存是可重建的派生数据，
+			// 而配置加载失败会让所有频道消失。
+			SmileSRadio.LOGGER.warn("启动时清理缓存失败，本次跳过", e);
+		}
+
 		// 每次加载 / 重载都重置播放计时基准
 		startEpochMillis = System.currentTimeMillis();
 		SmileSRadio.LOGGER.info("电台配置已加载：{} 个频道（另有 {} 个配置无效已隐藏），计时基准 {}",
@@ -380,6 +393,7 @@ public final class RadioStationRegistry {
 			if (root.isJsonObject()) {
 				readTopLevelFfmpeg(root.getAsJsonObject());
 				readTopLevelTargetLoudness(root.getAsJsonObject());
+				readTopLevelCacheLimit(root.getAsJsonObject());
 			}
 
 			JsonArray arr = root.isJsonObject()
@@ -491,6 +505,47 @@ public final class RadioStationRegistry {
 	}
 
 	/**
+	 * 读取顶层的 {@code cache_limit_mb} 字段（缓存总上限，单位 MB）。
+	 *
+	 * <h2>为什么默认是「自动」而不是一个固定数字</h2>
+	 * 同一个模组会被装在 10&nbsp;GB 的小 VPS 和几百 GB 的独立机上，
+	 * 任何写死的数字在另一半机器上都是错的：写 2&nbsp;GB，小盘会被撑爆；
+	 * 写 256&nbsp;MB，大盘白白浪费、每天都在重转。
+	 *
+	 * <p>所以缺省交给 {@link CacheBudget} 按磁盘剩余空间推算，
+	 * 这里的字段只在服主明确想「压得更紧」或「放宽一点」时才需要填。
+	 *
+	 * <p>即使填了，也不会突破「可用空间的一定比例」这个上限——手填的数字
+	 * 不该成为把磁盘写满的许可证。
+	 */
+	private static void readTopLevelCacheLimit(JsonObject root) {
+		if (!root.has("cache_limit_mb") || root.get("cache_limit_mb").isJsonNull()) {
+			CacheBudget.setLimitMb(0);
+			SmileSRadio.LOGGER.info("缓存上限：未配置 cache_limit_mb，按磁盘剩余空间自动决定（{}）",
+					CacheBudget.describe());
+			return;
+		}
+		long raw;
+		try {
+			raw = root.get("cache_limit_mb").getAsLong();
+		} catch (Exception e) {
+			CacheBudget.setLimitMb(0);
+			SmileSRadio.LOGGER.warn("配置项 cache_limit_mb 不是整数，已改为自动决定：{}",
+					root.get("cache_limit_mb"));
+			return;
+		}
+		if (raw <= 0) {
+			CacheBudget.setLimitMb(0);
+			SmileSRadio.LOGGER.info("缓存上限：cache_limit_mb={} 视为自动，按磁盘剩余空间决定（{}）",
+					raw, CacheBudget.describe());
+			return;
+		}
+		CacheBudget.setLimitMb(raw);
+		SmileSRadio.LOGGER.info("缓存上限：配置 {} MB，实际生效 {}（{}）",
+				raw, CacheBudget.limitBytes() / 1024 / 1024, CacheBudget.describe());
+	}
+
+	/**
 	 * 读取顶层的 {@code ffmpeg} 字段并应用。
 	 *
 	 * <p>处理三种情况，且都必须有明确日志——转码失败是"猜不出来"的故障：
@@ -568,6 +623,19 @@ public final class RadioStationRegistry {
 						+ "默认值 -19 是按网络电台的实测电平定的：本地曲目对齐网络电台，"
 						+ "网络电台本身原样透传、不做任何处理。"
 						+ "只衰减不放大——比目标还轻的曲子保持原电平，不会被抬起来");
+
+		// <b>缓存总上限</b>：缺省按磁盘剩余空间自动决定（推荐）
+		root.addProperty("cache_limit_mb", 0);
+		root.addProperty("_说明_cache_limit_mb",
+				"缓存总上限（MB）。填 0 或不填 = 按磁盘剩余空间自动决定，推荐保持 0。"
+						+ "自动规则：缓存最多占用「清理缓存后的可用空间」的 25%，"
+						+ "并且磁盘余量低于 800MB 时完全停止写入缓存（只在线播放）——"
+						+ "避免把磁盘写满导致 Minecraft 写存档失败。"
+						+ "空间越紧自动降质转码：128k → 96k → 64k。"
+						+ "超出上限的部分按「最后访问时间」从旧到新删除，"
+						+ "所以常听的曲子会被保留，久放不播的会先被清掉。"
+						+ "手动填一个数值可以压得更紧（例如 300），"
+						+ "但实际生效值不会超过可用空间的 60%，填再大也不会写满磁盘");
 
 		// 配置说明：写进文件本身，服主打开就能看懂，不必回来翻文档。
 		root.addProperty("_说明_播放模式", "mode 可选值见下面的示例条目；"

@@ -31,8 +31,6 @@ import radiosmile.SmileSRadio;
 public final class AudioTranscoder {
 	/** 转码产物存放目录名（位于 cache 目录下）。 */
 	private static final String BAKED_DIR = "baked";
-	/** 输出码率。128kbps 与常见网络电台相当，音质与体积平衡。 */
-	private static final String BITRATE = "128k";
 
 	/**
 	 * 可转码的源文件扩展名——<b>这是全模组唯一的「什么算音频」白名单</b>。
@@ -145,14 +143,14 @@ public final class AudioTranscoder {
 	}
 
 	/**
-	 * 源文件对应的缓存键（文件名前段 + 内容哈希前 12 位）。
+	 * 源文件对应的缓存键前缀（{@code 文件名-内容哈希前12位}），不含码率与扩展名。
 	 *
 	 * <p>哈希用 {@link RadioStationRegistry#quickHash}（文件头 + 大小），
 	 * 与缓存校验流程<b>同一条判定链</b>——两处必须用同一个函数，
 	 * 否则会出现"校验认为没变、但缓存键已经变了"的错位：
 	 * 表现为每次启动都重新转码一遍，却始终命中不了缓存。
 	 */
-	private static String cacheKey(Path source) {
+	private static String keyStem(Path source) {
 		String name = source.getFileName().toString();
 		String base = name;
 		int dot = name.lastIndexOf('.');
@@ -163,7 +161,23 @@ public final class AudioTranscoder {
 		if (hash.isEmpty()) {
 			return null;
 		}
-		return base + "-" + hash.substring(0, 12) + ".mp3";
+		return base + "-" + hash.substring(0, 12);
+	}
+
+	/**
+	 * 源文件在指定码率下的缓存键（文件名）。
+	 *
+	 * <h2>为什么码率要进文件名</h2>
+	 * 磁盘紧张时会降质转码（见 {@link CacheBudget#bitrate()}）。如果产物都叫同一个名字，
+	 * 一次降质就会把原来 128k 的产物覆盖掉；等空间恢复、想换回高码率时，
+	 * 缓存里那份「看起来存在、其实已经是 64k」的文件会被当成命中，音质永远回不来。
+	 *
+	 * <p>把码率写进文件名后，各档位并存、互不覆盖，降质只影响<b>新增</b>的曲目，
+	 * 已缓存的高码率产物原样保留。
+	 */
+	private static String cacheKey(Path source, String quality) {
+		String stem = keyStem(source);
+		return stem == null ? null : stem + "-" + quality + ".mp3";
 	}
 
 	/**
@@ -178,22 +192,54 @@ public final class AudioTranscoder {
 		if (dir == null || source == null || !Files.isRegularFile(source)) {
 			return null;
 		}
-		String key = cacheKey(source);
-		if (key == null) {
+		String stem = keyStem(source);
+		if (stem == null) {
 			return null;
 		}
-		Path cached = READY.get(key);
-		if (cached != null && Files.isRegularFile(cached)) {
-			rememberSource(cached, source);
-			return cached;
-		}
-		Path target = dir.resolve(key);
-		if (Files.isRegularFile(target)) {
-			READY.put(key, target);
-			rememberSource(target, source);
-			return target;
+
+		// 逐档回溯：先当前码率，再更高的档位（可能是空间宽裕时转的），
+		// 最后是不带码率的旧命名（升级前转的产物）。
+		//
+		// 这个顺序保证了「升级不会触发全量重转」：旧缓存没有码率后缀，
+		// 会被最后一个候选命中；只有当曲库新增/文件变动时才真正转码。
+		// 反过来（只查当前档位）会导致升级瞬间所有非 MP3 曲目一起重转，
+		// 在磁盘已经 99% 的机器上等于自己制造一次 CPU 与 IO 风暴。
+		for (String quality : candidateQualities()) {
+			String key = quality.isEmpty() ? stem + ".mp3" : stem + "-" + quality + ".mp3";
+			Path cached = READY.get(key);
+			if (cached != null) {
+				if (Files.isRegularFile(cached)) {
+					rememberSource(cached, source);
+					return cached;
+				}
+				// 被淘汰逻辑删掉了：从索引里一并清掉，否则这张表会越积越多失效条目
+				READY.remove(key);
+			}
+			Path target = dir.resolve(key);
+			if (Files.isRegularFile(target)) {
+				READY.put(key, target);
+				rememberSource(target, source);
+				// 注意这里<b>不</b> touch：本方法在构造播放时间轴时会对全部曲目调用一遍，
+				// 在这里刷新 mtime 会让所有缓存都变成「刚刚访问过」，LRU 直接失效。
+				// 真正的访问时间由 AudioStreamManager.openTrack 在开播时刷新。
+				return target;
+			}
 		}
 		return null;
+	}
+
+	/** 查找转码产物时依次尝试的码率档位，末尾附一个空串表示旧的无后缀命名。 */
+	private static List<String> candidateQualities() {
+		String current = CacheBudget.bitrate();
+		List<String> qualities = new ArrayList<>(4);
+		qualities.add(current);
+		for (String quality : CacheBudget.ladder()) {
+			if (!quality.equals(current)) {
+				qualities.add(quality);
+			}
+		}
+		qualities.add("");
+		return qualities;
 	}
 
 	/**
@@ -211,21 +257,11 @@ public final class AudioTranscoder {
 		if (isMp3(source)) {
 			return false;
 		}
-		Path dir = bakedDir();
-		if (dir == null) {
+		if (bakedDir() == null) {
 			return false;
 		}
-		String key = cacheKey(source);
-		if (key == null) {
-			return false;
-		}
-		Path target = dir.resolve(key);
-		if (Files.isRegularFile(target)) {
-			READY.put(key, target);
-			rememberSource(target, source);
-			return false;
-		}
-		return true;
+		// 任意档位已有产物都算「不用转」——降质只影响新转的曲目，不追溯已缓存的
+		return mp3For(source) == null;
 	}
 
 	/**
@@ -257,17 +293,45 @@ public final class AudioTranscoder {
 		}
 
 		List<Path> pending = new ArrayList<>(sources);
-		SmileSRadio.LOGGER.info("转码预热：{} 个文件，后台开始", pending.size());
+		SmileSRadio.LOGGER.info("转码预热：{} 个文件，后台开始（{}）", pending.size(), CacheBudget.describe());
 
 		Thread worker = new Thread(() -> {
 			long totalStart = System.currentTimeMillis();
 			int done = 0;
+			int skipped = 0;
 			for (Path source : pending) {
-				Path target = dir.resolve(cacheKey(source));
+				// 每首转码前重新取一次码率：预热可能持续几分钟，
+				// 中途服主清出空间或写入更多文件都会改变档位。
+				//
+				// 档位必须固定在这一首的 key 与 ffmpeg 参数之间——中途再变一次，
+				// 就会出现「文件名标 96k、内容是 64k」的错位，之后永远对不上。
+				if (!CacheBudget.writable()) {
+					// 余量不足：停止预热，但已转好的照常可用。
+					// 不静默跳过——服主需要知道「有些曲目还没转」，
+					// 否则只会看到自己那几首 flac「莫名其妙放不出来」。
+					SmileSRadio.LOGGER.warn(
+							"磁盘余量不足（{}），转码预热提前停止：已完成 {}/{}，剩余 {} 个未转。"
+									+ "清理磁盘后执行 /radio reload 可继续",
+							CacheBudget.describe(), done, pending.size(), pending.size() - done - skipped);
+					break;
+				}
+
+				String quality = CacheBudget.bitrate();
+				String key = cacheKey(source, quality);
+				if (key == null) {
+					skipped++;
+					continue;
+				}
+				Path target = dir.resolve(key);
+				// 转码<b>之前</b>先按预算腾一次地方：否则「缓存已经超预算、还要往里写」
+				// 会先转出文件、再立刻把它（或别人）删掉，白烧一次 CPU。
+				// 这一句和循环末尾那句不重复——末尾那句负责「转完后的总量回归」，
+				// 这里的负责「别在没有空间的时候开转」。enforce 有节流，不必担心开销。
+				CacheBudget.enforceBaked(dir, AudioTranscoder::isProtected);
 				// 先登记映射再转码：转码完成前后都要能反查出源文件（响度归一化用）
 				rememberSource(target, source);
-				if (runFfmpeg(source, target)) {
-					READY.put(cacheKey(source), target);
+				if (runFfmpeg(source, target, quality)) {
+					READY.put(key, target);
 					done++;
 				} else {
 					SmileSRadio.LOGGER.warn("[预热] 转码失败 {}", source.getFileName());
@@ -277,12 +341,79 @@ public final class AudioTranscoder {
 						// 忽略
 					}
 				}
+				// 每转完一首就尝试压回预算：空间紧张时，「一边转一边删旧的」
+				// 才能保证转码过程中不把磁盘顶满。enforce 内部有节流，不必担心开销。
+				CacheBudget.enforceBaked(dir, AudioTranscoder::isProtected);
 			}
-			SmileSRadio.LOGGER.info("转码预热完成：成功 {}/{}，耗时 {} ms",
-					done, pending.size(), System.currentTimeMillis() - totalStart);
+			SmileSRadio.LOGGER.info("转码预热完成：成功 {}/{}，跳过 {}，耗时 {} ms，当前 {}",
+					done, pending.size(), skipped, System.currentTimeMillis() - totalStart,
+					CacheBudget.describe());
 		}, "RadioSmile-Preheat");
 		worker.setDaemon(true);
 		worker.start();
+	}
+
+	/**
+	 * 淘汰缓存时用的保护判定：正在转码、或刚刚被访问过的产物不删。
+	 *
+	 * <p>「刚访问过」按 15 分钟算：订阅是按需发生的，一首正在播的曲目
+	 * 在 mtime 上应该非常新。留这个窗口是为了覆盖「播放器已打开、但这次
+	 * touch 还没来得及发生」的空档，避免把正在推流的文件删掉。
+	 *
+	 * @param file 待判定的缓存文件
+	 * @return true 表示本轮淘汰应跳过它
+	 */
+	private static boolean isProtected(Path file) {
+		if (file == null) {
+			return false;
+		}
+		if (IN_PROGRESS.contains(file.toString())) {
+			return true;
+		}
+		try {
+			long age = System.currentTimeMillis() - Files.getLastModifiedTime(file).toMillis();
+			return age < PROTECT_WINDOW_MS;
+		} catch (IOException e) {
+			return false;
+		}
+	}
+
+	/**
+	 * 最近访问过的缓存文件在淘汰时的保护窗口。
+	 *
+	 * <h2>为什么是 45 分钟而不是几分钟</h2>
+	 * {@code openTrack} 只在<b>开播那一刻</b>刷新 mtime，所以播放中的曲目，
+	 * 其 mtime 是「开播时间」而非「当前时间」。一首 20 分钟的曲子播到第 18 分钟时，
+	 * mtime 已经旧了 18 分钟——窗口若只有 15 分钟，这一首就会被判定为「久未使用」
+	 * 而在播放中途删掉，表现为推到一半突然断流。
+	 *
+	 * <p>45 分钟覆盖了绝大多数单曲（含现场版、混音集），代价是「45 分钟内播过的」
+	 * 暂时不参与淘汰；相对「删掉正在播的文件」，这个代价可以接受。
+	 */
+	private static final long PROTECT_WINDOW_MS = 45L * 60 * 1000;
+
+	/**
+	 * 按当前预算压缩转码产物目录，跳过 READY 索引里的失效条目。
+	 *
+	 * <p>由启动/重载流程调用：上一次运行留下的产物可能已经超过当前预算
+	 * （换了更小的磁盘、曲库变多、或者服主刚清过空间），
+	 * 开局就压回预算比等它涨到写满盘要安全得多。
+	 */
+	public static void sweepCache() {
+		Path dir = bakedDir();
+		if (dir == null) {
+			return;
+		}
+		long freed = CacheBudget.enforce(dir, CacheBudget.bakedBudget(),
+				AudioTranscoder::isProtected, true);
+		// 被删掉的产物要从索引里摘掉，否则 mp3For 每查一次都要多做一次
+		// 「文件不存在」的判断，且 READY 会随着反复转码/淘汰持续膨胀
+		READY.entrySet().removeIf(e -> !Files.isRegularFile(e.getValue()));
+		BAKED_SOURCE.entrySet().removeIf(e -> !Files.isRegularFile(java.nio.file.Paths.get(e.getKey())));
+		if (freed > 0) {
+			SmileSRadio.LOGGER.info("转码缓存已压回预算，释放 {} MB（{}）",
+					freed / 1024 / 1024, CacheBudget.describe());
+		}
 	}
 
 	private static boolean isMp3(Path file) {
@@ -297,7 +428,7 @@ public final class AudioTranscoder {
 	 * <p>用外部进程而非内嵌编码器：MP3 编码器体积大、许可证也需单独考虑；
 	 * ffmpeg 是服主侧常见工具，缺失时自动降级，不影响基本可用性。
 	 */
-	private static boolean runFfmpeg(Path source, Path target) {
+	private static boolean runFfmpeg(Path source, Path target, String quality) {
 		String key = target.toString();
 		if (!IN_PROGRESS.add(key)) {
 			return false;
@@ -307,7 +438,7 @@ public final class AudioTranscoder {
 					ffmpegCommand(), "-y", "-hide_banner", "-loglevel", "error",
 					"-i", source.toString(),
 					"-vn",
-					"-c:a", "libmp3lame", "-b:a", BITRATE,
+					"-c:a", "libmp3lame", "-b:a", quality,
 					target.toString());
 			pb.redirectErrorStream(true);
 			Process process = pb.start();

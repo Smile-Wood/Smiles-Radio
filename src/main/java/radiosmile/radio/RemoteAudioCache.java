@@ -101,6 +101,14 @@ public final class RemoteAudioCache {
 		if (url == null || url.isBlank()) {
 			return;
 		}
+		// 磁盘余量不足时连排队都不必：反正下下来也写不进去，
+		// 排进队列只会「下载→被拦→移除→下次解析再排」地空转，还把日志刷满。
+		//
+		// 不在这里打日志：解析是高频调用，说明由 localFileFor 那条节流后的 WARN 承担。
+		// 空间恢复后不需要手动干预——下一次解析走到这里就会正常排队。
+		if (!CacheBudget.writable()) {
+			return;
+		}
 		if (!QUEUED.add(url)) {
 			// 已排队或正在下载
 			return;
@@ -317,23 +325,109 @@ public final class RemoteAudioCache {
 			return anyExisting;
 		}
 
+		// 接下来必须下载（会新增磁盘占用）。磁盘余量不足时不写：
+		// 已经缓存过的照常可播，只是这条新的这次放不出来——
+		// 这比「为了放一首歌把存档写坏」的代价小得多。
+		if (!CacheBudget.writable()) {
+			warnDiskLow(url);
+			return null;
+		}
+
 		// 校验不通过（或首次）：下载完整文件
 		Path downloaded = download(url, dir, id, ext);
 		if (downloaded == null) {
 			return null;
 		}
 		writeProof(url, downloaded, proof);
+		// 新文件落盘后立即按预算压缩，保证「一边下一边删旧的」，
+		// 而不是攒到下次启动才发现超了（那时磁盘可能早就满了）。
+		CacheBudget.enforceRemote(dir, RemoteAudioCache::isProtected);
 		return downloaded;
 	}
 
 	/**
-	 * 单个网络音频缓存的上限（字节）。
+	 * 淘汰远程缓存时的保护判定：最近访问过的、或校验包刚写出的不删。
 	 *
-	 * <p>取 512MB：足够容纳整张专辑/数小时的音频，又能挡住"无限直播流"——
-	 * 那种地址没有 Content-Length、chunked 无限传输，若不设上限会一直下载，
-	 * 磁盘被写满、转码永远不启动。
+	 * <p>远程文件没有「正在转码」这个状态（转码读的是它，但转码对象在
+	 * baked 目录里），所以保护窗口比 baked 设得短一些——远程原件重下的代价
+	 * 是网络流量，而 baked 重转的代价是 CPU，两者都远小于「删掉正在播的文件」。
 	 */
-	private static final long MAX_CACHE_BYTES = 512L * 1024 * 1024;
+	private static boolean isProtected(Path file) {
+		if (file == null) {
+			return false;
+		}
+		try {
+			long age = System.currentTimeMillis() - Files.getLastModifiedTime(file).toMillis();
+			return age < REMOTE_PROTECT_WINDOW_MS;
+		} catch (IOException e) {
+			return false;
+		}
+	}
+
+	/**
+	 * 远程原件在淘汰时的保护窗口。
+	 *
+	 * <p>与 {@code AudioTranscoder} 同样的道理：远程原件在转码前会被直接播放，
+	 * 窗口必须覆盖单曲时长，否则「播到一半源文件被删」会让流中断。
+	 */
+	private static final long REMOTE_PROTECT_WINDOW_MS = 45L * 60 * 1000;
+
+	private static volatile long lastDiskWarnAt;
+
+	/**
+	 * 磁盘不足导致的「跳过下载」告警，每分钟最多一条。
+	 *
+	 * <p>不加节流的话，一份写着几十个网络地址的 txt 每次解析都会刷几十行同样的 WARN，
+	 * 而这条信息本身只需要让服主看到一次——他知道该清盘了。
+	 */
+	private static void warnDiskLow(String url) {
+		long now = System.currentTimeMillis();
+		if (now - lastDiskWarnAt < 60_000L) {
+			return;
+		}
+		lastDiskWarnAt = now;
+		SmileSRadio.LOGGER.warn(
+				"磁盘余量不足（{}），已暂停缓存新下载；已有缓存仍可播放。"
+						+ "本条暂不可播：{}（同类告警每分钟最多一条）",
+				CacheBudget.describe(), url);
+	}
+
+	/**
+	 * 按当前预算压缩远程原件目录。
+	 *
+	 * <p>由启动/重载流程调用，理由与 {@link AudioTranscoder#sweepCache()} 相同：
+	 * 开局先把上一次运行的残留压回预算，别等它涨到把盘写满。
+	 *
+	 * <p>校验结果缓存也要一并清掉——被删掉的文件还留在 {@code VERIFIED} 里
+	 * 会让「本地有缓存」的判断继续为真，下一次校验却直接读文件失败。
+	 */
+	public static void sweepCache() {
+		Path dir = remoteDir();
+		if (dir == null) {
+			return;
+		}
+		long freed = CacheBudget.enforce(dir, CacheBudget.remoteBudget(),
+				RemoteAudioCache::isProtected, true);
+		if (freed > 0) {
+			clearVerification();
+			SmileSRadio.LOGGER.info("网络音频缓存已压回预算，释放 {} MB（{}）",
+					freed / 1024 / 1024, CacheBudget.describe());
+		}
+	}
+
+	/**
+	 * <b>单个</b>网络音频文件的大小上限（字节）。
+	 *
+	 * <p>它挡的不是「目录总量」——那是 {@link CacheBudget} 的事。
+	 * 它挡的是「无限直播流」：那种地址没有 Content-Length、chunked 无限传输，
+	 * 若不设上限会一直下载，磁盘被写满、转码永远不启动。
+	 *
+	 * <p>取 256MB：320kbps 下约 106 分钟，够放一整场演唱会或超长混音，
+	 * 又能在 10&nbsp;GB 的小盘上留下回旋余地。
+	 * （原值 512MB 是按宽裕磁盘定的，单个文件就吃掉 10&nbsp;GB 盘的 5%，
+	 * 对缓存这种可重建的派生数据来说不划算。）
+	 */
+	private static final long MAX_CACHE_BYTES = 256L * 1024 * 1024;
 
 	/**
 	 * 在 txt 播放列表里把某个"流式传输"的地址<b>注释掉</b>。
@@ -486,6 +580,14 @@ public final class RemoteAudioCache {
 				SmileSRadio.LOGGER.warn("网络音频过大（{} MB > 上限 {} MB），拒绝缓存：{}",
 						declared / 1024 / 1024, MAX_CACHE_BYTES / 1024 / 1024, url);
 				markStreamingInTxt(url);
+				return null;
+			}
+			// 光看「现在能不能写」不够：余量 900MB 时写一个 300MB 的文件，
+			// 写下去余量只剩 600MB，后面所有缓存都得停。这一笔要单独算。
+			if (!CacheBudget.canFit(declared)) {
+				SmileSRadio.LOGGER.warn(
+						"磁盘余量不足以再放这个文件（需要 {} MB，{}），跳过下载：{}",
+						declared / 1024 / 1024, CacheBudget.describe(), url);
 				return null;
 			}
 			long written = 0;

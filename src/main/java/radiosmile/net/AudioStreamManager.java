@@ -325,6 +325,12 @@ public final class AudioStreamManager {
 			}
 		}
 		if (isMp3(playable)) {
+			// <b>真正开播这一刻</b>才刷新缓存文件的访问时间（mtime 即 LRU 时间戳）。
+			//
+			// 不能更早：查找转码产物（mp3For）在构造时间轴时会对全部曲目跑一遍，
+			// 在那里刷新会让所有缓存同时变成「刚刚访问过」，淘汰时分不出新旧。
+			// 不能更晚：开播前就崩掉的曲目本来也不该占据「最近使用」的位置。
+			radiosmile.radio.CacheBudget.touchIfCached(playable);
 			return new radiosmile.radio.FileAudioSource(playable, offsetMillis, true, trackIndex);
 		}
 		// <b>不再降级推原始 OGG</b>。
