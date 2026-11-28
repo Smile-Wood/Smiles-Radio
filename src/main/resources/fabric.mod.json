@@ -3,7 +3,7 @@
 	"id": "radio-smile",
 	"version": "${version}",
 	"name": "Smile's Radio",
-	"description": "This is an example description! Tell everyone what your mod is about!",
+	"description": "Radio blocks that play server-configured stations — local playlists, txt lists and internet radio — synchronized for every nearby player, with spatial audio.",
 	"authors": [
 		"Smile-Wood"
 	],
