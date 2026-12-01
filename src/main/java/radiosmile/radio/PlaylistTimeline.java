@@ -328,7 +328,10 @@ public final class PlaylistTimeline {
 	 * 但会明确报错——而不是像早期那样把整条时间轴悄悄算错。
 	 */
 	private static long durationOf(Path actual) {
-		long millis = AudioDuration.millis(actual);
+		// 边下边播的文件此刻只有前面一段：用下载任务从响应头算出的「整首时长」，
+		// 否则时间轴会把这首歌当成十几秒长，播到一半就切下一首。
+		long declared = RemoteAudioCache.declaredDurationMillis(actual);
+		long millis = declared > 0 ? declared : AudioDuration.millis(actual);
 		if (millis <= 0) {
 			SmileSRadio.LOGGER.error(
 					"MP3 时长解析失败（文件可能损坏或被截断），该曲在时间轴上按最小值处理：{}",
@@ -337,8 +340,12 @@ public final class PlaylistTimeline {
 		return millis;
 	}
 
-	/** 文件字节数；读不到返回 0。 */
+	/** 文件字节数；读不到返回 0。边下边播时报「整首」的总字节数。 */
 	private static long sizeOf(Path actual) {
+		long declared = RemoteAudioCache.declaredSize(actual);
+		if (declared > 0) {
+			return declared;
+		}
 		try {
 			return Files.isRegularFile(actual) ? Files.size(actual) : 0L;
 		} catch (java.io.IOException e) {

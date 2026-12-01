@@ -226,6 +226,11 @@ public final class AudioStreamManager {
 			}
 		}
 
+		// 同一个方块此前可能登记过「网络电台」（客户端直连上游）。若该频道后来被判定为
+		// 文件、换成了本地缓存播放（见 RemoteStationFiles），那条旧登记就失效了：
+		// 留着会让订阅数虚高，也会让「走远/拆方块」的清理逻辑多删一次。
+		STREAMING_SUBS.remove(key(player, pos));
+
 		AudioSource source = openSource(station);
 		if (source == null) {
 			sendStatus(player, pos, AudioStatus.NO_AUDIO);

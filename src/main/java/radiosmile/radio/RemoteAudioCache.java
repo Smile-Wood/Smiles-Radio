@@ -257,7 +257,13 @@ public final class RemoteAudioCache {
 			return null;
 		}
 		if (!verify) {
-			return existing;
+			// 「有缓存」= 完整下完（有校验包）或确实有下载任务正在补齐。
+			//
+			// 加了后半句是因为渐进式缓存会在文件还没写完时就发布：那种文件值得立刻播，
+			// 但「有文件」不能等于「有缓存」——否则上次崩溃留下的半截文件
+			// 会被当成可播曲目，播到断点就没了下文。重启后 ACTIVE 是空的，
+			// 半截文件自然被排除，下次解析会重新下载。
+			return Files.isRegularFile(proof) || ACTIVE.containsKey(url) ? existing : null;
 		}
 		// 校验结果缓存：同一 URL 在 TTL 内不重复发请求。
 		// 这是解析速度的关键——否则每次 resolveTracks() 都要等 1 秒/条目。
@@ -296,15 +302,50 @@ public final class RemoteAudioCache {
 	}
 
 	/**
-	 * 取得该 URL 对应的<b>本地音频文件</b>，必要时下载。
+	 * 取得该 URL 对应的<b>本地音频文件</b>，必要时下载<b>并等它下完</b>。
 	 *
 	 * <p>返回的路径可以直接交给 {@link AudioTranscoder} 转码，
 	 * 与普通本地文件没有区别。
 	 *
+	 * <p>想「边下边播」请用 {@link #startProgressive(String)}：本方法会一直等到整个文件
+	 * 落到本地才返回，适合「必须拿到完整文件」的场合（转码、txt 预热）。
+	 *
 	 * @param url 网络音频地址（http/https）
 	 * @return 本地文件路径；下载失败返回 {@code null}
 	 */
-	public static synchronized Path localFileFor(String url) {
+	public static Path localFileFor(String url) {
+		return fetch(url, true);
+	}
+
+	/**
+	 * <b>渐进式缓存</b>：下到一小段（{@value #PUBLISH_BYTES} 字节）就发布成可播文件并返回，
+	 * 剩余字节在后台继续补齐——与视频网站「先缓冲一段就能播」是同一套做法。
+	 *
+	 * <h2>为什么播放不该等整首歌下完</h2>
+	 * 一首 320kbps 的歌约 8&nbsp;MB，境外源实测要十几秒。这期间若把条目当「没缓存」，
+	 * 播放层就会跳过它（{@code TxtPlaylist} 的挂起语义）——用户听到的是「列表里少了一首」。
+	 * 而播放速度（320kbps ≈ 40&nbsp;KB/s）远低于下载速度，只要先缓冲十几秒的量，
+	 * 后面边播边补就永远追得上。
+	 *
+	 * <h2>发布的前提</h2>
+	 * 只有<b>能算出整首歌真实时长</b>时才提前发布（见
+	 * {@link RemoteMedia#durationMillis(byte[], long)}）。时间轴靠
+	 * {@code (now - epoch) % 总时长} 定位，拿半个文件算出的偏短时长会让这首歌
+	 * 每十几秒就被判「该下一首」——比不缓存更糟。算不出时长（非 MP3 / 头里没有帧）
+	 * 就退回「下完再发布」。
+	 *
+	 * @return 已可播的本地文件（可能仍在补齐）；失败或仍在等待首批数据时返回 {@code null}
+	 */
+	public static Path startProgressive(String url) {
+		return fetch(url, false);
+	}
+
+	/**
+	 * 取（必要时启动）该 URL 的下载任务。
+	 *
+	 * @param waitComplete {@code true} 等整个文件下完；{@code false} 等「够开播」即可
+	 */
+	private static Path fetch(String url, boolean waitComplete) {
 		Path dir = remoteDir();
 		if (dir == null || url == null || url.isBlank()) {
 			return null;
@@ -333,16 +374,58 @@ public final class RemoteAudioCache {
 			return null;
 		}
 
-		// 校验不通过（或首次）：下载完整文件
-		Path downloaded = download(url, dir, id, ext);
-		if (downloaded == null) {
-			return null;
+		// 同一 URL 只允许一个下载任务：渐进式缓存下，播放层可能在下载途中
+		// 又来问一次（每次都重新连上游会把源站请求数翻几倍）。
+		GrowingDownload job = ACTIVE.compute(url, (key, existing) -> {
+			if (existing != null && !existing.isDone()) {
+				return existing;
+			}
+			GrowingDownload created = new GrowingDownload(url, dir, id, ext);
+			created.start();
+			return created;
+		});
+		return waitComplete ? job.awaitComplete() : job.awaitPublished();
+	}
+
+	/** 已发布、仍在补齐的文件（绝对路径 -> 下载任务）。 */
+	private static final java.util.Map<Path, GrowingDownload> GROWING =
+			new java.util.concurrent.ConcurrentHashMap<>();
+	/** 正在下载的 URL -> 任务。 */
+	private static final java.util.Map<String, GrowingDownload> ACTIVE =
+			new java.util.concurrent.ConcurrentHashMap<>();
+
+	/**
+	 * 这个文件是不是「还在长」（已发布一部分、后续字节仍在下载）。
+	 *
+	 * <p>读端据此区分「读到文件末尾」与「只是暂时读到末尾」：
+	 * 前者是真的播完了，后者应当等一会儿再读，而不是切下一首。
+	 */
+	public static boolean isGrowing(Path file) {
+		return file != null && GROWING.containsKey(absolute(file));
+	}
+
+	/** 该文件所属下载任务声明的<b>整首时长</b>（毫秒）；没有任务或算不出时返回 {@code -1}。 */
+	public static long declaredDurationMillis(Path file) {
+		GrowingDownload job = jobOf(file);
+		return job == null ? -1L : job.durationMillis;
+	}
+
+	/** 该文件所属下载任务声明的<b>总字节数</b>；没有任务时返回 {@code -1}。 */
+	public static long declaredSize(Path file) {
+		GrowingDownload job = jobOf(file);
+		return job == null || job.totalBytes <= 0 ? -1L : job.totalBytes;
+	}
+
+	private static GrowingDownload jobOf(Path file) {
+		return file == null ? null : GROWING.get(absolute(file));
+	}
+
+	private static Path absolute(Path file) {
+		try {
+			return file.toAbsolutePath().normalize();
+		} catch (RuntimeException e) {
+			return file;
 		}
-		writeProof(url, downloaded, proof);
-		// 新文件落盘后立即按预算压缩，保证「一边下一边删旧的」，
-		// 而不是攒到下次启动才发现超了（那时磁盘可能早就满了）。
-		CacheBudget.enforceRemote(dir, RemoteAudioCache::isProtected);
-		return downloaded;
 	}
 
 	/**
@@ -428,6 +511,15 @@ public final class RemoteAudioCache {
 	 * 对缓存这种可重建的派生数据来说不划算。）
 	 */
 	private static final long MAX_CACHE_BYTES = 256L * 1024 * 1024;
+
+	/**
+	 * 「够开播」的字节数：下到这么多就先发布，剩下的边播边补。
+	 *
+	 * <p>取 512&nbsp;KB：320kbps 约 13 秒、128kbps 约 32 秒的音频量。
+	 * 播放本身只吃约 40&nbsp;KB/s，只要开头有十几秒的余量，
+	 * 即使后续下载偶尔卡顿也不会播到空。
+	 */
+	private static final long PUBLISH_BYTES = 512L * 1024;
 
 	/**
 	 * 在 txt 播放列表里把某个"流式传输"的地址<b>注释掉</b>。
@@ -524,109 +616,322 @@ public final class RemoteAudioCache {
 	}
 
 	/**
-	 * 下载完整文件（先写临时文件，成功后再原子替换，避免半截文件被当成有效缓存）。
+	 * 一个 URL 的<b>下载任务</b>：自己跑在后台线程上，支持「先发布一小段、其余继续补齐」。
 	 *
-	 * <p><b>会拒绝无限直播流</b>：没有 Content-Length 且是 chunked 传输的地址
-	 * 无法"下载完"，只能实时转发（那属于 {@code StreamAudioSource} 的职责，
-	 * 不能进播放列表——直播流没有时长、不可 seek，会破坏时间轴）。
+	 * <h2>为什么从「同步下载」改成任务对象</h2>
+	 * 渐进式缓存有两个消费者：想立刻开播的播放层（只要前面一小段）和必须拿到完整文件的
+	 * 转码流程。若下载是同步方法，第二个消费者就会再开一条连接、把同一首歌下两遍。
+	 * 做成任务后，同一个 URL 全局只有一个下载，两个消费者用不同的等待方式取结果：
+	 * <ul>
+	 *   <li>{@link #awaitComplete()}：等到整首落地（转码、txt 预热用）；</li>
+	 *   <li>{@link #awaitPublished()}：等到「够开播」就返回（播放层用）。</li>
+	 * </ul>
+	 *
+	 * <h2>发布（publish）是什么</h2>
+	 * 下载先写 {@code <id>.downloading}；写满 {@link #PUBLISH_BYTES} 且能算出整首时长时，
+	 * 原子改名成正式文件名，并把任务登记进 {@link #GROWING}——读端据此知道
+	 * 「读到末尾只是暂时没有，等下还会有」。剩下没下完的字节继续往同一个文件追加。
 	 */
-	private static Path download(String url, Path dir, String id, String ext) {
-		Path target = dir.resolve(id + (ext.isEmpty() ? ".bin" : "." + ext));
-		Path temp = dir.resolve(id + ".downloading");
-		HttpURLConnection conn = null;
-		try {
-			conn = open(url);
-			int code = conn.getResponseCode();
-			if (code != 200) {
-				if (isPermanentFailure(code)) {
-					// <b>先看本地有没有完整副本</b>：上游失效 ≠ 这条不能播。
-					// 可能是校验包（.proof）丢失、或上游换了签名导致校验必然失败，
-					// 但音频本体早就完整落在 cache/remote 里了。
-					// 那种情况下注释掉这一行等于亲手删掉一个能播的曲目。
-					Path usable = findAnyCachedFile(dir, id);
-					if (usable != null && Files.isRegularFile(usable) && Files.size(usable) > 0) {
-						SmileSRadio.LOGGER.warn(
-								"网络音频源已失效（HTTP {}），但本地已有缓存，继续使用：{}", code, url);
-						return usable;
+	private static final class GrowingDownload {
+		private final String url;
+		private final Path dir;
+		private final String id;
+		private final String urlExt;
+
+		private volatile boolean done;
+		private volatile boolean failed = true;
+		private volatile Path target;
+		private volatile Path proof;
+		private volatile Path published;
+		private volatile Path finished;
+		/** 服务器声明的总字节数；未知为 -1。 */
+		private volatile long totalBytes = -1L;
+		/** 由头部算出的整首时长；算不出为 -1（此时不提前发布）。 */
+		private volatile long durationMillis = -1L;
+		/** 本次下载是否允许「够一段就发布」。 */
+		private volatile boolean canPublish;
+
+		GrowingDownload(String url, Path dir, String id, String urlExt) {
+			this.url = url;
+			this.dir = dir;
+			this.id = id;
+			this.urlExt = urlExt;
+		}
+
+		void start() {
+			Thread worker = new Thread(this::run, "RadioSmile-RemoteFetch");
+			worker.setDaemon(true);
+			worker.start();
+		}
+
+		boolean isDone() {
+			return this.done;
+		}
+
+		/** 等到「够开播」为止；失败返回 {@code null}。 */
+		Path awaitPublished() {
+			synchronized (this) {
+				while (this.published == null && !this.done) {
+					try {
+						wait(500L);
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+						return null;
 					}
-					// <b>确定性的 4xx = 这条源确实失效了</b>：过期签名直链返回 403/404，
-					// 地址写错返回 400/404，权限不足返回 401——同一个请求再发一万次
-					// 也是同样的结果，重试只是白等。此时直接在 txt 里注释掉这一行，
-					// 服主打开文件就知道"这行为什么没了"，而不是每次开服都在日志里刷一遍。
-					SmileSRadio.LOGGER.warn(
-							"网络音频源已失效（HTTP {}），已在 txt 中自动注释并跳过：{}", code, url);
-					commentOutInTxt(url, "HTTP " + code + "，源文件已失效");
-				} else {
-					// 5xx / 408 / 429：上游故障或限流，属于暂时性问题，
-					// <b>绝不能</b>因为一次失败就去改配置文件。
-					SmileSRadio.LOGGER.warn("下载网络音频失败（HTTP {}，属暂时性，稍后重试）：{}",
-							code, url);
 				}
-				return null;
+				return this.published;
 			}
-			long declared = conn.getContentLengthLong();
-			if (declared < 0) {
-				// 没有 Content-Length：十有八九是无限直播流。
-				//
-				// 用户要求：发现流式传输的文件时<b>自动在 txt 里注释掉并跳过</b>，
-				// 这样服主下次打开 txt 就能直接看到"这行被禁用了"以及原因，
-				// 而不是只在我们日志里看到一行警告。
-				SmileSRadio.LOGGER.warn(
-						"网络地址是流式传输（无文件长度），已在 txt 中自动注释并跳过：{}", url);
-				markStreamingInTxt(url);
-				return null;
-			}
-			if (declared > MAX_CACHE_BYTES) {
-				SmileSRadio.LOGGER.warn("网络音频过大（{} MB > 上限 {} MB），拒绝缓存：{}",
-						declared / 1024 / 1024, MAX_CACHE_BYTES / 1024 / 1024, url);
-				markStreamingInTxt(url);
-				return null;
-			}
-			// 光看「现在能不能写」不够：余量 900MB 时写一个 300MB 的文件，
-			// 写下去余量只剩 600MB，后面所有缓存都得停。这一笔要单独算。
-			if (!CacheBudget.canFit(declared)) {
-				SmileSRadio.LOGGER.warn(
-						"磁盘余量不足以再放这个文件（需要 {} MB，{}），跳过下载：{}",
-						declared / 1024 / 1024, CacheBudget.describe(), url);
-				return null;
-			}
-			long written = 0;
-			try (InputStream in = conn.getInputStream();
-					OutputStream out = Files.newOutputStream(temp)) {
-				byte[] buf = new byte[8192];
-				int n;
-				while ((n = in.read(buf)) > 0) {
-					written += n;
-					if (written > MAX_CACHE_BYTES) {
-						throw new IOException("超过缓存上限 " + MAX_CACHE_BYTES + " 字节");
+		}
+
+		/** 等到整个文件落地；失败返回 {@code null}。 */
+		Path awaitComplete() {
+			synchronized (this) {
+				while (!this.done) {
+					try {
+						wait(1000L);
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+						return null;
 					}
-					out.write(buf, 0, n);
 				}
+				return this.failed ? null : this.finished;
 			}
-			// 长度校验：声明的和实际写到的不一致，说明下载被截断了
-			if (declared > 0 && written != declared) {
-				SmileSRadio.LOGGER.warn("网络音频下载不完整（{}/{} 字节），丢弃：{}",
-						written, declared, url);
-				Files.deleteIfExists(temp);
-				return null;
-			}
-			Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
-			// 推断不出扩展名时（.bin），按文件头魔数识别并改名，
-			// 否则转码白名单会把它挡掉、这个文件永远转不出 MP3。
-			Path renamed = sniffAndRename(target);
-			SmileSRadio.LOGGER.info("网络音频已缓存到本地：{} -> {}", url, renamed.getFileName());
-			return renamed;
-		} catch (IOException e) {
-			SmileSRadio.LOGGER.warn("下载网络音频失败：{}", url, e);
+		}
+
+		private void run() {
+			HttpURLConnection conn = null;
+			Path temp = this.dir.resolve(this.id + ".downloading");
 			try {
-				Files.deleteIfExists(temp);
-			} catch (IOException ignored) {
-				// 清理失败无妨，下次会覆盖
+				// 1) 先判定性质：直播流永远下不完，绝不能进缓存。
+				//    判据看响应头（icy-metaint / Content-Length / Content-Range），
+				//    见 {@link RemoteMedia}。
+				RemoteMedia.Info info = RemoteMedia.probe(this.url);
+				if (info != null && info.kind() == RemoteMedia.Kind.LIVE) {
+					SmileSRadio.LOGGER.warn(
+							"网络地址是流式传输（{}），已在 txt 中自动注释并跳过：{}",
+							info.reason(), this.url);
+					markStreamingInTxt(this.url);
+					return;
+				}
+
+				conn = open(this.url);
+				int code = conn.getResponseCode();
+				if (code != 200) {
+					if (isPermanentFailure(code)) {
+						// <b>先看本地有没有完整副本</b>：上游失效 ≠ 这条不能播。
+						// 可能是校验包（.proof）丢失、或上游换了签名导致校验必然失败，
+						// 但音频本体早就完整落在 cache/remote 里了。
+						// 那种情况下注释掉这一行等于亲手删掉一个能播的曲目。
+						Path usable = findAnyCachedFile(this.dir, this.id);
+						if (usable != null && Files.isRegularFile(usable) && Files.size(usable) > 0) {
+							SmileSRadio.LOGGER.warn(
+									"网络音频源已失效（HTTP {}），但本地已有缓存，继续使用：{}", code, this.url);
+							this.finished = usable;
+							this.published = usable;
+							this.failed = false;
+							return;
+						}
+						// <b>确定性的 4xx = 这条源确实失效了</b>：过期签名直链返回 403/404，
+						// 地址写错返回 400/404，权限不足返回 401——同一个请求再发一万次
+						// 也是同样的结果，重试只是白等。此时直接在 txt 里注释掉这一行，
+						// 服主打开文件就知道"这行为什么没了"，而不是每次开服都在日志里刷一遍。
+						SmileSRadio.LOGGER.warn(
+								"网络音频源已失效（HTTP {}），已在 txt 中自动注释并跳过：{}", code, this.url);
+						commentOutInTxt(this.url, "HTTP " + code + "，源文件已失效");
+					} else {
+						// 5xx / 408 / 429：上游故障或限流，属于暂时性问题，
+						// <b>绝不能</b>因为一次失败就去改配置文件。
+						SmileSRadio.LOGGER.warn("下载网络音频失败（HTTP {}，属暂时性，稍后重试）：{}",
+								code, this.url);
+					}
+					return;
+				}
+
+				long declared = conn.getContentLengthLong();
+				if (declared < 0 && info != null && info.length() > 0) {
+					declared = info.length();
+				}
+				if (declared < 0) {
+					// 没有总长度：chunked 无限传输，下不完就是下不完。
+					// 用户要求：发现流式传输的文件时<b>自动在 txt 里注释掉并跳过</b>，
+					// 这样服主下次打开 txt 就能直接看到"这行被禁用了"以及原因。
+					SmileSRadio.LOGGER.warn(
+							"网络地址是流式传输（无文件长度），已在 txt 中自动注释并跳过：{}", this.url);
+					markStreamingInTxt(this.url);
+					return;
+				}
+				if (declared > MAX_CACHE_BYTES) {
+					SmileSRadio.LOGGER.warn("网络音频过大（{} MB > 上限 {} MB），拒绝缓存：{}",
+							declared / 1024 / 1024, MAX_CACHE_BYTES / 1024 / 1024, this.url);
+					markStreamingInTxt(this.url);
+					return;
+				}
+				// 光看「现在能不能写」不够：余量 900MB 时写一个 300MB 的文件，
+				// 写下去余量只剩 600MB，后面所有缓存都得停。这一笔要单独算。
+				if (!CacheBudget.canFit(declared)) {
+					SmileSRadio.LOGGER.warn(
+							"磁盘余量不足以再放这个文件（需要 {} MB，{}），跳过下载：{}",
+							declared / 1024 / 1024, CacheBudget.describe(), this.url);
+					return;
+				}
+				this.totalBytes = declared;
+
+				long written = 0;
+				boolean released = false;
+				OutputStream out = Files.newOutputStream(temp);
+				try {
+					try (InputStream in = conn.getInputStream()) {
+						byte[] buf = new byte[8192];
+						byte[] head = new byte[2048];
+						int headLen = 0;
+						while (true) {
+							int n = in.read(buf);
+							if (n <= 0) {
+								break;
+							}
+							if (headLen < head.length) {
+								int copy = Math.min(n, head.length - headLen);
+								System.arraycopy(buf, 0, head, headLen, copy);
+								headLen += copy;
+							}
+							out.write(buf, 0, n);
+							written += n;
+							if (written > MAX_CACHE_BYTES) {
+								throw new IOException("超过缓存上限 " + MAX_CACHE_BYTES + " 字节");
+							}
+							if (!released) {
+								// 头部到手后才谈得上「确定扩展名」与「算整首时长」
+								prepareTarget(head, headLen, info);
+								// 播放速度（约 40 KB/s）远低于下载速度，先缓冲十几秒的量，
+								// 后面边播边补就永远追得上。
+								this.canPublish = this.durationMillis > 0L && declared > PUBLISH_BYTES;
+								if (this.canPublish && written >= PUBLISH_BYTES) {
+									out = release(out, temp);
+									released = true;
+								}
+							}
+						}
+					}
+				} catch (IOException e) {
+					// 中途失败也要把句柄关干净：Windows 上没关的文件删不掉，
+					// 会在 cache/remote 里留下一个永远清不掉的 .downloading。
+					try {
+						out.close();
+					} catch (IOException ignored) {
+						// 已经在出错路径上，关闭失败不再追究
+					}
+					throw e;
+				}
+				out.close();
+				out = null;
+				// 长度校验：声明的和实际写到的不一致，说明下载被截断了。
+				// 已发布的部分此时必须删掉——它是一个不完整文件，留着会被当缓存播出去。
+				if (declared > 0 && written != declared) {
+					SmileSRadio.LOGGER.warn("网络音频下载不完整（{}/{} 字节），丢弃：{}",
+							written, declared, this.url);
+					Files.deleteIfExists(temp);
+					if (released) {
+						Files.deleteIfExists(this.target);
+						// 已经发布出去的那个路径此时已被删除：等待中的调用方
+						// 必须看到「失败」，而不是拿到一个不存在的文件。
+						synchronized (this) {
+							this.published = null;
+							notifyAll();
+						}
+					}
+					return;
+				}
+				if (!released) {
+					prepareTarget(null, 0, info);
+					Files.move(temp, this.target, StandardCopyOption.REPLACE_EXISTING);
+				}
+				// 推断不出扩展名时（.bin），按文件头魔数识别并改名，
+				// 否则转码白名单会把它挡掉、这个文件永远转不出 MP3。
+				Path renamed = sniffAndRename(this.target);
+				writeProof(this.url, renamed, this.proof);
+				this.finished = renamed;
+				if (this.published == null) {
+					this.published = renamed;
+				}
+				this.failed = false;
+				SmileSRadio.LOGGER.info("网络音频已缓存到本地：{} -> {}（{}，{}）",
+						this.url, renamed.getFileName(),
+						declared / 1024 / 1024 + " MB",
+						this.durationMillis > 0 ? (this.durationMillis / 1000 + " 秒") : "时长未知");
+				// 新文件落盘后立即按预算压缩，保证「一边下一边删旧的」，
+				// 而不是攒到下次启动才发现超了（那时磁盘可能早就满了）。
+				CacheBudget.enforceRemote(this.dir, RemoteAudioCache::isProtected);
+			} catch (IOException e) {
+				SmileSRadio.LOGGER.warn("下载网络音频失败：{}", this.url, e);
+				for (Path path : new Path[] {temp, this.target}) {
+					if (path == null) {
+						continue;
+					}
+					try {
+						Files.deleteIfExists(path);
+					} catch (IOException ignored) {
+						// 清理失败无妨，下次会覆盖
+					}
+				}
+			} finally {
+				if (conn != null) {
+					conn.disconnect();
+				}
+				Path targetPath = this.target;
+				if (targetPath != null) {
+					GROWING.remove(absolute(targetPath));
+				}
+				synchronized (this) {
+					this.done = true;
+					notifyAll();
+				}
+				ACTIVE.remove(this.url, this);
 			}
-			return null;
-		} finally {
-			if (conn != null) {
-				conn.disconnect();
+		}
+
+		/**
+		 * 发布：把已写好的部分原子改名为正式文件，登记「还在长」，返回可以继续追加的输出流。
+		 */
+		private OutputStream release(OutputStream out, Path temp) throws IOException {
+			out.close();
+			Files.move(temp, this.target, StandardCopyOption.REPLACE_EXISTING);
+			GROWING.put(absolute(this.target), this);
+			synchronized (this) {
+				this.published = this.target;
+				notifyAll();
+			}
+			SmileSRadio.LOGGER.info("网络音频已缓存首批数据，可立即开播（{} KB / 共 {} MB）：{}",
+					PUBLISH_BYTES / 1024, this.totalBytes / 1024 / 1024, this.url);
+			// 这一条刚刚从「未缓存」变成「可播」：让 txt 解析结果重算一次，
+			// 否则含本地曲目的列表会因为结果被缓存而一直把它排除在外（表现为「跳过」）。
+			TxtPlaylist.clearCache();
+			return Files.newOutputStream(this.target, java.nio.file.StandardOpenOption.APPEND);
+		}
+
+		/**
+		 * 确定正式文件名、校验包路径，并在头部到手时算出整首时长。
+		 *
+		 * <p>扩展名优先用 URL 里的；URL 没有（签名直链常见）就按头部魔数 / 内容类型猜——
+		 * 渐进式缓存必须在<b>发布之前</b>就拿到正确的 {@code .mp3}，
+		 * 否则中途发布出来的 {@code .bin} 会被时间轴直接剔除。
+		 */
+		private void prepareTarget(byte[] head, int headLen, RemoteMedia.Info info) {
+			if (this.target != null) {
+				return;
+			}
+			String ext = this.urlExt;
+			if (ext.isEmpty()) {
+				byte[] slice = head == null || headLen <= 0
+						? new byte[0] : java.util.Arrays.copyOf(head, headLen);
+				ext = RemoteMedia.extensionFor(slice,
+						info == null ? "" : info.contentType());
+			}
+			String suffix = ext.isEmpty() ? ".bin" : "." + ext;
+			this.target = this.dir.resolve(this.id + suffix);
+			this.proof = this.dir.resolve(this.id + ".proof");
+			if (head != null && headLen > 0 && this.totalBytes > 0) {
+				this.durationMillis = RemoteMedia.durationMillis(
+						java.util.Arrays.copyOf(head, headLen), this.totalBytes);
 			}
 		}
 	}

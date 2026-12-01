@@ -64,6 +64,8 @@ public class SmileSRadio implements ModInitializer {
 		ServerLifecycleEvents.SERVER_STARTED.register(server -> {
 			// 记录 server 供 /reload 与命令使用（见 RadioReloadListener / RadioCommand）
 			RadioReloadListener.setServer(server);
+			// 远程频道换成本地缓存后要重发频道列表，必须能在后台线程拿到 server
+			radiosmile.radio.RemoteStationFiles.setServer(server);
 			RadioStationRegistry.load(server.getWorldPath(
 					net.minecraft.world.level.storage.LevelResource.ROOT));
 			HttpAudioServer.reconfigure();
@@ -122,6 +124,7 @@ public class SmileSRadio implements ModInitializer {
 
 		// 服务端停止时统一关闭所有音频源
 		ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+			radiosmile.radio.RemoteStationFiles.setServer(null);
 			HttpAudioServer.stop();
 			radiosmile.net.AudioStreamManager.shutdown();
 		});

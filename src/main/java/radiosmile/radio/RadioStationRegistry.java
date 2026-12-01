@@ -13,7 +13,6 @@ import java.util.Collections;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.List;
 import java.util.Map;
 
 import com.google.gson.Gson;
@@ -121,6 +120,50 @@ public final class RadioStationRegistry {
 
 	public static List<RadioStation> stations() {
 		return stations;
+	}
+
+	/**
+	 * 把一个「远程文件频道」<b>就地换成本地缓存文件</b>。
+	 *
+	 * <h2>为什么要改 {@code file} 字段，而不是加一个「远程文件」标志</h2>
+	 * 播放层判断「这个频道怎么播」的<b>唯一</b>依据是 {@link RadioStation#isStreaming()}
+	 * （客户端也一样，见 {@code AutoSubscriber}）。换成 http 地址以外的路径后，
+	 * 时间轴、定位、循环、增益、播放列表全部自动走本地那条成熟路径，
+	 * <b>不需要给每个模块都加一个「其实它是文件」的分支</b>。
+	 * 多一个标志位就等于多出十几处可能漏判的地方。
+	 *
+	 * <p>只在「地址没变」时换代：服主可能在下载期间把地址改了，
+	 * 那种情况下旧结论对新地址无效，宁可等下一轮重新判定。
+	 *
+	 * @param stationId 频道 id
+	 * @param url       判定时用的远程地址（必须与当前配置一致）
+	 * @param localFile 已经可播的本地 MP3
+	 * @return 是否真的换代了
+	 */
+	public static synchronized boolean promoteRemoteFile(String stationId, String url, Path localFile) {
+		if (stationId == null || url == null || localFile == null || !Files.isRegularFile(localFile)) {
+			return false;
+		}
+		List<RadioStation> current = stations;
+		List<RadioStation> next = new ArrayList<>(current.size());
+		boolean changed = false;
+		for (RadioStation station : current) {
+			if (!changed && stationId.equals(station.id()) && url.equals(station.file())) {
+				next.add(new RadioStation(station.id(), station.name(), station.icon(),
+						localFile.toAbsolutePath().normalize().toString(),
+						station.mode(), station.seed(), station.rate()));
+				changed = true;
+			} else {
+				next.add(station);
+			}
+		}
+		if (!changed) {
+			return false;
+		}
+		stations = java.util.Collections.unmodifiableList(next);
+		// 时间轴按「曲目文件」缓存：换了文件必须让它失效，否则新订阅仍按旧路径算位置
+		PlaylistTimeline.clearCacheFor(stationId);
+		return true;
 	}
 
 	public static long startEpochMillis() {
@@ -1231,6 +1274,11 @@ public final class RadioStationRegistry {
 		// 因此这里单独起一次后台预热，让"首次下载"发生在后台线程，
 		// 玩家进入时若还没下完就当"暂时没有音频"，下完后再订阅即可。
 		preheatTxtNetworkEntries();
+
+		// <b>远程频道也要判定性质</b>：{@code file} 写 http(s) 不等于「一定是直播流」——
+		// 音乐平台的签名直链就是有限长度的文件。这里只入队，探测/下载都在后台线程，
+		// 判定为文件的频道会被换成本地缓存（见 RemoteStationFiles）。
+		RemoteStationFiles.resolveAll(stations);
 	}
 
 	/**

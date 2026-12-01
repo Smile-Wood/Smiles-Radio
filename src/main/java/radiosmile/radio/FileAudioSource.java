@@ -84,7 +84,11 @@ public final class FileAudioSource implements AudioSource {
 		this.file = file;
 		this.trackIndex = trackIndex;
 		this.raf = new RandomAccessFile(file.toFile(), "r");
-		this.durationMillis = radiosmile.radio.AudioDuration.millis(file);
+		// <b>边下边播</b>的文件此刻只有前面一段：时长与总大小都要用下载任务
+		// 从响应头里拿到的「整首」数值，否则配速会按半个文件算、定位也会偏。
+		long declaredDuration = RemoteAudioCache.declaredDurationMillis(file);
+		this.durationMillis = declaredDuration > 0 ? declaredDuration
+				: radiosmile.radio.AudioDuration.millis(file);
 
 		// 音频数据区起点：跳过 ID3v2 标签。
 		//
@@ -95,6 +99,10 @@ public final class FileAudioSource implements AudioSource {
 		// 音频从 46 开始，却定位到了 21），客户端从垃圾字节开始解码 → 持续噪音。
 		long audioStart = 0L;
 		long fileSize = this.raf.length();
+		// 边下边播：用服务器声明的总长度做配速与定位的基准。
+		// 用当前已落盘的字节数会得出「码率极低」的假象，配速随之慢到跟不上播放。
+		long declaredTotal = RemoteAudioCache.declaredSize(file);
+		long mappingSize = declaredTotal > 0 ? declaredTotal : fileSize;
 		try {
 			audioStart = detectId3v2Size(this.raf, fileSize);
 		} catch (IOException ignored) {
@@ -107,17 +115,17 @@ public final class FileAudioSource implements AudioSource {
 		// 用「音频数据区」而不是整文件：ID3 里可能塞着几百 KB 封面图，
 		// 算进去会把码率抬高、配速随之偏快。
 		int bps = 0;
-		if (this.durationMillis > 0 && fileSize > audioStart) {
-			bps = (int) ((fileSize - audioStart) * 1000L / this.durationMillis);
+		if (this.durationMillis > 0 && mappingSize > audioStart) {
+			bps = (int) ((mappingSize - audioStart) * 1000L / this.durationMillis);
 		}
 		this.bytesPerSecond = bps > 512 ? bps : 0;
 
 		if (seekable && startOffsetMillis > 0 && this.durationMillis > 0) {
 			// MP3：直接按字节偏移定位，客户端无需丢弃
 			long target = startOffsetMillis % this.durationMillis;
-			long byteOffset = mapMillisToBytes(target, fileSize);
+			long byteOffset = mapMillisToBytes(target, mappingSize);
 			// 向前找最近的 MP3 帧同步字，保证从帧边界开始
-			long aligned = this.alignToMp3Frame(byteOffset, fileSize);
+			long aligned = this.alignToMp3Frame(byteOffset, mappingSize);
 			if (aligned < 0L) {
 				// 一个合法帧都找不到（极端损坏的文件）：退回「从头播 + 客户端丢前段」，
 				// 至少不会把垃圾字节当成音频推给客户端。
@@ -329,8 +337,44 @@ public final class FileAudioSource implements AudioSource {
 	 * {@link #seekTo(long)} 会移动同一个 {@code RandomAccessFile} 的指针。
 	 * 两者不互斥的话，读线程会在跳转后从错误位置继续读，
 	 * 结果是数据错乱甚至完全读不到内容（表现为「没声音 / 偶尔是噪声」）。
+	 *
+	 * <h2>「读到末尾」不等于「播完了」</h2>
+	 * 网络音频是<b>边下边播</b>的（见 {@code RemoteAudioCache#startProgressive}）：
+	 * 文件先发布一小段，剩下的字节还在路上。若这里把暂时的 EOF 当成结束返回
+	 * {@code null}，播放列表会立刻切下一首——用户听到的是「每首只播十几秒」。
+	 * 所以 EOF 时先问一句「这个文件还在长吗」，是就等一小会儿再读。
+	 *
+	 * <p>等待期间<b>不持有本方法以外的任何锁</b>：{@link #seekTo(long)} 由主线程调用，
+	 * 若在同步块里 sleep，会把服务端 tick 一起拖住。
 	 */
-	public synchronized byte[] read(int maxBytes) throws IOException {
+	public byte[] read(int maxBytes) throws IOException {
+		long deadline = System.currentTimeMillis() + GROWING_WAIT_LIMIT_MS;
+		while (true) {
+			byte[] data = readOnce(maxBytes);
+			if (data != null) {
+				return data;
+			}
+			// 没有新字节：只有「文件还在下载」才值得等
+			if (!RemoteAudioCache.isGrowing(this.file)) {
+				return null;
+			}
+			if (System.currentTimeMillis() >= deadline) {
+				// 下载卡住了（源站限速/断流）：如实报 EOF，让上层按故障处理，
+				// 不要无限期挂住读线程。
+				SmileSRadio.LOGGER.warn("网络音频补齐超时，暂停等待：{}", this.file.getFileName());
+				return null;
+			}
+			try {
+				Thread.sleep(20L);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				return null;
+			}
+		}
+	}
+
+	/** 一次实际读文件（读指针操作都在这里，保持与 {@link #seekTo(long)} 互斥）。 */
+	private synchronized byte[] readOnce(int maxBytes) throws IOException {
 		if (maxBytes <= 0) {
 			return new byte[0];
 		}
@@ -348,6 +392,14 @@ public final class FileAudioSource implements AudioSource {
 		return trimmed;
 	}
 
+	/**
+	 * 等「边下边播」文件补齐的最长时间。
+	 *
+	 * <p>取 30 秒：一首歌的剩余部分在正常网络下几秒就下完；超过这个时长说明
+	 * 源站已经卡死，继续等只会让播放器永久停在上一块数据上。
+	 */
+	private static final long GROWING_WAIT_LIMIT_MS = 30_000L;
+
 	@Override
 	public long durationMillis() {
 		return this.durationMillis;
@@ -355,6 +407,12 @@ public final class FileAudioSource implements AudioSource {
 
 	@Override
 	public long totalBytes() {
+		// 边下边播时对外报「整首」的大小：上层用它换算进度，
+		// 报当前已落盘的字节数会让进度看起来永远停在开头。
+		long declared = RemoteAudioCache.declaredSize(this.file);
+		if (declared > 0) {
+			return declared;
+		}
 		try {
 			return this.raf.length();
 		} catch (IOException e) {
@@ -378,18 +436,15 @@ public final class FileAudioSource implements AudioSource {
 		if (this.durationMillis <= 0) {
 			return -1L;
 		}
-		try {
-			long size = this.raf.length();
-			long audioBytes = size - this.audioDataStart;
-			if (audioBytes <= 0L) {
-				return -1L;
-			}
-			// 按音频数据区换算：ID3 标签不占播放时间，算进去会让上报位置恒定偏前
-			long played = Math.max(0L, this.bytesRead - this.audioDataStart);
-			return played * this.durationMillis / audioBytes;
-		} catch (IOException e) {
+		// totalBytes() 内部已处理读不到的情况（返回 -1），这里不再需要 try
+		long size = totalBytes();
+		long audioBytes = size - this.audioDataStart;
+		if (audioBytes <= 0L) {
 			return -1L;
 		}
+		// 按音频数据区换算：ID3 标签不占播放时间，算进去会让上报位置恒定偏前
+		long played = Math.max(0L, this.bytesRead - this.audioDataStart);
+		return played * this.durationMillis / audioBytes;
 	}
 
 	/**
@@ -404,7 +459,7 @@ public final class FileAudioSource implements AudioSource {
 			return false;
 		}
 		try {
-			long size = this.raf.length();
+			long size = totalBytes();
 			long target = positionMillis % this.durationMillis;
 			long byteOffset = mapMillisToBytes(target, size);
 			// 对齐探测会读文件，必须在跳转前完成，且不能干扰读指针
@@ -430,6 +485,10 @@ public final class FileAudioSource implements AudioSource {
 
 	@Override
 	public boolean isFinished() {
+		// 文件还在下载时，读到当前末尾不算播完——数据只是还没到。
+		if (RemoteAudioCache.isGrowing(this.file)) {
+			return false;
+		}
 		try {
 			return this.raf.getFilePointer() >= this.raf.length();
 		} catch (IOException e) {
