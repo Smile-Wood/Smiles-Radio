@@ -181,6 +181,32 @@ public final class AudioSubscription {
 	}
 
 	/**
+	 * <b>当前这一首曲目</b>的码率（字节/秒），是读块大小与时长兜底换算的唯一依据。
+	 *
+	 * <h2>为什么不能只在构造时算一次</h2>
+	 * 早期把码率固定在 {@link #bytesPerSecond}（构造时取一次、{@code bitrateFixed = true}
+	 * 之后再不更新），理由是「换算基数不能在换曲时跳变」。这个担心本身成立，
+	 * 但做法错了——它把<b>整个订阅</b>的码率钉死成<b>第一首曲目</b>的码率。
+	 *
+	 * <p>播放列表里各首码率可以差几倍（{@link CacheBudget} 会在磁盘吃紧时把转码产物
+	 * 从 128k 降到 96k/64k，而远程曲目可能仍是 320k），于是：
+	 * <ul>
+	 *   <li>读块大小按第一首算 → 低码率曲目每块承载的时长被拉长到 1 秒以上；</li>
+	 *   <li>{@link AudioDurationEstimator} 解析不出帧时（MPEG2/2.5）
+	 *       兜底换算用的是第一首的码率 → 时长误差正好等于两首的码率比。</li>
+	 * </ul>
+	 * 现在时长锚点已经改为「逐块累加本块真实时长」（见 {@link #markSent}），
+	 * 换算基数不再决定配速，因此这个值可以也<b>应该</b>如实跟随当前曲目。
+	 *
+	 * <p>网络流返回 0，仍退回本订阅自适应估算的 {@link #bytesPerSecond}
+	 * （直播流没有体积/时长可用，只能估）。
+	 */
+	private int liveBytesPerSecond() {
+		int live = this.source.bytesPerSecond();
+		return live > 512 ? live : this.bytesPerSecond;
+	}
+
+	/**
 	 * 后台读取循环：把音频灌进有界队列。
 	 *
 	 * <p>队列满时 {@code wait()} 阻塞，形成对上游的反压——
@@ -192,7 +218,7 @@ public final class AudioSubscription {
 				// 读块大小固定为约 250ms 音频量（按估算码率），
 				// 之前用 lastChunkSize*2，而 lastChunkSize 从未被赋值导致恒为 0，
 				// 每块只有 1024 字节（约 0.1 秒），配合发包节流把节奏彻底打乱。
-				int want = Math.max(MIN_READ, this.bytesPerSecond / 4);
+				int want = Math.max(MIN_READ, liveBytesPerSecond() / 4);
 				byte[] data = this.source.read(want);
 				if (data != null && data.length == 0) {
 					// 「暂时没有数据」与「流已结束」必须区分开：
@@ -314,7 +340,7 @@ public final class AudioSubscription {
 	 * 太大则客户端缓冲增长过快、音量与暂停反应变钝。
 	 */
 	public int nextChunkSize() {
-		int byTime = Math.max(MIN_READ, this.bytesPerSecond / 4);
+		int byTime = Math.max(MIN_READ, liveBytesPerSecond() / 4);
 		int size = AdaptiveChunkSizer.nextChunkSize(
 				this.bandwidthKbps, this.clientMaxChunk, 0, this.lastChunkSize);
 		// 取二者较小值：既受带宽约束，又不超过约 250ms 的音频量
@@ -411,12 +437,21 @@ public final class AudioSubscription {
 	 * 「先响一下、沉寂一段、才进入稳定主推流」。
 	 * 已发送量则精确等于客户端该播到的位置，从定义上不会领先。
 	 *
-	 * <p>每块时长由 {@link radiosmile.radio.AudioDurationEstimator} 实测得出
-	 * （逐帧累加 {@code 1152/sampleRate}），与码率换算严格自洽（实测误差 0.5%）。
+	 * <p>每块时长由 {@link radiosmile.radio.AudioDurationEstimator} 实测得出：
+	 * 逐帧解析帧头，按 {@code 每帧采样数 / 采样率} 累加（MPEG1 为 1152 采样、
+	 * MPEG2/2.5 为 576 采样），最后只舍入一次，因此没有累积偏差。
 	 */
 	public void markSent(long now, int bytes, byte[] data) {
-		long intervalMs = radiosmile.radio.AudioDurationEstimator.estimateMillis(data, this.bytesPerSecond);
-		intervalMs = Math.max(20L, Math.min(1000L, intervalMs));
+		long intervalMs = radiosmile.radio.AudioDurationEstimator.estimateMillis(data, liveBytesPerSecond());
+		// <b>钳制只用来挡住「坏块算出天文数字」，不能用来"修正"正常的块</b>。
+		//
+		// 旧上限是 1000ms，而播放列表里低码率曲目的一块可以承载 1.2 秒以上音频
+		// （读块大小按约 250ms 算，但码率突然降一档时实际时长会翻几倍）。
+		// 一旦被钳到 1000ms，{@link #audioSentMillis} 就比真实推出去的量<b>少算</b>一截，
+		// 闭环配速于是每块都快一点 → 客户端缓冲持续净增 → 撞上限后 dropFront 丢掉最旧音频。
+		// 放大到 5 秒：正常块（含换曲瞬间最长的那一块）都不会被截，
+		// 而真正损坏的块依然会被兜住。
+		intervalMs = Math.max(1L, Math.min(5000L, intervalMs));
 
 		this.totalBytesSent += bytes;
 		this.sentBytesFromStart += bytes;
@@ -447,8 +482,9 @@ public final class AudioSubscription {
 		// 这个字段是否准确完全无关。因此即使列表里混着 128k/320k、
 		// 甚至将来混入 VBR MP3，配速也不会失真。
 		//
-		// <p>{@code intervalMs} 已钳制在 [20,1000]，累加它同时保证单块异常值
-		// 不会把时间轴带飞（与它原本作为「下次发送间隔」的口径保持一致）。
+	// <p>{@code intervalMs} 只做「防坏块」的宽钳制（[1,5000]），
+	// 正常块一律按真实值累加——任何收窄都会变成固定的配速偏差，
+	// 见上面那段注释里关于 1000ms 上限的说明。
 		this.audioSentMillis += intervalMs;
 
 		// 预热阶段不限速：全速补发历史内容，发送完立刻继续下一块。
