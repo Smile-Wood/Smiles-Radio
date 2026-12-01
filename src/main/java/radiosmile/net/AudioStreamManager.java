@@ -50,8 +50,17 @@ public final class AudioStreamManager {
 	 */
 	private static final Map<UUID, StreamingSub> STREAMING_SUBS = new ConcurrentHashMap<>();
 
-	/** 网络电台的一条订阅登记（见 {@link #STREAMING_SUBS}）。 */
-	private record StreamingSub(ServerPlayer player, BlockPos pos, String stationId, boolean httpAudio) {
+	/**
+	 * 网络电台的一条订阅登记（见 {@link #STREAMING_SUBS}）。
+	 *
+	 * <p>{@code bandwidthKbps} / {@code clientMaxChunk} 是订阅方上报的链路参数。
+	 * 它们本来只用于建 S2C 音源，但 HTTP 订阅<b>不建音源</b>，
+	 * 于是这组参数成了唯一的处置依据——服务端 HTTP 服务被关掉时，
+	 * 要靠它把订阅原样降级回 S2C（见 {@link #failoverHttpSubscribers}），
+	 * 否则只能按默认值重建，弱网玩家会被硬塞一份它扛不住的码率。
+	 */
+	private record StreamingSub(ServerPlayer player, BlockPos pos, String stationId, boolean httpAudio,
+			int bandwidthKbps, int clientMaxChunk) {
 	}
 
 	/**
@@ -146,7 +155,8 @@ public final class AudioStreamManager {
 				sendStatus(player, pos, AudioStatus.STOPPED);
 				return null;
 			}
-			STREAMING_SUBS.put(subKey, new StreamingSub(player, pos.immutable(), stationId, true));
+			STREAMING_SUBS.put(subKey, new StreamingSub(player, pos.immutable(), stationId, true,
+					bandwidthKbps, clientMaxChunk));
 			sendStatus(player, pos, AudioStatus.OK);
 			return null;
 		}
@@ -180,7 +190,8 @@ public final class AudioStreamManager {
 				sendStatus(player, pos, AudioStatus.STOPPED);
 				return null;
 			}
-			STREAMING_SUBS.put(subKey, new StreamingSub(player, pos.immutable(), stationId, false));
+			STREAMING_SUBS.put(subKey, new StreamingSub(player, pos.immutable(), stationId, false,
+					bandwidthKbps, clientMaxChunk));
 			sendStatus(player, pos, AudioStatus.OK);
 			// <b>增益随订阅回复下发</b>（用户提议）：网络电台的增益不该由客户端自己猜，
 			// 服务端在订阅成立的那一刻就说清楚——透传流恒为 1.0。
@@ -462,6 +473,59 @@ public final class AudioStreamManager {
 			}
 		}
 		STREAMING_SUBS.values().removeIf(sub -> sub.player().getUUID().equals(player.getUUID()));
+	}
+
+	/**
+	 * 服务端关闭 HTTP 音频服务时，把「只挂状态、一条音频都不推」的订阅降级回真实 S2C 音源。
+	 *
+	 * <h2>为什么必须有这一步</h2>
+	 * HTTP 模式下的订阅在服务端是<b>空壳</b>：{@link #subscribe} 只往
+	 * {@link #STREAMING_SUBS} 里记一条 {@code httpAudio=true} 的登记就返回，
+	 * 不建源、不读流、不推送（双通道互斥，见那里的注释）。
+	 * 于是只要 HTTP 服务被关掉，又没有别的动作把这条订阅改回 S2C，
+	 * 这个玩家就永远收不到音频——{@code pumpAll} 里根本没有它的音源。
+	 *
+	 * <p>客户端自己会收到 END 并重连、最终回退，但那条路要先耗掉几次退避；
+	 * 服务端在这里主动降级，玩家听感上只断了「一次 END 的传输时间」。
+	 * 两条路都会走到 {@link #subscribe}，而它是幂等的（同方块同频道复用），
+	 * 因此谁先到都不冲突。
+	 *
+	 * <p>降级用的是订阅时上报的带宽/块大小（见 {@link StreamingSub} 的注释），
+	 * 不按默认值重建——弱网玩家正靠这组参数才扛得住。
+	 *
+	 * @return 实际重建成功的订阅数（离线玩家会被跳过）
+	 */
+	public static int failoverHttpSubscribers() {
+		List<StreamingSub> affected = new ArrayList<>();
+		Iterator<Map.Entry<UUID, StreamingSub>> it = STREAMING_SUBS.entrySet().iterator();
+		while (it.hasNext()) {
+			Map.Entry<UUID, StreamingSub> entry = it.next();
+			if (entry.getValue().httpAudio()) {
+				affected.add(entry.getValue());
+				it.remove();
+			}
+		}
+		if (affected.isEmpty()) {
+			return 0;
+		}
+		int rebuilt = 0;
+		for (StreamingSub sub : affected) {
+			ServerPlayer player = sub.player();
+			if (player == null || player.hasDisconnected()) {
+				continue;
+			}
+			try {
+				subscribe(player, sub.pos(), sub.stationId(),
+						sub.bandwidthKbps(), sub.clientMaxChunk(), false);
+				rebuilt++;
+			} catch (Throwable t) {
+				SmileSRadio.LOGGER.warn("HTTP 关闭后重建 S2C 订阅失败：{} @{}",
+						sub.stationId(), sub.pos(), t);
+			}
+		}
+		SmileSRadio.LOGGER.info("HTTP 音频服务关闭：{} 条订阅降级回 S2C（成功 {}）",
+				affected.size(), rebuilt);
+		return rebuilt;
 	}
 
 	/**

@@ -51,10 +51,18 @@ public final class HttpAudioServer {
 		if (next.equals(signature)) {
 			return;
 		}
+		// stop() 之后 server 就被置空了，所以「这次是不是从开启变成关闭」必须提前判。
+		boolean wasRunning = server != null;
 		stop();
 		signature = next;
 		if (!config.enabled()) {
 			SmileSRadio.LOGGER.info("HTTP 高质量音频服务已关闭（BETA）");
+			// <b>关闭时不能只是关端口</b>：HTTP 模式下的订阅在服务端是无源空壳
+			// （subscribe() 只登记不建源），只 stop() 会让这些玩家一条音频都收不到。
+			// 这里把它们按原带宽降级回 S2C，客户端听感上只断一次 END 的传输时间。
+			if (wasRunning) {
+				radiosmile.net.AudioStreamManager.failoverHttpSubscribers();
+			}
 			// 这一行专门为「本地调试却看不到 HTTP 传输」这个反复出现的问题而加。
 			// 常见情形是：老存档的 stations.json 是升级前生成的，没有 http_audio 小节，
 			// 于是 enabled 取默认值 false——但界面上「使用更高质量音频服务」是客户端选项，

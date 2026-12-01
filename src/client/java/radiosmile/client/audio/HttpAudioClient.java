@@ -91,13 +91,39 @@ public final class HttpAudioClient {
 		}
 	}
 
+	/**
+	 * 配置保存后调用：开启时清掉回退记录，<b>关闭时必须把正在播的方块交还 S2C</b>。
+	 *
+	 * <h2>为什么关掉开关不能只 stopAll()</h2>
+	 * HTTP 模式下服务端是<b>空壳订阅</b>（只记状态、不建源、不推包），
+	 * 而客户端的流对象还在 {@code STREAMS} 里。于是关掉开关之后：
+	 * <ul>
+	 *   <li>服务端那边仍按 HTTP 记账，一条 S2C 音频都不会推；</li>
+	 *   <li>客户端 {@code isStreaming(pos)} 仍为 true，{@code AutoSubscriber} 既不算
+	 *       「新频道」也不算「订阅缺失」，<b>永远不重订阅</b>（只有 {@code stale} 分支，
+	 *       而那里刻意只点故障、不发订阅）；</li>
+	 *   <li>混音器看到「玩家还想听 + 没有音源」，判定成故障，开始持续输出底噪。</li>
+	 * </ul>
+	 * 合起来就是用户报的现象：<b>关掉 HTTP 后一直沙沙响、收不到音频包，换台才恢复</b>
+	 * （换台会重建订阅，顺带把通道切回 S2C）。
+	 *
+	 * <p>所以在关闭时逐个方块走 {@link ClientAudioPlayer#handOverToS2C}：
+	 * 拆掉 HTTP 留下的解码器与已解码 PCM，再用 {@code useHttp=false} 重新订阅。
+	 * 必须回主线程——订阅包与播放实例都只允许主线程碰。
+	 */
 	public static void onConfigChanged() {
-		if (!RadioClientConfig.get().useHttpAudio) {
-			stopAll();
-			FALLBACK.clear();
-		} else {
-			FALLBACK.clear();
+		boolean enabled = RadioClientConfig.get().useHttpAudio;
+		Map<Long, StreamTask> running = new ConcurrentHashMap<>(ACTIVE);
+		stopAll();
+		FALLBACK.clear();
+		if (enabled || running.isEmpty()) {
+			return;
 		}
+		for (StreamTask task : running.values()) {
+			Minecraft.getInstance().execute(() ->
+					ClientAudioPlayer.handOverToS2C(task.pos, task.stationId));
+		}
+		SmileSRadio.LOGGER.info("HTTP 高质量音频已关闭：{} 条流交还 S2C 通道", running.size());
 	}
 
 	public static void start(BlockPos pos, String stationId) {
@@ -156,9 +182,13 @@ public final class HttpAudioClient {
 		FALLBACK.add(task.pos.asLong());
 		// 不能走 unsubscribeAudio()：它会清掉 REQUESTED，回退后服务端再回 OK
 		// 时播放意图已经没了，底噪与自动重订阅都会失去依据。
-		// subscribeAudioS2C() 只发送 useHttp=false 的订阅包，保留原有意图。
+		//
+		// 也不能只发一条 useHttp=false 的订阅：这条 HTTP 流留下的解码器和
+		// 已解码 PCM 还挂在播放实例上，而服务端此刻一条 S2C 包都不会推
+		// （它仍按 HTTP 记账）。留着它们等于「有音源、没数据」，
+		// 混音器会判定成故障并持续输出底噪。必须先把这个方块整个拆掉再重订阅。
 		Minecraft.getInstance().execute(() ->
-				ClientRadioNetwork.subscribeAudioS2C(task.pos, task.stationId));
+				ClientAudioPlayer.handOverToS2C(task.pos, task.stationId));
 	}
 
 	private static String bitrateText(int kbps) {
@@ -325,6 +355,13 @@ public final class HttpAudioClient {
 
 		private void run() {
 			while (!stopped) {
+				// 通道已经不可用（玩家关掉了开关，或服务端撤掉了 HTTP 能力）：
+				// 再重连多少次都不会通，直接交还 S2C，别让玩家先吃满退避再听底噪。
+				if (!canUse()) {
+					SmileSRadio.LOGGER.info("HTTP 音频已不可用，交还 S2C：{} @{}", stationId, pos);
+					fallbackToS2C(this);
+					return;
+				}
 				long attemptStart = System.currentTimeMillis();
 				try {
 					openAndStream();

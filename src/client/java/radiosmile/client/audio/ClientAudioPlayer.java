@@ -542,6 +542,46 @@ public final class ClientAudioPlayer {
 	}
 
 	/**
+	 * 把某个方块从 HTTP 通道<b>交还 S2C</b>：拆掉 HTTP 留下的解码器与已解码 PCM，
+	 * 再用 {@code useHttp=false} 重新订阅（<b>保留</b>播放意图）。
+	 *
+	 * <h2>为什么不能只补一条 S2C 订阅</h2>
+	 * HTTP 流停掉之后，播放实例（{@link Stream}）与混音器里的音源都还在。
+	 * 而服务端在 HTTP 模式下是<b>空壳订阅</b>，一条音频都不推。
+	 * 于是混音器看到的状态是「玩家还想听 + 没有数据」，判定成故障，
+	 * 开始持续输出底噪——这正是「关掉 HTTP 后一直沙沙响、换台才好」。
+	 *
+	 * <p>所以这里按 {@code stopInternal} 的同一套顺序拆：
+	 * 停 HTTP → 关解码器 → 摘掉混音器里的音源（{@code removeSource}），
+	 * 但不碰 {@link #REQUESTED}，也不碰音量记录（那是玩家设定）。
+	 * 「没有音源」在混音器里是纯静音，不触发故障底噪；随后到达的 S2C 首块
+	 * 会重建解码器并重新登记音源，声音自然接上。
+	 *
+	 * <p><b>必须主线程调用</b>：订阅包与播放实例都只允许主线程碰。
+	 *
+	 * @param pos       方块坐标
+	 * @param stationId 当前频道；为空时只拆不订阅（调用方随后会自行处理）
+	 */
+	public static void handOverToS2C(BlockPos pos, String stationId) {
+		if (pos == null) {
+			return;
+		}
+		long key = pos.asLong();
+		HttpAudioClient.stop(pos);
+		Stream stream = STREAMS.remove(key);
+		if (stream != null) {
+			stream.close();
+		}
+		PcmSink.INSTANCE.removeSource(key);
+		if (stationId == null || stationId.isBlank()) {
+			return;
+		}
+		// 保留播放意图：玩家只是换了条通道，并没有关台。
+		noteStreamRequested(pos);
+		radiosmile.client.radio.ClientRadioNetwork.subscribeAudioS2C(pos, stationId);
+	}
+
+	/**
 	 * 因<b>故障</b>停止某个方块的播放，但<b>保留播放意图</b>。
 	 *
 	 * <h2>与 {@link #stop(BlockPos)} 的区别</h2>
