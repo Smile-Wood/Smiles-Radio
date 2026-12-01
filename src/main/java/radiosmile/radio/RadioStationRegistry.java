@@ -23,7 +23,9 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
+import radiosmile.DebugMode;
 import radiosmile.SmileSRadio;
+import radiosmile.net.http.HttpAudioConfig;
 
 /**
  * 服务端电台配置的加载、校验与临时文件（拼接音频）缓存管理。
@@ -63,6 +65,27 @@ public final class RadioStationRegistry {
 	public static final String EXAMPLE_ID = "example";
 	/** 示例音频 / 图标所在目录名，会被哈希与加载流程整体排除。 */
 	private static final String EXAMPLE_ASSETS_DIR = "example";
+	/** 顶层频道列表的键名。写进用户文件，故用英文、不翻译。 */
+	private static final String STATIONS_KEY = "stations";
+	/** 顶层 {@code stations} 的说明文字键名（下划线开头 = 给人看的注释，不会被当成配置读）。 */
+	private static final String DESC_STATIONS_KEY = "_说明_stations";
+	/**
+	 * 顶层 {@code stations} 的说明文字。
+	 *
+	 * <p>提成常量是因为 {@link #writeDefaultIndex}（整份新建）与
+	 * {@link #addDefaultStations}（加载时补缺失）要写同一段话：
+	 * 这两条路径对用户是同一件事，分散成两份字面量迟早会不一致。
+	 */
+	private static final String DESC_STATIONS =
+		"电台列表：每个元素是一个频道，至少要有 id（频道标识，同一文件内不能重复）"
+		+ "与 file（audio/ 下的文件名、子目录、.txt 播放列表，或 http 直播地址）。"
+		+ "mode 决定播放方式：block/false/0 单曲循环，sequence/loop/true/1 按列表顺序循环，"
+		+ "random 随机播放（各客户端听到的顺序一致）；rate 只影响列表右侧显示的频率档位。"
+		+ "id 为 " + EXAMPLE_ID + " 的条目只是示范、不会被加载，把 id 改成别的名字即正式生效";
+	/** 正常补齐缺失键时的备份后缀：原文件复制成 {@code stations.json.bak}。 */
+	private static final String BACKUP_SUFFIX = ".bak";
+	/** 顶层整份文件无法解析时的备份后缀：{@code stations.json.broken.bak}。 */
+	private static final String BROKEN_BACKUP_SUFFIX = ".broken.bak";
 
 	private static volatile List<RadioStation> stations = List.of();
 	private static volatile Map<String, String> fileHashes = Map.of();
@@ -376,11 +399,35 @@ public final class RadioStationRegistry {
 
 	private static List<RadioStation> readIndex() {
 		Path index = baseDir.resolve(INDEX_NAME);
-		if (!Files.exists(index)) {
+		// 记下「这份文件是不是这一轮刚生成的」：刚生成的默认文件就是按代码里的
+		// 键表写的，必然一个键都不缺，因此不必再走一遍 diff
+		// （否则每次删配置重启都会白多一个 .bak）。
+		boolean justCreated = !Files.exists(index);
+		if (justCreated) {
 			writeDefaultIndex(index);
 		}
 		try (Reader reader = Files.newBufferedReader(index, StandardCharsets.UTF_8)) {
-			JsonElement root = JsonParser.parseReader(reader);
+			// 注意变量名：下面（同一个 try 块里）还有一个频道列表变量 parsed，
+			// 同块同名会编译不过，所以解析结果单独叫 parsedRoot。
+			JsonElement parsedRoot = null;
+			try {
+				parsedRoot = JsonParser.parseReader(reader);
+			} catch (RuntimeException e) {
+				// 整份文件语法错误（少个逗号、多个括号、编辑器存成半截）。
+				// 这里不直接放弃：交给下面 prepareConfig(parsed == null) 走
+				// 「备份成 stations.json.broken.bak → 重建默认配置 → 继续加载」，
+				// 玩家的频道至少还有一份备份能抄回来，而不是一片空白。
+				SmileSRadio.LOGGER.warn("电台配置 {} 语法错误，无法解析：{}", index, e.getMessage());
+			}
+
+			// <b>先按代码里的键表把配置补齐，再读字段——顺序是硬要求</b>。
+			//
+			// 补齐会把这一版新增的顶层键补进 root，下面的 readTopLevel* 与
+			// {@link HttpAudioConfig#fromJson} 才读得到它们。反过来写
+			// （先读字段、后补齐）的后果是：老配置这一次加载仍然读不到 http_audio，
+			// 非得再重启一次才生效——用户看到的现象是「日志说补齐了，
+			// 但服务还是没起来」，最难查的那种半生效。
+			JsonObject root = prepareConfig(parsedRoot, index, justCreated);
 
 			// <b>顶层非频道字段：ffmpeg 可执行文件路径</b>（频道列表之外，用户要求）。
 			//
@@ -388,17 +435,15 @@ public final class RadioStationRegistry {
 			// 多版本共存需要指定某个特定构建），或根本没有安装名就叫 ffmpeg 的程序。
 			// 允许在这里写绝对路径，转码预热就会用它。
 			//
-			// 只在"配置文件由对象构成"时读取（老格式是裸数组，没有地方放顶层字段），
-			// 读不到/为空都表示"用 PATH 里的 ffmpeg"，不影响既有部署。
-			if (root.isJsonObject()) {
-				readTopLevelFfmpeg(root.getAsJsonObject());
-				readTopLevelTargetLoudness(root.getAsJsonObject());
-				readTopLevelCacheLimit(root.getAsJsonObject());
-			}
+			// 走到这里 root 一定是对象：老的裸数组格式已经在补齐时被包成
+			// {"stations": [...]}，所以下面全部按对象读，不再分两种格式，
+			// 也就不会出现「补齐了但字段还是按老分支读」的错位。
+			readTopLevelFfmpeg(root);
+			readTopLevelTargetLoudness(root);
+			readTopLevelCacheLimit(root);
+			httpAudioConfig = HttpAudioConfig.fromJson(root);
 
-			JsonArray arr = root.isJsonObject()
-					? root.getAsJsonObject().getAsJsonArray("stations")
-					: root.getAsJsonArray();
+			JsonArray arr = root.getAsJsonArray(STATIONS_KEY);
 			if (arr == null) {
 				return List.of();
 			}
@@ -422,6 +467,223 @@ public final class RadioStationRegistry {
 			SmileSRadio.LOGGER.error("读取电台配置失败 {}", index, e);
 			return List.of();
 		}
+	}
+
+	/**
+	 * <b>加载前按「代码里的键表」把配置补成可以安全读取的结构，必要时写回文件；幂等。</b>
+	 *
+	 * <h2>为什么不再记版本号</h2>
+	 * 这里曾经有一个写进文件的 {@code configVersion}：加载时按它判断「这份文件是哪一版结构」，
+	 * 旧了就补缺失的顶层键。它能工作，但判据在<b>文件里</b>：谁把那个数字改错、抄坏，
+	 * 或者从别处拷了一份配置过来，补齐逻辑就整套失灵；而且每新增一个顶层键都得记得
+	 * 同时升版本号——忘了就永远补不上，症状还特别安静（读取端一路回退默认值，
+	 * 日志看起来一切正常）。
+	 *
+	 * <p>现在判据只有一条：<b>代码里的键表和文件里的键做一次 diff</b>。缺哪个补哪个，
+	 * 一个都不缺就什么也不做。「这份文件是不是最新的」由 diff 结果自己回答
+	 * ——<b>幂等 diff 就是判据</b>。新增顶层键时只需要在下面加一行 helper 调用，
+	 * 不用记得升任何号，老配置下次启动自动补齐。
+	 *
+	 * <h2>幂等：第二次加载必须零 IO</h2>
+	 * 「已是最新」的定义是<b>本次一个键都没补、也没有做任何格式修复</b>。
+	 * 此时本方法在写下任何东西之前就返回：不备份、不写盘、不打汇总 INFO，
+	 * 于是正常启动是一次纯读。这是去掉版本号之后「怎么知道不用改」的唯一依据，
+	 * 所以下面每个 helper 都必须写成「has 才跳过」——任何一处无条件 add 都会变成
+	 * 每次启动都重写一遍用户配置、再多出一个 .bak。
+	 *
+	 * <h2>只增不改</h2>
+	 * 已经存在的键<b>一个字符都不动</b>：用户手填的 ffmpeg 路径、目标电平、缓存上限、
+	 * 端口、频道列表全部原样保留，补的只是「文件里还没有」的键。
+	 * 老文件里如果还留着上个版本写的 {@code configVersion}，这里同样不去删它
+	 * ——同样属于「只增不改」。
+	 *
+	 * <h2>写前备份</h2>
+	 * 有任何改动时先把原文件复制成 {@code stations.json.bak}（重名追加时间戳），
+	 * 再写回内存里这份 root。写盘失败只 WARN 并用内存 root 继续读取：
+	 * 配置读取绝不能因为「盘只读」这类原因整体失败。
+	 *
+	 * <h2>格式修复的边界</h2>
+	 * 只修<b>没有歧义</b>的两种：
+	 * <ul>
+	 *   <li>顶层是裸数组（早期格式）→ 包成 {@code {"stations": [...]}}，条目原样搬进去；</li>
+	 *   <li>顶层是标量或整份文件语法错误 → 原文件备份成 {@code stations.json.broken.bak}，
+	 *       重建默认配置，<b>然后按新文件继续加载</b>（不再返回 null 让频道列表变空）。</li>
+	 * </ul>
+	 * <b>可能承载用户数据、又存在多种合理改法的，一律只报警不动</b>：
+	 * {@code http_audio} 存在但不是对象、{@code stations} 存在但不是数组。
+	 * 这两种情况下读取端本来就各自回退默认值（{@link HttpAudioConfig#fromJson}、
+	 * {@link #readIndex()}），再打一条 WARN 说明实际类型就够了——改成什么形状应该由人决定，
+	 * 模组替人猜一次，猜错就是把人写的数据冲掉。
+	 *
+	 * <h2>唯一的一个例外：调试环境里新补的 {@code http_audio} 是开着的</h2>
+	 * 「只补缺失」如果只是往文件里塞一个 {@code enabled=false} 的小节，
+	 * 对本地 Debug 调试的人几乎没有帮助：小节补了、日志也说了，但服务依然不启动，
+	 * 现象一模一样。所以留了一个范围极窄的例外，三个条件<b>同时</b>成立才生效：
+	 * <ol>
+	 *   <li><b>这一节是本次新补的</b>：文件里已有 {@code http_audio}（哪怕 enabled=false）
+	 *       就一个字都不动——用户显式写下的选择必须被尊重；</li>
+	 *   <li><b>当前 JVM 处于调试环境</b>（{@link DebugMode#verbose()}：挂着 JDWP 调试器，
+	 *       或显式 {@code -Dradiosmile.debug=true} / {@code RADIOSMILE_DEBUG=1}）；</li>
+	 *   <li><b>只绑本机</b>：写的是 {@code bind=127.0.0.1}（{@link HttpAudioConfig#DEV_BIND}），
+	 *       不是 DEFAULT 的 {@code 0.0.0.0}。</li>
+	 * </ol>
+	 * 正式服不会有人挂着调试器跑，第 2 条根本不成立；就算真有，第 3 条也把监听限制在
+	 * 回环地址，局域网里的玩家连不上。<b>暴露面的边界是监听地址，不是开关</b>。
+	 *
+	 * @param parsed      刚从磁盘解析出来的 JSON 根节点；整份文件语法错误时为 {@code null}
+	 * @param index       {@code stations.json} 的绝对路径（备份与写回都针对它）
+	 * @param justCreated 本次加载是否刚由 {@link #writeDefaultIndex} 创建
+	 *                    （新建的文件就是按下面的键表生成的，必然不缺键，无需 diff）
+	 * @return 可以按对象读取的根节点；<b>永远不为 {@code null}</b>
+	 */
+	private static JsonObject prepareConfig(JsonElement parsed, Path index, boolean justCreated) {
+		JsonObject root;
+		// 是否做过「格式修复」。它与「补了哪些键」一起构成写盘判据：
+		// 只补键不修格式要写盘，只修格式（裸数组）不补键也要写盘。
+		boolean repaired = false;
+		if (parsed != null && parsed.isJsonObject()) {
+			root = parsed.getAsJsonObject();
+		} else if (parsed != null && parsed.isJsonArray()) {
+			// 早期格式：顶层直接是数组。包成对象后才能承载顶层键；
+			// 数组本身原样放回 stations，条目内容一个字节都不改。
+			root = new JsonObject();
+			root.add(STATIONS_KEY, parsed.getAsJsonArray());
+			repaired = true;
+			SmileSRadio.LOGGER.info("电台配置 {} 的顶层是数组（早期格式），已包成对象再用（条目一个字段都没动）",
+					INDEX_NAME);
+		} else {
+			// 顶层是标量 / 整份文件语法错误（parsed == null）：它已经不能当配置读了，
+			// 但里面可能有人手抄进去的东西，所以先原样备份，再重建默认配置。
+			return rebuildBrokenConfig(index);
+		}
+
+		if (justCreated) {
+			// 刚写出的默认文件就是按下面的键表生成的，必然一个键都不缺：
+			// 再走一遍 diff 只会白算。
+			return root;
+		}
+
+		// <b>键表遍历（只增不改）</b>：每个 helper 内部都是「has 才跳过」。
+		// 新增顶层键时在这里加一行即可，不需要任何版本号。
+		List<String> patched = new ArrayList<>();
+		addDefaultFfmpeg(root, patched);
+		addDefaultTargetLoudness(root, patched);
+		addDefaultCacheLimit(root, patched);
+		addDefaultStations(root, patched);
+		// http_audio 不能套用上面三个 helper 的写法——它没有「单键缺失」这种半残状态可补：
+		// {@link HttpAudioConfig#fromJson} 要么整节读到、要么整节回退默认，
+		// 所以只有「整节缺失」才需要动手。而 addDefaultJson 是<b>无条件</b>
+		// root.add(HTTP_AUDIO 键, 默认对象)：一旦在「已存在」时调用，用户改过的端口、开关、
+		// 码率档位会被一次性全部冲掉——这是整条路径上最危险的一行，必须自己判空。
+		boolean devHttpAudio = false;
+		boolean addedHttpAudio = false;
+		JsonElement rawHttpAudio = root.get(HttpAudioConfig.KEY);
+		if (rawHttpAudio == null || rawHttpAudio.isJsonNull()) {
+			// 只在真的要补的时候才问「是不是调试环境」：正常启动（无缺失）走不到这里，
+			// 不会因为 DebugMode 去扫线程列表。
+			devHttpAudio = DebugMode.verbose();
+			HttpAudioConfig.addDefaultJson(root, devHttpAudio);
+			patched.add(HttpAudioConfig.KEY);
+			addedHttpAudio = true;
+		} else if (!rawHttpAudio.isJsonObject()) {
+			// 存在但不是对象（例如手滑写成 "http_audio": false）：<b>不修</b>。
+			// 「已经存在的键一个都不覆盖」是硬底线，而这一条恰恰是用户写过内容的键——
+			// 哪怕写错了，也该由人来决定改成什么。但它确实会让 fromJson 静默回退 DEFAULT
+			// （服务永远不启动），所以必须出声，否则又是一个「日志里看不出问题」的坑。
+			// 注意日志文案里不要写相邻的花括号对：SLF4J 会把那一对当占位符吃掉，
+			// 于是本该是提示文字的地方变成「（实际是 」这种断句。
+			SmileSRadio.LOGGER.warn("{} 里的 {} 存在但不是对象（实际是 {}），已按默认值处理（HTTP 服务关闭）；"
+							+ "请把它改成一个 JSON 对象，形如 左花括号 若干字段 右花括号 的小节",
+					INDEX_NAME, HttpAudioConfig.KEY, rawHttpAudio.getClass().getSimpleName());
+		}
+
+		// <b>幂等判据</b>：一个键都没补、也没有格式修复 → 已是最新，零 IO 直接返回。
+		// 正常启动（文件已是当前结构）就是走这一条：不备份、不写盘、不打 INFO。
+		if (patched.isEmpty() && !repaired) {
+			return root;
+		}
+
+		// 有改动才写：先备份再落盘，失败只 WARN 并用内存 root 继续。
+		String summary = patched.isEmpty() ? "（无缺键，仅修复顶层格式）" : String.join(", ", patched);
+		try {
+			// 重名时追加时间戳：同一个文件可能被自动改写多次，
+			// 不覆盖上一次的备份，用户永远能回滚到任意一次之前。
+			Path backup = backupIndex(index, BACKUP_SUFFIX);
+			// 写回的是内存里这个 root：它已经是「原文件全部内容 + 补上的键」，
+			// 直接序列化即可，不需要再从磁盘读一次。
+			Files.writeString(index, GSON.toJson(root), StandardCharsets.UTF_8);
+			SmileSRadio.LOGGER.info("电台配置已按代码里的键表补齐：新增 {}；原文件备份在 {}（已有键一个都没改）",
+					summary, backup);
+			if (addedHttpAudio && devHttpAudio) {
+				// 开发分支也必须说清楚：为什么它自己开了、开的范围有多大（只有本机）、
+				// 以及怎么关掉。不解释清楚，用户会以为模组擅自对外开了端口。
+				SmileSRadio.LOGGER.info("检测到调试器（或已显式打开调试日志），新补的 http_audio 已按开发默认开启，"
+							+ "且只监听 {}:{}；不需要就把它改成 false",
+					HttpAudioConfig.DEV_BIND, HttpAudioConfig.DEFAULT_PORT);
+			} else if (addedHttpAudio) {
+				// 必须 INFO 而不是 DEBUG：用户补齐后最关心的是「那我现在能用了吗」，
+				// 而答案是「还不能」——补的只是小节，开关仍然是关的。
+				// 开端口等于多一个对外暴露面，模组不替用户做这个决定。
+				SmileSRadio.LOGGER.info("HTTP 高质量音频服务仍是关闭状态：本次只补了 http_audio 小节，"
+							+ "要用请把 {} 里的 http_audio.enabled 改成 true（开端口是对外暴露面，不替你打开）",
+					INDEX_NAME);
+			}
+		} catch (IOException e) {
+			// 写盘失败（只读盘、权限、备份名冲突……）不能让配置加载整体失败：
+			// root 已经在内存里补齐了，这一次照常按它解析，下次启动会再试。
+			SmileSRadio.LOGGER.warn("电台配置补齐后写盘失败（{}），本次仅在内存里按补齐后的结构解析，下次启动会重试",
+					index, e);
+		}
+		return root;
+	}
+
+	/**
+	 * 顶层完全没法当配置读时（标量、整份语法错误）的恢复路径：<b>备份原件 → 重建默认配置</b>。
+	 *
+	 * <p>旧实现在这里返回 {@code null}，调用方随即 {@code return List.of()}——
+	 * 于是玩家的频道列表凭空清空，而其实那份文件多半只是顶层格式不对、内容还在。
+	 * 现在改成「备份 + 重建 + 按新文件继续」：最坏情况是回到默认配置，
+	 * 但原件一定在 {@code stations.json.broken.bak} 里躺着，用户可以自己抄回来。
+	 *
+	 * @return 重建后的根对象（由 {@link #writeDefaultIndex} 生成，永远非 {@code null}）
+	 */
+	private static JsonObject rebuildBrokenConfig(Path index) {
+		Path backup = null;
+		try {
+			if (Files.exists(index)) {
+				backup = backupIndex(index, BROKEN_BACKUP_SUFFIX);
+			}
+		} catch (IOException e) {
+			// 备份失败也要继续：能重建总比整份读不出来强。但必须说清楚
+			// 「原件没备份成功」，否则用户会以为还能回滚。
+			SmileSRadio.LOGGER.warn("电台配置 {} 无法解析，且备份失败（{}）；将直接重建默认配置，"
+							+ "原文件内容可能已被覆盖", index, e.getMessage());
+		}
+		if (backup != null) {
+			SmileSRadio.LOGGER.warn("电台配置 {} 无法作为配置读取（顶层既不是对象也不是数组），"
+							+ "已把原文件备份为 {} 并重建默认配置；"
+							+ "如果你在里面手写过频道，请从备份里把 stations 的内容抄回来",
+					index, backup);
+		}
+		return writeDefaultIndex(index);
+	}
+
+	/**
+	 * 把 {@code index} 复制成同目录下的备份，返回备份路径。
+	 *
+	 * <p>名字固定（{@code stations.json.bak} 或 {@code stations.json.broken.bak}），
+	 * <b>只有重名时才追加时间戳</b>：正常情况用户永远只看到两个确定的文件名，
+	 * 不用在一堆带时间戳的 .bak 里猜哪个是补键之前的原样。
+	 *
+	 * @param suffix 备份后缀（含点），见 {@link #BACKUP_SUFFIX} / {@link #BROKEN_BACKUP_SUFFIX}
+	 */
+	private static Path backupIndex(Path index, String suffix) throws IOException {
+		Path backup = index.resolveSibling(INDEX_NAME + suffix);
+		if (Files.exists(backup)) {
+			backup = index.resolveSibling(INDEX_NAME + suffix + "-" + System.currentTimeMillis());
+		}
+		Files.copy(index, backup);
+		return backup;
 	}
 
 	/**
@@ -457,6 +719,13 @@ public final class RadioStationRegistry {
 	 * 原样播放（不做任何压缩）。
 	 */
 	private static volatile float targetLoudness = DEFAULT_TARGET_LOUDNESS;
+
+	/** 当前 HTTP 音频服务配置；服务端启动时由 {@link #readIndex()} 更新。 */
+	private static volatile HttpAudioConfig httpAudioConfig = HttpAudioConfig.DEFAULT;
+
+	public static HttpAudioConfig httpAudio() {
+		return httpAudioConfig;
+	}
 
 	/** 当前生效的目标电平（LUFS）；{@code >= 0} 表示归一化已关闭。 */
 	public static float targetLoudness() {
@@ -588,6 +857,163 @@ public final class RadioStationRegistry {
 		SmileSRadio.LOGGER.info("已按配置指定 ffmpeg：{}", configured);
 	}
 
+/**
+	 * 写入默认的 {@code ffmpeg} 顶层小节（新建配置时用）。
+	 *
+	 * <p>与 {@link #addDefaultFfmpeg(JsonObject, List)} 的区别只是不收集「补了哪些」，
+	 * 供首次生成配置的路径调用——那时整份文件都是新的，无所谓"补"。
+	 */
+	private static void addDefaultFfmpeg(JsonObject root) {
+		addDefaultFfmpeg(root, null);
+	}
+
+	/**
+	 * <b>只在缺失时</b>补上 {@code ffmpeg} 与它的说明（加载时按需补齐用）。
+	 *
+	 * <p>为什么必须是「has 才跳过」而不是无条件 {@code addProperty}：
+	 * 这个方法的一半调用者在加载路径上，而那条路径的核心承诺是
+	 * <b>用户已填的值一个都不改</b>。{@code JsonObject.addProperty} 是覆盖语义，
+	 * 一旦无条件调用，服主手填的 ffmpeg 绝对路径就会被空串顶掉——
+	 * 表现是「配置被补过之后就再也转不了码」，而且没有任何日志提示。
+	 *
+	 * <p><b>幂等是硬要求</b>：本方法在「文件已经是当前结构」时必须一个字段都不写，
+	 * 因为调用方（{@link #prepareConfig}）用「有没有补过键」当作要不要写盘的判据。
+	 * 任何一处无条件 {@code add} 都会让正常启动每次都重写一遍用户配置、再多一个 .bak。
+	 *
+	 * @param added 收集「本次补了哪些键」用于写一条汇总日志；
+	 *              传 {@code null} 表示调用方不需要（首次生成配置的路径）
+	 */
+	private static void addDefaultFfmpeg(JsonObject root, List<String> added) {
+		boolean changed = false;
+		if (!root.has("ffmpeg")) {
+			// 空串 = 用系统 PATH 里的 ffmpeg，绝大多数情况保持默认即可。
+			root.addProperty("ffmpeg", "");
+			changed = true;
+		}
+		if (!root.has("_说明_ffmpeg")) {
+			root.addProperty("_说明_ffmpeg", "ffmpeg 可执行文件的完整路径。留空则使用系统 PATH 里的 ffmpeg；"
+					+ "仅当服务器上 ffmpeg 不在 PATH、或需要指定某个特定版本时才填"
+					+ "（例如 C:\\tools\\ffmpeg\\bin\\ffmpeg.exe 或 /usr/local/bin/ffmpeg）");
+			// 说明文字同样按「键表里的一项」处理：缺了就补，补了就算一次变更。
+			// 否则会出现「内存里补了、文件里没写」的半生效状态——
+			// 下一次启动又要再补一遍，而且永远落不了盘。
+			changed = true;
+		}
+		if (changed && added != null) {
+			added.add("ffmpeg");
+		}
+	}
+
+	/** 写入默认的 {@code targetLoudness} 顶层小节（新建配置时用，语义同 {@link #addDefaultFfmpeg}）。 */
+	private static void addDefaultTargetLoudness(JsonObject root) {
+		addDefaultTargetLoudness(root, null);
+	}
+
+	/**
+	 * <b>只在缺失时</b>补上 {@code targetLoudness} 与它的说明（加载时按需补齐用，幂等要求同 {@link #addDefaultFfmpeg}）。
+	 *
+	 * <p>为什么要这么长一段说明写进用户文件：这个键的默认值 -19 有来历
+	 * （见 {@link #DEFAULT_TARGET_LOUDNESS} 的注释），但用户打开配置时看不到代码注释，
+	 * 只看到一个负数很容易以为写错了而改成 0——那等于关掉归一化，
+	 * 于是「本地台明显偏小」的老问题会原样回来。说明写进文件就不会丢。
+	 */
+	private static void addDefaultTargetLoudness(JsonObject root, List<String> added) {
+		boolean changed = false;
+		if (!root.has("targetLoudness")) {
+			root.addProperty("targetLoudness", DEFAULT_TARGET_LOUDNESS);
+			changed = true;
+		}
+		if (!root.has("_说明_targetLoudness")) {
+			root.addProperty("_说明_targetLoudness",
+					"逐曲响度归一化的目标电平（LUFS），默认 " + DEFAULT_TARGET_LOUDNESS
+							+ "；填 0 或正数表示关闭。"
+							+ "开启后服务器会在预热阶段用 ffmpeg 实测每首曲目的响度，"
+							+ "结果存进 cache/loudness/（按文件哈希命名），播放时按"
+							+ "「目标电平 − 实测电平」自动换算增益下发，"
+							+ "多首不同母带的曲子响度就能对齐。"
+							+ "实测只在首次预热时做一次，改这个目标值立刻生效、不用重测；"
+							+ "要重测某首，删掉 cache/loudness/ 下对应条目再重载配置即可。"
+							+ "默认值 -19 是按网络电台的实测电平定的：本地曲目对齐网络电台，"
+							+ "网络电台本身原样透传、不做任何处理。"
+							+ "只衰减不放大——比目标还轻的曲子保持原电平，不会被抬起来");
+			// 缺说明也算一次变更，理由同 {@link #addDefaultFfmpeg}。
+			changed = true;
+		}
+		if (changed && added != null) {
+			added.add("targetLoudness");
+		}
+	}
+
+	/** 写入默认的 {@code cache_limit_mb} 顶层小节（新建配置时用，语义同 {@link #addDefaultFfmpeg}）。 */
+	private static void addDefaultCacheLimit(JsonObject root) {
+		addDefaultCacheLimit(root, null);
+	}
+
+	/**
+	 * <b>只在缺失时</b>补上 {@code cache_limit_mb} 与它的说明（加载时按需补齐用，幂等要求同 {@link #addDefaultFfmpeg}）。
+	 *
+	 * <p>补的值是 {@code 0}（自动），因为 {@link CacheBudget} 会按磁盘剩余空间推算上限：
+	 * 写死一个数字在别人的机器上一定不合适（小盘会被撑爆、大盘白白浪费）。
+	 */
+	private static void addDefaultCacheLimit(JsonObject root, List<String> added) {
+		boolean changed = false;
+		if (!root.has("cache_limit_mb")) {
+			root.addProperty("cache_limit_mb", 0);
+			changed = true;
+		}
+		if (!root.has("_说明_cache_limit_mb")) {
+			root.addProperty("_说明_cache_limit_mb",
+					"缓存总上限（MB）。填 0 或不填 = 按磁盘剩余空间自动决定，推荐保持 0。"
+							+ "自动规则：缓存最多占用「清理缓存后的可用空间」的 25%，"
+							+ "并且磁盘余量低于 800MB 时完全停止写入缓存（只在线播放）——"
+							+ "避免把磁盘写满导致 Minecraft 写存档失败。"
+							+ "空间越紧自动降质转码：128k → 96k → 64k。"
+							+ "超出上限的部分按「最后访问时间」从旧到新删除，"
+							+ "所以常听的曲子会被保留，久放不播的会先被清掉。"
+							+ "手动填一个数值可以压得更紧（例如 300），"
+							+ "但实际生效值不会超过可用空间的 60%，填再大也不会写满磁盘");
+			// 缺说明也算一次变更，理由同 {@link #addDefaultFfmpeg}。
+			changed = true;
+		}
+		if (changed && added != null) {
+			added.add("cache_limit_mb");
+		}
+	}
+
+	/**
+	 * <b>只在缺失时</b>补上 {@code stations} 与它的说明（加载时按需补齐用，幂等要求同 {@link #addDefaultFfmpeg}）。
+	 *
+	 * <p>补的是<b>空数组</b>，不是示例条目：这份文件是用户的，往里塞五条
+	 * {@code example} 频道会让他打开配置时以为模组给自己加了几个假台
+	 * （虽然保留 id 的条目根本不会被加载）。示例只在「文件本就不存在、
+	 * 整份由模组生成」时写（见 {@link #writeDefaultIndex}）——
+	 * 那是模组的地盘，用户本来就没写过东西。
+	 *
+	 * <p>{@code "stations": null} 也算缺失：它和「键不存在」在读端完全是同一个结果
+	 * （列表为空），但 null 是一个明显没写完的状态，包成空数组没有歧义。
+	 */
+	private static void addDefaultStations(JsonObject root, List<String> added) {
+		boolean changed = false;
+		if (!root.has(STATIONS_KEY) || root.get(STATIONS_KEY).isJsonNull()) {
+			root.add(STATIONS_KEY, new JsonArray());
+			changed = true;
+		} else if (!root.get(STATIONS_KEY).isJsonArray()) {
+			// 存在但不是数组（例如手滑写成 "stations": {...}）：<b>不修</b>，只出声。
+			// 与 http_audio 同理：这是用户写过内容的键，改成什么形状该由人决定。
+			// 读端本来就会因为取不到数组而返回空列表，这里补一条 WARN 让人知道为什么是空的。
+			SmileSRadio.LOGGER.warn("{} 里的 {} 存在但不是数组（实际是 {}），已按空列表处理；"
+					+ "请把它改成一个 JSON 数组，每个元素是一个频道对象",
+					INDEX_NAME, STATIONS_KEY, root.get(STATIONS_KEY).getClass().getSimpleName());
+		}
+		if (!root.has(DESC_STATIONS_KEY)) {
+			root.addProperty(DESC_STATIONS_KEY, DESC_STATIONS);
+			changed = true;
+		}
+		if (changed && added != null) {
+			added.add(STATIONS_KEY);
+		}
+	}
+
 	/**
 	 * 自动创建配置文件 {@code stations.json}，并在其中放入示例条目。
 	 *
@@ -599,43 +1025,31 @@ public final class RadioStationRegistry {
 	 * </ul>
 	 * 服主只需把示例的 id 改成别的名字，它就成为正式电台。
 	 */
-	private static void writeDefaultIndex(Path index) {
+	private static JsonObject writeDefaultIndex(Path index) {
 		JsonObject root = new JsonObject();
 
 		// <b>顶层：ffmpeg 可执行文件路径</b>（频道列表之外，用户要求）。
 		// 空串 = 用系统 PATH 里的 ffmpeg，绝大多数情况保持默认即可。
-		root.addProperty("ffmpeg", "");
-		root.addProperty("_说明_ffmpeg", "ffmpeg 可执行文件的完整路径。留空则使用系统 PATH 里的 ffmpeg；"
-				+ "仅当服务器上 ffmpeg 不在 PATH、或需要指定某个特定版本时才填"
-				+ "（例如 C:\\tools\\ffmpeg\\bin\\ffmpeg.exe 或 /usr/local/bin/ffmpeg）");
+		addDefaultFfmpeg(root);
 
 		// <b>逐曲响度归一化</b>：实测电平进缓存元数据，播放时按曲换算增益
-		root.addProperty("targetLoudness", DEFAULT_TARGET_LOUDNESS);
-		root.addProperty("_说明_targetLoudness",
-				"逐曲响度归一化的目标电平（LUFS），默认 " + DEFAULT_TARGET_LOUDNESS
-						+ "；填 0 或正数表示关闭。"
-						+ "开启后服务器会在预热阶段用 ffmpeg 实测每首曲目的响度，"
-						+ "结果存进 cache/loudness/（按文件哈希命名），播放时按"
-						+ "「目标电平 − 实测电平」自动换算增益下发，"
-						+ "多首不同母带的曲子响度就能对齐。"
-						+ "实测只在首次预热时做一次，改这个目标值立刻生效、不用重测；"
-						+ "要重测某首，删掉 cache/loudness/ 下对应条目再重载配置即可。"
-						+ "默认值 -19 是按网络电台的实测电平定的：本地曲目对齐网络电台，"
-						+ "网络电台本身原样透传、不做任何处理。"
-						+ "只衰减不放大——比目标还轻的曲子保持原电平，不会被抬起来");
+		addDefaultTargetLoudness(root);
 
 		// <b>缓存总上限</b>：缺省按磁盘剩余空间自动决定（推荐）
-		root.addProperty("cache_limit_mb", 0);
-		root.addProperty("_说明_cache_limit_mb",
-				"缓存总上限（MB）。填 0 或不填 = 按磁盘剩余空间自动决定，推荐保持 0。"
-						+ "自动规则：缓存最多占用「清理缓存后的可用空间」的 25%，"
-						+ "并且磁盘余量低于 800MB 时完全停止写入缓存（只在线播放）——"
-						+ "避免把磁盘写满导致 Minecraft 写存档失败。"
-						+ "空间越紧自动降质转码：128k → 96k → 64k。"
-						+ "超出上限的部分按「最后访问时间」从旧到新删除，"
-						+ "所以常听的曲子会被保留，久放不播的会先被清掉。"
-						+ "手动填一个数值可以压得更紧（例如 300），"
-						+ "但实际生效值不会超过可用空间的 60%，填再大也不会写满磁盘");
+		addDefaultCacheLimit(root);
+
+		// HTTP 高质量音频服务（BETA）：默认关闭，服主显式开启才会监听端口。
+		//
+		// <b>调试环境里和补齐路径保持同一条规则</b>：只要「这一节是模组自己补出来的」，
+		// 就按运行环境决定开关——调试器在就 enabled=true 且只绑 {@link HttpAudioConfig#DEV_BIND}，
+		// 否则 enabled=false。
+		//
+		// 为什么不再区分「首次生成」与「加载时补缺失」：两条路径对用户是同一件事
+		// ——<b>这一节不是他写的</b>。同一个现象（删掉配置后本地调试又没有 HTTP 了）
+		// 如果只在补齐路径上自动打开，规则就变成「取决于你的文件是新是旧」，
+		// 既难解释也难预测。统一成一句话：模组补的 http_audio 在调试环境里是开的、
+		// 且只绑回环地址；用户自己写的这一节一个字都不动（见 {@link #prepareConfig}）。
+		HttpAudioConfig.addDefaultJson(root, DebugMode.verbose());
 
 		// 配置说明：写进文件本身，服主打开就能看懂，不必回来翻文档。
 		root.addProperty("_说明_播放模式", "mode 可选值见下面的示例条目；"
@@ -667,17 +1081,30 @@ public final class RadioStationRegistry {
 				"示例5：网络直播流（file 直接写 http 地址，不能写进 txt）",
 				EXAMPLE_ASSETS_DIR + "/webradio.png", "https://example.com/stream.mp3",
 				"block"));
-		root.add("stations", arr);
+		// 说明紧挨着列表写：打开文件第一眼就能看到「这个数组是什么、每个元素要填什么」。
+		root.addProperty(DESC_STATIONS_KEY, DESC_STATIONS);
+		root.add(STATIONS_KEY, arr);
 
 		try {
 			Files.writeString(index, GSON.toJson(root), StandardCharsets.UTF_8);
 			SmileSRadio.LOGGER.info("已自动创建电台配置 {}，其中 id 为 {} 的条目不会被加载",
 					index, EXAMPLE_ID);
+			// 和补齐路径（{@link #prepareConfig}）说同一句话：
+			// 只要这一节是模组补出来的，就要交代「为什么它自己开着」以及「开的范围有多大」，
+			// 否则用户会以为模组擅自对外开了端口。两条路径行为一致，说明也必须一致。
+			if (DebugMode.verbose()) {
+				SmileSRadio.LOGGER.info("检测到调试器（或已显式打开调试日志），新生成配置里的 http_audio 已按开发默认开启，"
+								+ "且只监听 {}:{}；不需要就把它改成 false",
+						HttpAudioConfig.DEV_BIND, HttpAudioConfig.DEFAULT_PORT);
+			}
 			// 顺手生成一份 txt 播放列表示例，让"示例4"能直接参考格式
 			writeSampleTxt();
 		} catch (IOException e) {
 			SmileSRadio.LOGGER.error("写入电台配置失败", e);
 		}
+		// 返回内存里这份 root：即便写盘失败，调用方（{@link #rebuildBrokenConfig}）
+		// 也能拿它在内存里按默认配置继续读取，而不是再一次把频道清空。
+		return root;
 	}
 
 	/**
