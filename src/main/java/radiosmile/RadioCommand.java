@@ -70,8 +70,22 @@ public final class RadioCommand {
 		root.then(Commands.literal("play")
 				.then(Commands.argument("station", StringArgumentType.string())
 						.suggests(STATION_SUGGESTIONS)
+						// <b>track 故意不给补全</b>。
+						//
+						// 曾经在这里按「1..N」逐条 suggest，带来两个问题：
+						// <ul>
+						//   <li>每敲一个字都要把该频道的曲目重算一遍
+						//       （{@link RadioStationRegistry#resolveTracks}：目录扫描 +
+						//       txt 列表解析 + 文件哈希；txt 里写的是网络地址时
+						//       {@code parseCached} 首次还会同步下载）。补全是在
+						//       服务端主线程上做的，等于「打字就卡服」；</li>
+						//   <li>补全客户端按前缀过滤，输了 {@code 1} 之后列表只剩
+						//       1/10/11/12/13/14，看上去像「序号显示成了一串数字」，
+						//       比不给补全更让人困惑。</li>
+						// </ul>
+						// 序号范围由执行时的报错给出（{@code bad_track} 带 1..N），
+						// 足够用，且不产生任何磁盘/网络访问。
 						.then(Commands.argument("track", IntegerArgumentType.integer(1))
-								.suggests(TRACK_SUGGESTIONS)
 								.executes(RadioCommand::play))));
 
 		dispatcher.register(root);
@@ -163,21 +177,12 @@ public final class RadioCommand {
 				return SharedSuggestionProvider.suggest(ids, builder);
 			};
 
-	/** 曲目序号候选：按所选频道实际的曲目数补全 1..N。 */
-	private static final SuggestionProvider<CommandSourceStack> TRACK_SUGGESTIONS =
-			(context, builder) -> {
-				RadioStation station = findStation(StringArgumentType.getString(context, "station"));
-				if (station == null || !RadioStationRegistry.isPlaylistStation(station)) {
-					return SharedSuggestionProvider.suggest(List.of(), builder);
-				}
-				// 只数文件，不扫时长：补全要即时返回，不能在这里卡住主线程。
-				int count = RadioStationRegistry.resolveTracks(station).size();
-				List<String> numbers = new ArrayList<>(count);
-				for (int i = 1; i <= count; i++) {
-					numbers.add(Integer.toString(i));
-				}
-				return SharedSuggestionProvider.suggest(numbers, builder);
-			};
+	/*
+	 * 曲目序号<b>不做补全</b>，这里只留一条注释说明为什么不提供——
+	 * 免得以后有人「顺手加回来」，又把主线程上的目录扫描/列表解析带回来。
+	 *
+	 * 详见 register() 里 track 参数处的说明。
+	 */
 
 	/**
 	 * {@code /radio play <频道> <序号>}：把这个频道跳到指定曲目的开头。
