@@ -246,7 +246,22 @@ public final class ChannelSource {
 		int want = Math.max(1024, targetBps / 4);
 		long nextAt = System.currentTimeMillis();
 		try {
-			while (!closed && !subscribers.isEmpty()) {
+			// 判据是「源还活着」，不是「现在有订阅者」：订阅在迁移/重连的瞬间会短暂归零，
+			// 用后者会让线程提前退出并把整个源 close 掉，正在等它出声的订阅者就永远等不到。
+			// 没有人听的时候原地等着，绝不推进 source（那会白白吃掉节目）。
+			while (!closed) {
+				if (subscribers.isEmpty()) {
+					sleep(50);
+					continue;
+				}
+				// <b>每个块都重新取一次源码率</b>：透传组里「组锚点码率」只是共享组的标签，
+				// 和源的真实字节率允许相差 10%（见 {@link #needsTranscode()} 的容差），
+				// 播放列表换曲时各首的码率也可能不同。拿标签或旧值配速，
+				// 供数就会比实时慢一点点，客户端缓冲被慢慢抽干，
+				// 最后是周期性的「播一下、断一下」——很难和网络问题区分。
+				int sourceBps = source.bytesPerSecond();
+				int paceBps = sourceBps > 512 ? sourceBps : targetBps;
+				want = Math.max(1024, paceBps / 4);
 				byte[] data = source.read(want);
 				if (data == null || data.length == 0) {
 					if (data == null) {
@@ -264,7 +279,7 @@ public final class ChannelSource {
 				onBeforeAudio();
 				broadcastProgram(data);
 				lastDataAt = System.currentTimeMillis();
-				nextAt += data.length * 1000L / targetBps;
+				nextAt += data.length * 1000L / paceBps;
 				long delay = nextAt - System.currentTimeMillis();
 				if (delay > 0) {
 					sleep(delay);
@@ -290,12 +305,51 @@ public final class ChannelSource {
 		return false;
 	}
 
+	/**
+	 * 把源音频按<b>源自己的节奏</b>喂给 ffmpeg。
+	 *
+	 * <h2>为什么直播流绝不能按「目标档位」节流</h2>
+	 * 早期这里写成「拿不到源码率就用 {@code groupAnchorKbps}」，看似安全，实际是把
+	 * <b>输出</b>档位当成了<b>输入</b>速率。网络直播流本来就没有码率字段（实测上游 320k），
+	 * 配上 128k 档之后，输入按 128k 的字节速率节流，<b>喂进去的只有实际的 40%</b>——
+	 * 转码输出自然也只有实时的 40%：客户端每秒只收到 0.4 秒的音乐，抖动缓冲被慢慢抽干，
+	 * 听感就是「音乐被切成很多碎片、一半以上不见了」，而且一条错误日志都没有。
+	 *
+	 * <p>直播流本身就是实时的（{@code read} 会阻塞到有数据），再加节拍器只会让它更慢，
+	 * 所以这一类<b>不节流</b>；文件源读起来是瞬时的，必须靠这里的节拍器压成实时，
+	 * 否则会把整首歌在几秒内灌给 ffmpeg，客户端缓冲反而被灌爆。
+	 */
 	private void feedTranscoder() {
-		int sourceBps = source.bytesPerSecond() > 512 ? source.bytesPerSecond() : groupAnchorKbps * 1024 / 8;
-		int want = Math.max(1024, sourceBps / 4);
+		boolean liveStream = source instanceof radiosmile.radio.StreamAudioSource;
+		// 0 = 不节流；只有「直播流」或「文件源码率确实拿得到」两种情况才有值
+		int want = 8192;
+		if (liveStream) {
+			SmileSRadio.debug("A′ 转码输入为直播流，不做输入节流：{}", stationId);
+		}
 		long nextAt = System.currentTimeMillis();
+		// <b>预热窗口</b>：先不等节拍地把前 32 KB 灌进去。
+		//
+		// ffmpeg 要攒够一段数据才结束探测（即使 probesize 已压到 32 KB），
+		// 而按实时节奏 10 KB/250 ms 地喂，光凑够探测量就要将近 1 秒。
+		// 这 32 KB 约等于 0.8 秒的音频（320k 源），先填进去紧接着按实时配速，
+		// 既把首包延迟压掉大半，又不会让客户端缓冲额外鼓起来。
+		int primeTarget = 32 * 1024;
+		int primed = 0;
 		try (OutputStream stdin = transcodeProcess.getOutputStream()) {
-			while (!closed && !subscribers.isEmpty()) {
+			while (!closed) {
+				if (subscribers.isEmpty()) {
+					sleep(50);
+					continue;
+				}
+				// 码率每块重取：播放列表换曲后各首的码率可能不同，用开播时那首的
+				// 码率配速会让整段供数偏快或偏慢（偏慢就是「音乐被抽干」）。
+				int paceBps = 0;
+				if (!liveStream) {
+					int sourceBps = source.bytesPerSecond();
+					paceBps = sourceBps > 512 ? sourceBps
+							: Math.max(4096, groupAnchorKbps * 1024 / 8);
+					want = Math.max(1024, paceBps / 4);
+				}
 				byte[] data = source.read(want);
 				if (data == null || data.length == 0) {
 					if (data == null) {
@@ -312,7 +366,16 @@ public final class ChannelSource {
 				stdin.write(data);
 				stdin.flush();
 				lastDataAt = System.currentTimeMillis();
-				nextAt += data.length * 1000L / sourceBps;
+				if (paceBps <= 0) {
+					continue;
+				}
+				if (primed < primeTarget) {
+					// 预热期不等待：把探测所需的数据一次给足，节拍从这之后才开始。
+					primed += data.length;
+					nextAt = System.currentTimeMillis();
+					continue;
+				}
+				nextAt += data.length * 1000L / paceBps;
 				long delay = nextAt - System.currentTimeMillis();
 				if (delay > 0) {
 					sleep(delay);
@@ -324,6 +387,11 @@ public final class ChannelSource {
 			if (!closed) {
 				SmileSRadio.LOGGER.warn("A′ 转码输入失败：{}", e.getMessage());
 			}
+		} finally {
+			// 输入侧结束（列表读完 / ffmpeg 挂了 / 出错）时整个共享源已经没有意义，
+			// 必须 close 自己：订阅者才会收到 EOF 并重连，而不是挂在那里等一条
+			// 永远不会再来数据的流。「看着连着、一直没有声音」比断开难排查得多。
+			close();
 		}
 	}
 
