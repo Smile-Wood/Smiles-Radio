@@ -58,14 +58,28 @@ public final class PlaylistAudioSource implements AudioSource {
 	 * 客户端据此在喂新流第一个字节之前把旧解码器换掉。
 	 */
 	private final int sessionId = AudioSource.nextLocalSessionId();
+	/**
+	 * 本组共享源的目标码率（0 = 不指定，按缓存策略挑）。
+	 *
+	 * <p>时间轴为每首曲目预先选好了产物路径，但那份选择是按<b>缓存策略</b>做的；
+	 * 换曲时这里再对齐一次目标档，保证整条列表始终推同一档，
+	 * 不会出现「第一首 128k、第二首 64k」把客户端抖动缓冲带偏。
+	 */
+	private final int preferredKbps;
 
 	public PlaylistAudioSource(PlaylistTimeline timeline, int startRound, int startIndex,
 			AudioSource startSource) {
+		this(timeline, startRound, startIndex, startSource, 0);
+	}
+
+	public PlaylistAudioSource(PlaylistTimeline timeline, int startRound, int startIndex,
+			AudioSource startSource, int preferredKbps) {
 		this.timeline = timeline;
 		this.round = startRound;
 		this.trackId = timeline.trackId(startRound);
 		this.index = startIndex;
 		this.current = startSource;
+		this.preferredKbps = preferredKbps;
 	}
 
 	@Override
@@ -187,21 +201,23 @@ public final class PlaylistAudioSource implements AudioSource {
 	/**
 	 * 打开某一首，从第 0 毫秒开始顺序播放（换曲不靠跳过前段）。
 	 *
-	 * <p>{@code file} 已经是时间轴选好的「实际推流文件」（优先 baked MP3）。
+	 * <p>{@code file} 已经是时间轴选好的「实际推流文件」（优先 baked MP3）；
+	 * 这里再按共享组的目标档换一次兄弟档位（见 {@link #preferredKbps}）。
 	 */
-	private static AudioSource openTrack(Path file, int trackIndex) {
+	private AudioSource openTrack(Path file, int trackIndex) {
+		Path actual = AudioTranscoder.retier(file, this.preferredKbps);
 		// 只接受 MP3。OGG 等不可中段解码的格式一律拒绝（返回 null 由 advance() 跳过该曲），
 		// 绝不降级推原始 OGG：那条路径在多人同步下必然失步，
 		// 且客户端摄入队列丢块后 OGG 无法重同步（致命错误 Failed to read Ogg file N）。
-		if (!file.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".mp3")) {
+		if (!actual.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".mp3")) {
 			SmileSRadio.LOGGER.warn("播放列表曲目缺少 MP3 转码产物，已跳过该曲：{}", file.getFileName());
 			return null;
 		}
 		try {
 			// 从头播（arg2 = 0）；MP3 帧自包含，可安全按字节偏移定位。
-			return new FileAudioSource(file, 0L, true, trackIndex);
+			return new FileAudioSource(actual, 0L, true, trackIndex);
 		} catch (IOException e) {
-			SmileSRadio.LOGGER.warn("播放列表曲目打开失败 {}", file.getFileName(), e);
+			SmileSRadio.LOGGER.warn("播放列表曲目打开失败 {}", actual.getFileName(), e);
 			return null;
 		}
 	}

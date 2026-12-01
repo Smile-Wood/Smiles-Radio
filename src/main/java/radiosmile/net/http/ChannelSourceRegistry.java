@@ -228,6 +228,16 @@ public final class ChannelSourceRegistry {
 			return delegate;
 		}
 
+		/**
+		 * 这条订阅实际收到的码率。
+		 *
+		 * <p>与「请求档」不是一回事：共享组直读低档产物时，实际码率就是产物自身，
+		 * 组锚点只是用来归组和配速的标签。响应头要用这个值，否则等于对客户端说谎。
+		 */
+		public int actualKbps() {
+			return channel.actualKbps();
+		}
+
 		public void close() {
 			try {
 				delegate.close();

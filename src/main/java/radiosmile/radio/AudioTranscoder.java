@@ -188,6 +188,41 @@ public final class AudioTranscoder {
 	 * @return MP3 路径；尚未转好返回 {@code null}（调用方走降级路径）
 	 */
 	public static Path mp3For(Path source) {
+		// 逐档回溯：先当前码率，再更高的档位（可能是空间宽裕时转的），
+		// 最后是不带码率的旧命名（升级前转的产物）。
+		//
+		// 这个顺序保证了「升级不会触发全量重转」：旧缓存没有码率后缀，
+		// 会被最后一个候选命中；只有当曲库新增/文件变动时才真正转码。
+		// 反过来（只查当前档位）会导致升级瞬间所有非 MP3 曲目一起重转，
+		// 在磁盘已经 99% 的机器上等于自己制造一次 CPU 与 IO 风暴。
+		return lookup(source, candidateQualities());
+	}
+
+	/**
+	 * 取与「请求档」最匹配的已转码产物；这就是共享源降级链的入口。
+	 *
+	 * <p>顺序对应 <b>B &gt; A′ &gt; A</b>：
+	 * <ol>
+	 *   <li><b>同档</b>：直读，零转码；</li>
+	 *   <li><b>更低档中最高的一份</b>：直读。降一档的听感损失远小于再开一条重编码进程，
+	 *       而且<b>升码率重编码没有任何收益</b>——64k 的源不会因为被重新编码成 128k 而变好，
+	 *       只会白烧一路 CPU；</li>
+	 *   <li><b>更高档中最低的一份</b>：交给 {@code ChannelSource} 降档重编码（A′），
+	 *       这是唯一「转码真的能提升质量」的情况；</li>
+	 *   <li>旧的无后缀命名：码率未知，先开播，由实测码率再判。</li>
+	 * </ol>
+	 *
+	 * @param preferredKbps 共享组锚点码率；{@code <= 0} 时退回策略档位（旧行为）
+	 */
+	public static Path mp3For(Path source, int preferredKbps) {
+		if (preferredKbps <= 0) {
+			return mp3For(source);
+		}
+		return lookup(source, orderedQualities(preferredKbps));
+	}
+
+	/** 实际的逐档查找；{@code qualities} 决定优先级。 */
+	private static Path lookup(Path source, List<String> qualities) {
 		Path dir = bakedDir();
 		if (dir == null || source == null || !Files.isRegularFile(source)) {
 			return null;
@@ -196,15 +231,7 @@ public final class AudioTranscoder {
 		if (stem == null) {
 			return null;
 		}
-
-		// 逐档回溯：先当前码率，再更高的档位（可能是空间宽裕时转的），
-		// 最后是不带码率的旧命名（升级前转的产物）。
-		//
-		// 这个顺序保证了「升级不会触发全量重转」：旧缓存没有码率后缀，
-		// 会被最后一个候选命中；只有当曲库新增/文件变动时才真正转码。
-		// 反过来（只查当前档位）会导致升级瞬间所有非 MP3 曲目一起重转，
-		// 在磁盘已经 99% 的机器上等于自己制造一次 CPU 与 IO 风暴。
-		for (String quality : candidateQualities()) {
+		for (String quality : qualities) {
 			String key = quality.isEmpty() ? stem + ".mp3" : stem + "-" + quality + ".mp3";
 			Path cached = READY.get(key);
 			if (cached != null) {
@@ -226,6 +253,94 @@ public final class AudioTranscoder {
 			}
 		}
 		return null;
+	}
+
+	/**
+	 * 按请求档位给「已经选好的产物」换一份同目录兄弟档位。
+	 *
+	 * <p>播放列表的曲目路径由 {@link PlaylistTimeline} 一次性选好并缓存，时间轴本身
+	 * 不知道监听者的档位；换曲时用它把每首都拉回同一条码率，避免「第一首 64k、
+	 * 第二首 128k」这种组内漂移。
+	 *
+	 * <p>只处理 {@code cache/baked/} 下的产物：服主自己放的 .mp3 不属于缓存，
+	 * 也不存在别的档位，原样返回。
+	 */
+	public static Path retier(Path played, int preferredKbps) {
+		if (played == null || preferredKbps <= 0) {
+			return played;
+		}
+		Path dir = bakedDir();
+		if (dir == null) {
+			return played;
+		}
+		Path absolute = played.toAbsolutePath();
+		Path parent = absolute.getParent();
+		if (parent == null || !parent.equals(dir.toAbsolutePath())) {
+			return played;
+		}
+		String name = absolute.getFileName().toString();
+		if (!name.endsWith(".mp3")) {
+			return played;
+		}
+		String stem = name.substring(0, name.length() - 4);
+		for (String quality : CacheBudget.ladder()) {
+			String suffix = "-" + quality;
+			if (stem.endsWith(suffix)) {
+				stem = stem.substring(0, stem.length() - suffix.length());
+				break;
+			}
+		}
+		for (String quality : orderedQualities(preferredKbps)) {
+			if (quality.isEmpty()) {
+				continue;
+			}
+			Path candidate = dir.resolve(stem + "-" + quality + ".mp3");
+			if (Files.isRegularFile(candidate)) {
+				return candidate;
+			}
+		}
+		return played;
+	}
+
+	/** 按请求档排出候选档位：同档 → 更低档（高到低）→ 更高档（低到高）→ 旧命名。 */
+	private static List<String> orderedQualities(int preferredKbps) {
+		List<String> ladder = new ArrayList<>(java.util.Arrays.asList(CacheBudget.ladder()));
+		ladder.sort((a, b) -> Integer.compare(kbpsOf(b), kbpsOf(a)));
+		List<String> ordered = new ArrayList<>(ladder.size() + 1);
+		for (String quality : ladder) {
+			if (kbpsOf(quality) == preferredKbps) {
+				ordered.add(quality);
+			}
+		}
+		for (String quality : ladder) {
+			if (kbpsOf(quality) < preferredKbps) {
+				ordered.add(quality);
+			}
+		}
+		for (int i = ladder.size() - 1; i >= 0; i--) {
+			String quality = ladder.get(i);
+			if (kbpsOf(quality) > preferredKbps) {
+				ordered.add(quality);
+			}
+		}
+		ordered.add("");
+		return ordered;
+	}
+
+	/** 从 {@code "128k"} 这样的档位名里取出千比特数；解析不出来按 0 处理。 */
+	private static int kbpsOf(String quality) {
+		if (quality == null || quality.isEmpty()) {
+			return 0;
+		}
+		String digits = quality.trim();
+		if (digits.endsWith("k") || digits.endsWith("K")) {
+			digits = digits.substring(0, digits.length() - 1);
+		}
+		try {
+			return Integer.parseInt(digits);
+		} catch (NumberFormatException e) {
+			return 0;
+		}
 	}
 
 	/** 查找转码产物时依次尝试的码率档位，末尾附一个空串表示旧的无后缀命名。 */

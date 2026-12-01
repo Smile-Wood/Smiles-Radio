@@ -274,11 +274,27 @@ public final class AudioStreamManager {
 	 */
 	/** HTTP 共享源使用同一个音源工厂，但不对每个玩家单独建立订阅。 */
 	public static AudioSource openHttpSource(String stationId) {
+		return openHttpSource(stationId, 0);
+	}
+
+	/**
+	 * HTTP 共享源，带上该共享组的<b>目标码率</b>。
+	 *
+	 * <p>带这个参数是为了实现降级链的第一步（B：直读已有档）：
+	 * 早期这里只按缓存策略挑一份产物，再由 {@code ChannelSource} 事后比较码率——
+	 * 只要策略档与请求档不同，就会平白开一条重编码进程，哪怕磁盘上
+	 * 正好存着请求档的产物。现在「按请求档挑产物」发生在选文件这一刻。
+	 */
+	public static AudioSource openHttpSource(String stationId, int preferredKbps) {
 		RadioStation station = findByid(stationId);
-		return station == null ? null : openSource(station);
+		return station == null ? null : openSource(station, preferredKbps);
 	}
 
 	private static AudioSource openSource(RadioStation station) {
+		return openSource(station, 0);
+	}
+
+	private static AudioSource openSource(RadioStation station, int preferredKbps) {
 		try {
 			if (station.isStreaming()) {
 				// 网络直播流无法 seek：从连上那一刻开始顺序播放。
@@ -327,7 +343,7 @@ public final class AudioStreamManager {
 					long offsetInTrack = located[1];
 					// 首曲从「当前该播到的位置」开始（保证多人对齐），后续换曲从 0 开始
 					AudioSource trackSource = openTrack(
-							timeline.fileAt(round, index), offsetInTrack, index);
+							timeline.fileAt(round, index), offsetInTrack, index, preferredKbps);
 					if (trackSource == null) {
 						// 该曲目没有 MP3 转码产物：直接拒绝整条订阅，
 						// 不要再落到下面的单文件分支重试（只会把同一个错误再打一遍日志）。
@@ -336,12 +352,12 @@ public final class AudioStreamManager {
 					SmileSRadio.LOGGER.info("播放列表定位：TrackID {}，第 {}/{} 首，歌内 {} ms",
 							timeline.trackId(round), index + 1, timeline.size(), offsetInTrack);
 					return new radiosmile.radio.PlaylistAudioSource(
-							timeline, round, index, trackSource);
+							timeline, round, index, trackSource, preferredKbps);
 				}
 			}
 
 			Path original = tracks.get(0);
-			return openTrack(original, currentPlaybackOffsetMillis(station.id()), 0);
+			return openTrack(original, currentPlaybackOffsetMillis(station.id()), 0, preferredKbps);
 		} catch (IOException e) {
 			SmileSRadio.LOGGER.warn("打开音频源失败：{}", station.file(), e);
 			return null;
@@ -370,12 +386,36 @@ public final class AudioStreamManager {
 	 * @param trackIndex   播放列表序号（单文件为 0）
 	 */
 	private static AudioSource openTrack(Path original, long offsetMillis, int trackIndex) throws IOException {
+		return openTrack(original, offsetMillis, trackIndex, 0);
+	}
+
+	/**
+	 * 同 {@link #openTrack(Path, long, int)}，但按<b>目标码率</b>挑产物。
+	 *
+	 * <p>这是降级链的第一级（B：直读已有档）：
+	 * <ul>
+	 *   <li>传进来已经是 MP3（播放列表会先把源换成产物）→ {@code retier} 换成同档兄弟；</li>
+	 *   <li>传进来是原始文件 → {@code mp3For(original, preferredKbps)} 按目标档找产物。</li>
+	 * </ul>
+	 * 找不到同档时优先用<b>更低档</b>的现成产物（直读，零转码），
+	 * 只有产物全部高于目标档时才交给重编码（A′）。
+	 *
+	 * @param preferredKbps 目标码率；{@code <= 0} 表示按缓存策略挑（旧行为，S2C 用）
+	 */
+	private static AudioSource openTrack(Path original, long offsetMillis, int trackIndex,
+			int preferredKbps) throws IOException {
 		// 已经是 MP3（转码产物，或频道本身就配了 .mp3）就不必再查：
 		// mp3For() 内部要算一次整文件 SHA-256，对 20MB 文件是主线程上几十毫秒的浪费。
 		Path playable = original;
-		if (!isMp3(original)) {
+		if (isMp3(original)) {
+			// 播放列表的路径是时间轴按缓存策略预先选好的，这里再对齐一次目标档，
+			// 否则「第一首按 128k 开播、下一首按 64k 换曲」会在组内漂移。
+			playable = radiosmile.radio.AudioTranscoder.retier(original, preferredKbps);
+		} else {
 			// 优先用转码产物：启动时已按哈希预热，正常情况这里一定能命中。
-			Path bakedMp3 = radiosmile.radio.AudioTranscoder.mp3For(original);
+			Path bakedMp3 = preferredKbps > 0
+					? radiosmile.radio.AudioTranscoder.mp3For(original, preferredKbps)
+					: radiosmile.radio.AudioTranscoder.mp3For(original);
 			if (bakedMp3 != null) {
 				playable = bakedMp3;
 			}

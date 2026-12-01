@@ -33,7 +33,15 @@ public final class ChannelSource {
 	private final int bitrateKbps;
 	private final int groupAnchorKbps;
 	private final AudioSource source;
-	private final byte[] silence;
+	/**
+	 * 静音模板；<b>延迟生成</b>。
+	 *
+	 * <p>早期在构造函数里就调 {@code SilenceMp3.template()}，而它是同步跑一次 ffmpeg
+	 * （实测 100~200 ms）。构造函数跑在 HTTP 请求线程上、返回之前订阅者拿不到会话号，
+	 * 于是「第一个听众」永远要多等一次进程启动；磁盘紧张时这段等待更明显。
+	 * 静音只有推流线程真正需要时才会用到，放到 {@link #pumpSilence()} 里取即可。
+	 */
+	private volatile byte[] silence;
 
 	private final ConcurrentHashMap<Subscriber, Boolean> subscribers = new ConcurrentHashMap<>();
 	private final byte[] sessionNonce = HttpKeys.random16();
@@ -48,18 +56,26 @@ public final class ChannelSource {
 	private Thread inputThread;
 	private Thread outputThread;
 	private Thread heartbeatThread;
+	/** 推流线程是否已经起来；只由 {@link #subscribe} 触发一次。 */
+	private boolean pumpStarted;
 
 	ChannelSource(String stationId, int bitrateKbps, int groupAnchorKbps) throws IOException {
 		this.stationId = stationId;
 		this.bitrateKbps = bitrateKbps;
 		this.groupAnchorKbps = groupAnchorKbps;
-		this.source = AudioStreamManager.openHttpSource(stationId);
+		// 带上目标码率：让音源在打开时就挑「目标档」的产物，
+		// 而不是挑完再由 needsTranscode() 事后发现码率不对、白开一条重编码进程。
+		this.source = AudioStreamManager.openHttpSource(stationId, groupAnchorKbps);
 		if (this.source == null) {
 			throw new IOException("电台没有可用音源：" + stationId);
 		}
-		this.silence = SilenceMp3.template(groupAnchorKbps);
 		this.lastSourceSession = source.sessionId();
-		startPump();
+		// <b>不能在这里起线程</b>：本对象由 ChannelSourceRegistry 用 computeIfAbsent 建出来，
+		// 第一个订阅者要等构造函数返回之后才登记。推流循环的判据是「有没有订阅者」，
+		// 线程若抢在登记之前跑，会看到空表、直接走到 finally → close() → 整个源当场作废，
+		// 那个还没来得及出声的订阅者永远收不到一个字节。
+		// 这个窗口在「码率迁移」里必现：低码率共享组就是在迁移那一刻新建的，
+		// 建完立刻要被用，没有余量去等一次竞态。
 	}
 
 	public String stationId() {
@@ -86,12 +102,22 @@ public final class ChannelSource {
 			int minAcceptableKbps) {
 		Subscriber sub = new Subscriber(subscriptionKey, requestedKbps, playerId, minAcceptableKbps);
 		subscribers.put(sub, Boolean.TRUE);
+		// 订阅者已经登记，此刻起线程才安全（见构造函数里那段注释）。
+		startPumpOnce();
 		sub.sendSession(sessionNonce, sessionVersion, 0);
 		sub.sendTrack(source.trackIndex(), 0L);
 		if (lastGain >= 0.0F) {
 			sub.sendGain(lastGain);
 		}
 		return sub;
+	}
+
+	private synchronized void startPumpOnce() {
+		if (pumpStarted) {
+			return;
+		}
+		pumpStarted = true;
+		startPump();
 	}
 
 	/** 当前节目位置，供跨码率迁移的对齐声明使用。 */
@@ -129,9 +155,18 @@ public final class ChannelSource {
 				ProcessBuilder pb = new ProcessBuilder(
 						AudioTranscoder.currentFfmpegPath(),
 						"-hide_banner", "-loglevel", "error",
+						// <b>管道输入的启动延迟全在「探测」上</b>：默认 probesize 5 MB、
+						// analyzeduration 5 s，而源是按实时节奏喂进来的——ffmpeg 会先
+						// 攒够这几个参数要求的数据才开始解码，起步就慢半秒到几秒。
+						// 输入格式已经由 `-f mp3` 明确指定，不需要它自己猜，
+						// 因此把窗口压到「几帧」即可，首包延迟随之下降。
+						"-probesize", "32768", "-analyzeduration", "0", "-fflags", "+nobuffer",
 						"-f", "mp3", "-i", "pipe:0", "-vn",
 						"-c:a", "libmp3lame", "-b:a", groupAnchorKbps + "k",
 						"-map_metadata", "-1", "-write_xing", "0", "-id3v2_version", "0",
+						// 每个 packet 立刻写出去：转码组要的是「尽快出声」，
+						// 而不是攒满 32 KB AVIO 缓冲再一次性交付。
+						"-flush_packets", "1",
 						"-f", "mp3", "pipe:1");
 				transcodeProcess = pb.start();
 			} catch (IOException e) {
@@ -139,6 +174,8 @@ public final class ChannelSource {
 				transcodeProcess = null;
 			}
 		}
+		SmileSRadio.debug("HTTP 共享源 {}：{}（源 {}k → 组锚点 {}k）", stationId,
+				transcodeProcess != null ? "A′ 重编码" : "B 直读", sourceKbps(), groupAnchorKbps);
 
 		if (transcodeProcess != null) {
 			inputThread = new Thread(this::feedTranscoder, "RadioSmile-HttpTranscodeIn-" + stationId);
@@ -157,9 +194,51 @@ public final class ChannelSource {
 		heartbeatThread.start();
 	}
 
+	/**
+	 * 是否需要重编码（A′）。判据<b>只看方向</b>：源高于目标档才转。
+	 *
+	 * <p>反过来（源比目标档低）绝不能转：把 64k 重新编码成 128k 不会恢复任何细节，
+	 * 只会白烧一路 ffmpeg，还要为它多开一条管道。正确行为是直读现成的低档产物
+	 * （B 的降级形态），并由 {@code X-Radio-Bitrate} 如实告诉客户端实际码率。
+	 */
 	private boolean needsTranscode() {
-		int sourceKbps = Math.round(source.bytesPerSecond() * 8.0F / 1000.0F);
-		return sourceKbps <= 0 || Math.abs(sourceKbps - groupAnchorKbps) > Math.max(8, sourceKbps * 10 / 100);
+		int sourceKbps = sourceKbps();
+		if (sourceKbps <= 0) {
+			// 直播流没有码率字段：只有转码才能保证输出档稳定。
+			return true;
+		}
+		return sourceKbps - groupAnchorKbps > Math.max(8, groupAnchorKbps * 10 / 100);
+	}
+
+	/** 当前音源的实测码率（kbps）；拿不到返回 0。 */
+	private int sourceKbps() {
+		return source == null ? 0 : Math.round(source.bytesPerSecond() * 8.0F / 1000.0F);
+	}
+
+	/**
+	 * 实际推给客户端的码率。
+	 *
+	 * <p>重编码时输出恒为组锚点；直读时就是产物自身的码率——两者可能不同，
+	 * 早期统一回显「请求档」等于对客户端说谎，日志里也就看不出到底降没降级。
+	 */
+	int actualKbps() {
+		if (transcodeProcess != null) {
+			return groupAnchorKbps;
+		}
+		int measured = sourceKbps();
+		return measured > 0 ? measured : groupAnchorKbps;
+	}
+
+	/** 取静音模板；首次调用时才跑 ffmpeg 生成，之后复用。 */
+	private byte[] silenceTemplate() {
+		byte[] cached = silence;
+		if (cached == null) {
+			cached = SilenceMp3.template(groupAnchorKbps);
+			if (cached != null) {
+				silence = cached;
+			}
+		}
+		return cached;
 	}
 
 	private void pumpDirect() {
@@ -253,7 +332,7 @@ public final class ChannelSource {
 		byte[] buf = new byte[Math.max(1024, targetBps / 4)];
 		InputStream stdout = transcodeProcess.getInputStream();
 		try {
-			while (!closed && !subscribers.isEmpty()) {
+			while (!closed) {
 				int n = stdout.read(buf);
 				if (n < 0) {
 					break;
@@ -271,28 +350,57 @@ public final class ChannelSource {
 			if (!closed) {
 				SmileSRadio.LOGGER.warn("A′ 转码输出失败：{}", e.getMessage());
 			}
+		} finally {
+			// 输出侧断了 = 转码管道已死，同样不能让订阅者继续挂着。
+			close();
 		}
 	}
 
+	/**
+	 * 静音泵：没有节目字节时用<b>真静音 MP3</b> 维持链路心跳与数字静音。
+	 *
+	 * <h2>为什么必须限速到「一个模板的时长」</h2>
+	 * 静音模板是 500 ms 的音频，而早期这个循环每 250 ms 就发一次——等于以
+	 * <b>两倍实时速度</b>往订阅者的队列里灌静音。客户端的抖动缓冲按实时消费，
+	 * 多出来的部分只能从队首丢弃，而队首是<b>真正的节目字节</b>：
+	 * 听感就是音乐被切成碎片、一半以上的内容不见了，且不会报任何错。
+	 *
+	 * <p>这个坑在码率迁移里最容易踩到：迁移新建的低码率共享组要等 ffmpeg 起转，
+	 * 起步那几百毫秒一条节目字节都没有，静音泵正好连发好几轮，
+	 * 于是「刚切完档就没声/断续」——看起来像迁移撕了音频，其实是静音把音乐挤掉了。
+	 */
 	private void pumpSilence() {
-		while (!closed && !subscribers.isEmpty()) {
+		long lastSilenceAt = 0L;
+		while (!closed) {
 			sleep(250);
-			if (closed || subscribers.isEmpty()) {
+			if (subscribers.isEmpty()) {
 				continue;
 			}
-			long quietMs = System.currentTimeMillis() - lastDataAt;
+			long now = System.currentTimeMillis();
+			long quietMs = now - lastDataAt;
 			if (quietMs < 400 && !source.isPreloadingTracks()) {
 				continue;
 			}
+			// 静音也是音频：发得比它播得快，就是在用静音挤掉节目。
+			if (now - lastSilenceAt < SILENCE_PERIOD_MILLIS) {
+				continue;
+			}
+			lastSilenceAt = now;
+			// 模板在这里才生成（见 {@link #silence} 的注释）：这条线程不在订阅的关键路径上，
+			// 一次 ffmpeg 启动的 100~200 ms 不会让第一个听众多等。
+			byte[] template = silenceTemplate();
 			for (Subscriber sub : subscribers.keySet()) {
 				sub.sendControl(RadioFrameCodec.TYPE_SILENCE_WINDOW,
-						RadioFrameCodec.silenceWindowPayload(500));
-				if (silence != null) {
-					sub.sendAudio(RadioFrameCodec.TYPE_KEEPALIVE_SILENCE, silence);
+						RadioFrameCodec.silenceWindowPayload(SILENCE_PERIOD_MILLIS));
+				if (template != null) {
+					sub.sendAudio(RadioFrameCodec.TYPE_KEEPALIVE_SILENCE, template);
 				}
 			}
 		}
 	}
+
+	/** 静音模板的时长，也是静音泵的最小间隔。 */
+	private static final int SILENCE_PERIOD_MILLIS = 500;
 
 	private void onBeforeAudio() {
 		int sourceSession = source.sessionId();

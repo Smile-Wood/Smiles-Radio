@@ -386,7 +386,17 @@ public final class HttpAudioServer {
 				exchange.getResponseHeaders().set("Content-Type", "application/x-radio-stream;version=1");
 				exchange.getResponseHeaders().set("Transfer-Encoding", "chunked");
 				exchange.getResponseHeaders().set("Cache-Control", "no-store");
-				exchange.getResponseHeaders().set("X-Radio-Bitrate", bitrateText);
+				// <b>如实上报实际档，而不是回显请求档</b>：
+				// 直读低档产物时两者不同（请求 128k、磁盘上只有 64k），
+				// 早期回显请求值等于对客户端说谎，日志里也看不出这一路到底降没降级。
+				int actualKbps = subscriber.actualKbps();
+				exchange.getResponseHeaders().set("X-Radio-Bitrate",
+						(actualKbps > 0 ? actualKbps : bitrate) + "k");
+				exchange.getResponseHeaders().set("X-Radio-Requested-Bitrate", bitrateText);
+				if (actualKbps > 0 && actualKbps != bitrate) {
+					SmileSRadio.LOGGER.debug("HTTP 音频 {} 请求 {}k，实际 {}k（直读已有产物）",
+							stationId, bitrate, actualKbps);
+				}
 				String sessionHex = HttpKeys.hex(subscriber.delegate().sessionId());
 				exchange.getResponseHeaders().set("X-Radio-Session", sessionHex);
 				exchange.sendResponseHeaders(200, 0);

@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.file.Path;
 import java.util.Locale;
+import java.util.Map;
 
 import radiosmile.SmileSRadio;
 
@@ -54,8 +55,52 @@ public final class AudioDuration {
 		return mp3Millis(file);
 	}
 
-	/** 逐帧扫描 MP3 累计时长。 */
+	/**
+	 * 逐帧扫描结果的缓存。
+	 *
+	 * <p>扫描是<b>整文件读入内存</b>再逐帧前进（13 MB 约 48 ms）。它发生在
+	 * {@code FileAudioSource} 构造时，也就是「每次订阅」和「每次播放列表换曲」——
+	 * 换曲那段预载窗口里客户端正在等数据，这 48 ms 是纯等待。
+	 *
+	 * <p>键带上文件大小与 mtime：文件被替换/下载补全后键会变，不会读到旧时长。
+	 * 只缓存成功结果；条目上限 1024，超出整体清空（缓存只是加速，丢了不影响正确性）。
+	 */
+	private static final Map<String, Long> CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+	private static final int CACHE_LIMIT = 1024;
+
+	/** 逐帧扫描 MP3 累计时长（带缓存）。 */
 	public static long mp3Millis(Path file) {
+		if (file == null) {
+			return -1L;
+		}
+		String key = cacheKey(file);
+		if (key != null) {
+			Long cached = CACHE.get(key);
+			if (cached != null) {
+				return cached;
+			}
+		}
+		long millis = mp3MillisUncached(file);
+		if (key != null && millis > 0) {
+			if (CACHE.size() >= CACHE_LIMIT) {
+				CACHE.clear();
+			}
+			CACHE.put(key, millis);
+		}
+		return millis;
+	}
+
+	private static String cacheKey(Path file) {
+		try {
+			return file.toAbsolutePath() + "|" + java.nio.file.Files.size(file)
+					+ "|" + java.nio.file.Files.getLastModifiedTime(file).toMillis();
+		} catch (IOException e) {
+			return null;
+		}
+	}
+
+	/** 逐帧扫描 MP3 累计时长。 */
+	private static long mp3MillisUncached(Path file) {
 		if (file == null) {
 			return -1L;
 		}
