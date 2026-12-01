@@ -47,6 +47,28 @@ public final class StreamAudioSource implements AudioSource {
 	/** 是否已被显式关闭（区别于「暂时读不到数据/正在重连」）。 */
 	private volatile boolean closed;
 
+	/**
+	 * 「正在建连」令牌：保证一条实例同一时刻只有一次建连在进行。
+	 *
+	 * <h2>为什么必须有</h2>
+	 * 建连有两个入口——构造器起的异步线程
+	 * （{@code RadioSmile-StreamConnect}）与 {@link #read} 里的
+	 * {@link #reconnectIfDue()}（跑在读线程上）。而 {@code nextReconnectAt}
+	 * 初值为 0，意味着 {@code read()} 第一次进 {@code reconnectIfDue()} 就认为
+	 * 「立刻该重连」，此时异步建连线程<b>通常还没连完</b>（上游握手约 1 秒）。
+	 * 两个线程于是各连一次上游：日志里成对出现两条「已连接网络电台」
+	 * （会话 1 / 会话 2，线程名分别是 StreamConnect 与调用 read 的线程），
+	 * 并且后写 {@code this.stream} 的那条把先建好的连接覆盖掉，
+	 * 旧连接再也没人 disconnect——上游那边看到两条并发的 TCP 连接，
+	 * 而我们只读其中一条。
+	 *
+	 * <p>拿到令牌的线程负责「连成功」或「安排重连」，没拿到令牌的线程直接返回：
+	 * 它下一次 {@code read()} 会先看到 {@code stream != null}（连上了）或
+	 * 看到被推后的 {@code nextReconnectAt}（失败了），不会空转。
+	 */
+	private final java.util.concurrent.atomic.AtomicBoolean connecting =
+			new java.util.concurrent.atomic.AtomicBoolean();
+
 	// ---------------- 自动重连（指数退避） ----------------
 
 	/**
@@ -91,7 +113,16 @@ public final class StreamAudioSource implements AudioSource {
 				|| System.currentTimeMillis() < this.nextReconnectAt) {
 			return;
 		}
+		// 建连令牌：首连的异步线程可能还在连（上游握手约 1 秒），
+		// 谁先拿到令牌谁去连，另一个直接放弃这一轮，避免同一实例并发连两条上游。
+		if (!this.connecting.compareAndSet(false, true)) {
+			return;
+		}
 		try {
+			// 拿到令牌后再检查一次：可能在等令牌期间别人已经连上了。
+			if (this.closed || this.stream != null) {
+				return;
+			}
 			this.connect();
 			// connect() 成功时已递增 sessionId 并打日志，客户端会自动重建解码器
 		} catch (IOException e) {
@@ -105,6 +136,8 @@ public final class StreamAudioSource implements AudioSource {
 						this.url, e.toString());
 			}
 			scheduleReconnect();
+		} finally {
+			this.connecting.set(false);
 		}
 	}
 
@@ -133,6 +166,10 @@ public final class StreamAudioSource implements AudioSource {
 	 */
 	public StreamAudioSource(String url) {
 		this.url = url;
+		// 首连令牌由构造器先持有：否则读线程第一次 read() 时 nextReconnectAt 还是 0，
+		// reconnectIfDue() 会认为「立刻该重连」，抢在异步建连线程之前再连一条上游。
+		// 这就是日志里成对「已连接网络电台」（StreamConnect + 读线程）的根因。
+		this.connecting.set(true);
 		Thread connector = new Thread(this::connectQuietly, "RadioSmile-StreamConnect");
 		connector.setDaemon(true);
 		connector.start();
@@ -145,6 +182,7 @@ public final class StreamAudioSource implements AudioSource {
 	 * 玩家在此期间看到底噪与 {@code NOSIGNAL}，连上后自动恢复。
 	 */
 	private void connectQuietly() {
+		// 令牌已由构造器持有，这里只负责释放（见 finally）。
 		try {
 			this.connect();
 		} catch (IOException e) {
@@ -153,12 +191,20 @@ public final class StreamAudioSource implements AudioSource {
 				this.lastFailureLogAt = System.currentTimeMillis();
 				scheduleReconnect();
 			}
+		} finally {
+			this.connecting.set(false);
 		}
 	}
 
 	private void connect() throws IOException {
 		String target = this.url;
 		for (int i = 0; i <= MAX_REDIRECTS; i++) {
+			// 已关闭（订阅拆除 / 换台）就不要再连了：异步首连线程可能在 close()
+			// 之后才真正开始连上游，白连一条立刻要断的 TCP，
+			// 还会在成功路径上打一条「已连接网络电台」的幽灵日志。
+			if (this.closed) {
+				throw new IOException("已关闭: " + this.url);
+			}
 			HttpURLConnection conn = (HttpURLConnection) URI.create(target).toURL().openConnection();
 			conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
 			conn.setReadTimeout(READ_TIMEOUT_MS);
@@ -182,10 +228,23 @@ public final class StreamAudioSource implements AudioSource {
 				throw new IOException("上游返回 " + code + ": " + target);
 			}
 
+			// 防御：理论上令牌保证同一时刻只有一次建连，但若旧连接还在（重连路径），
+			// 先把它关干净，避免"旧 socket 没人读也没人断"的隐性泄漏。
+			if (this.connection != null) {
+				closeConnectionQuietly();
+			}
 			this.connection = conn;
 			this.icyMetaInt = parseInt(conn.getHeaderField("icy-metaint"), 0);
 			InputStream raw = conn.getInputStream();
 			this.stream = this.icyMetaInt > 0 ? new IcyInputStream(raw, this.icyMetaInt) : raw;
+			// 建连期间可能已被 close()（订阅拆除 / 换台）：此时立刻回滚，
+			// 否则这条连接既没人读（read() 见 closed 直接返回 null）也没人断，
+			// 会在上游留一条永不关闭的 socket。
+			if (this.closed) {
+				closeConnectionQuietly();
+				this.stream = null;
+				throw new IOException("已关闭: " + target);
+			}
 			// 每成功连上（含重连）都递增会话号：
 			// 重连后的字节与断线前不连续，下游必须据此重置解码状态。
 			this.sessionId++;
@@ -297,8 +356,8 @@ public final class StreamAudioSource implements AudioSource {
 	/**
 	 * 当前的流会话号。
 	 *
-	 * <p>本类不再重连，所以一条实例的会话号恒为 1；
-	 * 新订阅会新建实例，客户端那时也已清空本地流表，不会误判。
+	 * <p><b>每成功连上一次就 +1</b>（首连算第 1 次）：上游断线后本类会自己重连，
+	 * 断线前后的字节不连续，下游必须靠会话号变化重建解码器。
 	 */
 	@Override
 	public int sessionId() {
