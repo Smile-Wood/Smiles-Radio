@@ -2,9 +2,9 @@
 
 **English** | [简体中文](HANDOVER.zh-CN.md)
 
-> Last updated: 2026-11-26 23:05 (**Round 24** complete; includes the Round 19 **network-radio architecture overhaul: client-direct streaming**)
-> Project path: `C:\Projects\Smile's Radio mod`
-> Build artifact: `build/libs/radio-smile-1.0.0.jar` (about **359 KB**, BUILD SUCCESSFUL)
+> Last updated: 2026-12-01 19:5x (**Round 32** complete; includes the Round 19 **network-radio architecture overhaul: client-direct streaming** and the Round 32 **TrackID / HTTP handshake DEBUG / debugger-aware logging / duplicate upstream-connection fix / self-healing station config**)
+> Project path: `C:\Projects\Smile's Radio mod` — **the real git checkout is `C:\Projects\Smile's Radio`**
+> Build artifact: `build/libs/radio-smile-1.0.1.jar` (about **464 KB**, BUILD SUCCESSFUL)
 > Version control: git initialised, **one commit per round of fixes**
 > User guide: the full documentation for server owners/players is in [README.md](README.md) (this file is the developer handover)
 
@@ -15,7 +15,7 @@
 | Learn what the project is and how to configure it | [README.md](README.md) |
 | Get up to speed on changing code quickly | Section 10 in this document (resuming work quickly) |
 | **Must read before touching code** | "7. Critical Pitfalls" + section 12 (reminders for the next session) |
-| Look up the historical root cause of a bug | Section 8 (Current State), ordered by round (**21 rounds, A to AE**; later is newer) |
+| Look up the historical root cause of a bug | Section 8 (Current State), ordered by round (**41 entries, A to AP**; later is newer) |
 | Find where config lives, directory structure | Section 3 in this document, or the README |
 
 > ⚠️ **The easiest pitfall to fall into**: in this codebase **most serious bugs come from "one function/field carrying two meanings"**
@@ -108,6 +108,13 @@ config/radio-smile/
 | `mode` | `block`/`single`/`false`/`0` = repeat one track; `sequence`/`order`/`loop`/`true`/`1` = loop the list; `random`/`shuffle` = shuffle (relaxed in round 12) |
 | `rate` | Frequency/preset shown on the LCD and at the right of the list (e.g. `FM90.7`). If omitted, `NETWORK` is shown (added in round 6) |
 | `seed` | Optional, used by shuffle mode. If omitted it is derived from the id (so every client agrees) |
+
+**The file is self-healing (round 32, no version number).** Every start diffs the code's key table
+(`ffmpeg` / `targetLoudness` / `cache_limit_mb` / `http_audio` / `stations` plus the `_说明_*` notes)
+against the keys already in the file and adds **only what is missing**; existing keys are never rewritten.
+A start that adds nothing does **zero I/O** (no backup, no write, no INFO). If something is written, the
+original is copied to `stations.json.bak` first (timestamp appended only on a name collision). Full
+detail and line numbers: round 32, item 5.
 
 **A sample entry is generated automatically on first start** (id=example, not loaded), with `_note_*` fields explaining
 each option. The server owner only has to change the id to enable it.
@@ -2342,15 +2349,623 @@ setting and must not be overwritten by a failed lookup.
 `底噪没有归属方块，按最近一次设定的音量 x 播放`. It should never appear; if it does, some start
 path is missing `setNetworkNoiseSource()`.
 
+#### AP. Round 32: the "round number" becomes a TrackID; HTTP handshake logging; debugger-aware logging; the duplicated upstream connection; self-healing station config (2026-12-01 18:5x-19:5x)
+
+Five user requests in one round (**m00002** + **m00368**/**m00388** + **m00453** + **m00608**/**m00634**,
+plus **m00951**, which replaced the first fix of ⑤):
+① rename the "round" wording shown to players to **TrackID** and make it a random 5-hex string (later: keep
+one per round); ② log the HTTP-stream handshake at DEBUG, and only that one line; ③ make "is this a debug
+run" follow the **environment** instead of the log config, because the user debugs from IDEA; ④ explain/fix
+this pair of lines that appeared at the same second; ⑤ make the HTTP path actually engage in the user's
+local debugging run, where it silently never did ("我在本地游戏调试似乎不会触发http传输"):
+
+```
+[15:44:16] [RadioSmile-StreamConnect/INFO] 已连接网络电台 https://...64k.mp3（icy-metaint=16000，会话 1）
+[15:44:16] [RadioSmile-ClientStream/INFO] 已连接网络电台 https://...64k.mp3（icy-metaint=16000，会话 2）
+```
+
+**1) "第 871497 轮" → "TrackID 9d17c"**
+
+The number was never a sequence — `PlaylistTimeline.roundOffset` is a random start offset in
+`[0, 1_000_003)` (`pickFreshRoundOffset`, which also avoids replaying the previous session's first
+track), so the displayed value jumped wildly between restarts and read exactly like a random number.
+New public API in `src/main/java/radiosmile/radio/PlaylistTimeline.java`:
+
+- `public String trackId(int roundIndex)` (:453) — `String.format(Locale.ROOT, "%05x", (int) (mixSeed(this.seed, roundIndex) & 0xFFFFFL))`;
+- `public String currentTrackId(long elapsedMillis)` (:464) — `trackId(roundOf(...))`.
+
+It is a **pure function of (seed, round)**, so the same round prints the same string on any client and
+across restarts, while its *value* carries no ordering meaning (the order still comes from the round).
+
+**Why the name says "track" while the value is per round** — a deliberate design decision, not an
+oversight: for the player the thing being listened to *is* a track, so the outward-facing name reads as
+"the one currently playing". The **granularity, however, stays one per round**: every track inside a
+round shares the same TrackID, and the position inside the round is still expressed by "第 x/N 首" on the
+same line. That keeps TrackID in strict one-to-one correspondence with the round, so comparing logs
+(across restarts, or between two clients) never runs into "the same round printed five different IDs,
+which is harder to line up, not easier".
+
+The three INFO lines now read (they are the only log lines that ever showed a round number):
+
+| File | Line | New text |
+|---|---|---|
+| `src/main/java/radiosmile/net/AudioStreamManager.java` | 320-321 | `播放列表定位：TrackID {}，第 {}/{} 首，歌内 {} ms` |
+| `src/main/java/radiosmile/radio/PlaylistAudioSource.java` | 179 | `播放列表进入新的 TrackID {}` |
+| `src/main/java/radiosmile/radio/PlaylistAudioSource.java` | 181-183 | `播放列表切曲：TrackID {}，第 {}/{} 首（{}）` |
+
+`PlaylistAudioSource` keeps a `private String trackId`
+(`src/main/java/radiosmile/radio/PlaylistAudioSource.java:46`) updated **in the same block** as
+`round`/`index`/`current` (see `swapTo`), so a log line can never name a different round than the one
+actually playing. That mattered because `advance()` used to log "entering round N" *before* probing the
+track; when that track fails to open the loop skips ahead and the preview line was one TrackID off.
+
+**2) HTTP handshake at DEBUG**
+
+Exactly **two** DEBUG lines remain, one per side, both under the single prefix `HTTP 握手：`:
+`src/client/java/radiosmile/client/audio/HttpAudioClient.java:360`
+(`成功 耗时={}ms 代际={} code={} 档位={} 测速上限={}ms`) and
+`src/main/java/radiosmile/net/http/HttpAudioServer.java:195`
+(`签发 {} 玩家={} 代际={} code={} 档位={}`). The secret `code` is
+only ever printed as its first 6 hex chars (`HttpKeys.shortHex(byte[], int)`, new at
+`src/main/java/radiosmile/net/http/HttpKeys.java:43`), and the derived `X-Radio-Key` never appears.
+The probe / stream-setup / auth prefixes from the previous round were **deleted**, not disabled:
+the user asked for "HTTP 只 debug 输出握手那条", so the remaining stages are diagnosed from the
+HTTP status code (403/409/503) plus the existing INFO/WARN lines.
+**No INFO/WARN line was added or removed** — the count is unchanged, so nothing new shows up at
+normal log level.
+
+Both lines go through `SmileSRadio.debug(...)` instead of `LOGGER.debug(...)`, so whether they are
+**visible** now depends on the runtime, not on the log config — see item 3 below.
+
+**3) Debug logging follows the debugger, not the log config**
+
+The user runs `runClient` from IDEA in **Debug** mode. There the console only prints INFO and above;
+DEBUG lands in `run/logs/debug.log` only, so "debug-level" diagnostics were effectively invisible
+right where they were needed. `src/main/java/radiosmile/DebugMode.java` (new) detects the environment
+and `SmileSRadio.debug(String, Object...)` (new, `src/main/java/radiosmile/SmileSRadio.java:43`)
+routes accordingly:
+
+| situation | what `SmileSRadio.debug` does |
+|---|---|
+| debugger attached (IDEA Debug / `gradlew --debug-jvm`) | upgrades to `LOGGER.info` — prints on the console |
+| no debugger | stays `LOGGER.debug` — silent at normal level, as before |
+
+Detection has two paths, both cheap and both checked without touching the game: the **JDWP agent in the
+JVM input arguments** (`-agentlib:jdwp=...` / `-Xrunjdwp...`, resolved once at class load) and, for
+late attach, the running **JDWP threads** (`JDWP Command Reader` etc., scanned by name via
+`ThreadGroup.enumerate`, never by stack). The "attached" answer is latched once true, so the thread scan
+is not repeated per handshake. Escape hatches for "no debugger but I want the lines":
+`-Dradiosmile.debug=true` or `RADIOSMILE_DEBUG=1`.
+
+Scope is deliberately narrow: **only the two `HTTP 握手：` lines** use it. Everything else keeps plain
+`LOGGER.debug`, so a debugger does not turn the console into a wall of diagnostics. And it never
+changes INFO/WARN counts: without a debugger the output is byte-for-byte what it was.
+
+One approved exception (item 5 below) uses `DebugMode.verbose()` for a *decision* instead of a log
+level: whether a config section the mod itself just created should be enabled. `DebugMode`'s own javadoc
+records it, together with the unchanged safety boundary (loopback bind only).
+
+**4) The duplicate upstream connection — one instance, two `connect()` calls**
+
+Not two `StreamAudioSource` objects. `src/main/java/radiosmile/radio/StreamAudioSource.java` has two
+entry points into `connect()`: the async first connect on thread `RadioSmile-StreamConnect` (started by
+the constructor) and `reconnectIfDue()` called from `read()`, i.e. on whatever thread is pulling — here
+`RadioSmile-ClientStream`. `nextReconnectAt` starts at **0**, so the very first `read()` before the
+async connect finished (upstream handshake takes about 1 s) concluded "reconnect is due" and opened a
+**second** upstream connection. Whichever assignment to `this.stream` landed last won; the loser was
+never disconnected, so the upstream saw two live TCP connections while we only read one of them.
+That is exactly the two lines: the same instance's `sessionId` incremented twice (1 then 2), and the
+two thread names are the two entry points.
+
+Fix: a `private final AtomicBoolean connecting` token. The constructor takes it **before** starting the
+thread; `connectQuietly()` only releases it in `finally`; `reconnectIfDue()` does
+`compareAndSet(false, true)` and re-checks `closed` / `stream != null` after winning. Also hardened:
+`connect()` aborts early when closed, rolls back (closes the connection, clears `this.stream`, throws)
+if it was closed while connecting, and closes any previous `connection` before installing the new one
+so a reconnect can no longer leak a socket.
+
+**5) Why "local debugging never uses HTTP" — old config files never learn about new sections**
+
+The symptom looked like an HTTP bug, but the server simply never started. The user's
+`run/config/radio-smile/stations.json` (798 bytes, mtime 2026-11-27 13:52) had **no `http_audio` section at
+all**, so `src/main/java/radiosmile/net/http/HttpAudioConfig.java` `fromJson` fell back to `DEFAULT`
+(`enabled = false`), `HttpAudioServer.reconfigure()` printed
+`HTTP 高质量音频服务已关闭（BETA）` (`src/main/java/radiosmile/net/http/HttpAudioServer.java:57`) and the
+client stayed on the S2C path. The client switch was already on
+(`run/config/radio-smile-client.json`: `"useHttpAudio": true`), and port 25575 was free.
+
+Root cause: `readIndex()` only wrote the default file **when it did not exist**
+(`boolean justCreated = !Files.exists(index)`), so a config created by an older mod version is never
+touched again — every top-level section added later is invisible to existing players forever, and nothing
+in the log says why. The user diagnosed it himself: "我怀疑是 stations.json 没更新" (m00665),
+"也就是说在更新mod的时候不会更新配置文件版本" (m00670).
+
+Fix = **idempotent self-healing**: before any field is read, the config is diffed against the key table
+in the code and only the *missing* keys are added. Never a rewrite, and **no version number at all**.
+
+Why the version number is gone (javadoc of `prepareConfig`, `:474-484`): the criterion used to
+*be in the file* (`configVersion`). Whoever corrupted that digit, copied a config in from elsewhere, or
+hand-edited it broke the whole patch path; and every newly added top-level key needed a remembered version
+bump — forget it once and the key can never be patched in, with a very quiet failure mode (the read side
+just falls back to defaults, the log looks perfectly normal).
+Now the only criterion is **a diff between the key table in the code and the keys in the file**:
+"is this file current" is answered by the diff itself, so no number is needed, and adding a top-level key
+is one line (`addDefaultXxx(root, patched)`) with no bump.
+
+| Piece | Where |
+|---|---|
+| `JsonObject root = prepareConfig(parsedRoot, index, justCreated)` — **runs before any field is read** | `:429` |
+| `private static JsonObject prepareConfig(JsonElement parsed, Path index, boolean justCreated)` | `:538` |
+| key-table walk: `addDefaultFfmpeg` / `addDefaultTargetLoudness` / `addDefaultCacheLimit` / `addDefaultStations`, each collecting into `List<String> patched` | `:565-571` (helpers `:885` / `:919` / `:957` / `:994`) |
+| idempotency test `if (patched.isEmpty() && !repaired) { return root; }` — zero I/O | `:601` |
+| `private static JsonObject rebuildBrokenConfig(Path index)` (was `null`, now always a usable root) | `:649` |
+| `private static Path backupIndex(Path index, String suffix) throws IOException` | `:679` |
+| `private static JsonObject writeDefaultIndex(Path index)` — return type `void` → `JsonObject`, `return root;` | `:1027`, `:1106` |
+| constants `STATIONS_KEY` `:68`, `DESC_STATIONS_KEY` `:70`, `DESC_STATIONS` `:78-83`, `BACKUP_SUFFIX` `:85`, `BROKEN_BACKUP_SUFFIX` `:87` | `RadioStationRegistry.java` |
+
+Order is a hard requirement: patching *after* reading the fields would leave the old config without
+`http_audio` for this session too — the user would see "the log says it patched but the service still
+didn't start", the worst kind of half-applied change.
+
+**Idempotency is not a nicety, it is the replacement for the version number.** "Already current" means
+**not one key was added and no format repair was done**; the method then returns *before writing anything*
+— no backup, no disk write, no summary INFO — so a normal start is a pure read. That is why every helper
+must be written as "skip if `has`": any unconditional `addProperty` would rewrite the user's config on
+every single start and drop one more `.bak` next to it.
+
+**Add-only, never modify.** Existing keys are untouched byte for byte — the user's `ffmpeg` path, target
+loudness, cache limit, port and station list all survive as written. A leftover `configVersion` in an old
+file is *not* deleted either; that is the same add-only rule.
+
+**Backup.** Whenever anything is written, the original is first copied to `stations.json.bak`
+(timestamp appended only if that name already exists), then the in-memory root is serialised over the file.
+Two fixed names only, so the user never has to guess which timestamped `.bak` is the pre-patch original.
+A write failure (read-only disk, permissions) only WARNs and continues with the in-memory root: config
+loading must never fail because of the disk.
+
+**Format repair is deliberately narrow — only the two unambiguous cases** (`:504-515`):
+① top level is a bare array (early format) → wrapped into `{"stations": [...]}`, entries moved over
+untouched; ② top level is a scalar or the whole file is a syntax error → the original is backed up as
+`stations.json.broken.bak`, the default config is rebuilt, and **loading continues** (the old
+implementation returned `null` here, so the caller did `return List.of()` and the player's station list
+vanished even though the file usually only had a bad top-level shape).
+Anything that may hold user data and has more than one reasonable rewrite is **WARN-only, never touched**:
+`http_audio` present but not an object, `stations` present but not an array. The read side already falls
+back to defaults for both, and one WARN naming the actual type is enough — the mod guessing a shape is
+exactly how a user's data gets clobbered. Those two therefore do **not** self-heal: one WARN per start is
+the accepted trade-off.
+
+`justCreated` skips the whole diff (`:559-563`): a file that was just generated from the key table cannot
+be missing anything, and running the diff anyway would add a pointless `.bak` on every "delete the config
+and restart". The patch itself logs one INFO
+"电台配置已按代码里的键表补齐：新增 {}；原文件备份在 {}（已有键一个都没改）" (`:614`).
+
+**Debug builds get a usable default; production stays closed.** Filling in `enabled=false` would have
+changed nothing for the person reporting the bug. So there is exactly one narrow exception, and it needs
+**three conditions at the same time** (`:517-530`):
+
+① **this section was newly added in this run** — if the file already has `http_audio`, even with
+`enabled=false`, not a character is touched: the user's explicit choice wins;
+② **the current JVM is in a debug environment** (`radiosmile.DebugMode.verbose()`: a JDWP debugger is
+attached, or `-Dradiosmile.debug=true` / `RADIOSMILE_DEBUG=1` is set);
+③ **bind to the loopback address only** — `bind = "127.0.0.1"` (`HttpAudioConfig.DEV_BIND`,
+`HttpAudioConfig.java:33`), not the DEFAULT `0.0.0.0`.
+
+A production server has nobody running a debugger, so ② simply does not hold; and even if it did, ③
+confines listening to loopback so LAN players cannot connect. **The boundary of the exposed surface is the
+listen address, not the switch.**
+
+Two INFO lines explain which branch ran: the dev one at `:619` ("检测到调试器（或已显式打开调试日志），新补的
+http_audio 已按开发默认开启，且只监听 {}:{}") and the production one at `:626` ("仍是关闭……要用请把
+http_audio.enabled 改成 true"; opening a port is an exposed surface, so the mod does not decide it for you).
+The brand-new-file path repeats the dev line at `:1095`, so the same "why is this on, and how wide"
+explanation appears whichever path produced the section. Already-present `http_audio` is **never**
+dev-overridden.
+The same rule applies to a brand-new file (`:1051` `HttpAudioConfig.addDefaultJson(root,
+DebugMode.verbose())`): "this section was not written by the user" is the single condition, so "delete the
+config and local debugging loses HTTP again" cannot happen — otherwise the rule would be "depends on
+whether your file is old or new".
+
+**Self-diagnosis: `/radio status` now reports three states** (`src/main/java/radiosmile/RadioCommand.java:298-309`):
+running (`http_on`, with the port), configured but not running (`http_failed` — check the startup failure
+in the log), or off (`http_off`, telling the user to set `http_audio.enabled=true` and run `/radio reload`).
+What "configured but not running" means is exactly the failure this round existed to remove.
+And on the server side, when the debugger is attached but the service is off,
+`HttpAudioServer.java:68-71` prints one `SmileSRadio.debug` line naming the cause and the fix — no more
+"nothing in the log explains it".
+
+**Verification**
+
+Reflection harness against the real compiled classes (not a copy of the logic), in
+`C:\Projects\Smile's Radio mod\verify\` (outside the repo): `ConfigSelfHealCheck.java` (new; it replaces
+`ConfigUpgradeCheck`, which asserted the deleted `configVersion` behaviour). The key-table patch is checked
+by writing temp copies of real configs and calling `prepareConfig` through reflection — **PASS=116 FAIL=0
+in both production and debug mode** (same assertions, the mode only changes the `http_audio` defaults and
+the `DebugMode` branches). The harness has 18 sections; the main assertions are:
+
+| What is asserted | Expected |
+|---|---|
+| bare-array early file | wrapped into `{"stations": [...]}`, every entry byte-identical, missing top-level keys added, `stations.json.bak` holds the original bare array |
+| the real 2026-11-27 object (only `ffmpeg` / `targetLoudness` / `stations`) | `cache_limit_mb` + `http_audio` added, the two existing values unchanged, `http_audio` readable **in this same load** |
+| **idempotency** (two loads in a row) | second load: mtime unchanged, no new `.bak`, no write at all — this is the only "is it current" evidence now that the version number is gone |
+| user-written `http_audio {enabled:true, port:1234}` | not a character changed and no default overwrite; only missing `_说明_*` notes may be added |
+| top level a scalar / whole file unparseable | `stations.json.broken.bak`, default config rebuilt, no exception, a usable station list returned |
+| `http_audio` present but not an object (`"http_audio": false`) | one WARN, left alone, the other keys still patched |
+| `stations` present but not an array | same: one WARN, the value is not rewritten |
+| `stations` missing or `null` | an empty array is added, **no** example entries are injected into an existing file |
+| an existing value with the wrong JSON type (`targetLoudness` a string, `cache_limit_mb` an object) | left exactly as typed, never overwritten |
+| two writes in the same directory | the second backup gets a timestamp, the first one is not overwritten |
+| `stations.json` made read-only | one WARN, this load still parses the patched in-memory root |
+| a directory that already has a `.bak` and a current file | still zero writes |
+| no `configVersion` anywhere | absent from the source and from every generated file (28 generated files scanned, 0 hits) |
+
+Then, per branch: the 4 real channels plus `ffmpeg` / `targetLoudness` survive a real-file copy, and an
+already-present `http_audio` is never dev-overridden (production `enabled=false` / `bind=0.0.0.0`,
+debug `enabled=true` / `bind=127.0.0.1`, `BrandNewCheck` with no file at all). The harness only ever
+touches temp copies: `run/config/radio-smile/stations.json` stayed 798 bytes with mtime 2026-11-27 13:52:34.
+
+`build-verify/ReconnectRaceCheck.java` (new, ignored by git like the rest of `build-verify/`): a local
+`com.sun.net.httpserver` station that counts accepted connections and serves a slow MP3-ish byte
+stream; the check then does exactly what `StreamFeed.run()` does — construct the source, then read in a
+`RadioSmile-ClientStream` thread.
+
+| Build | Upstream connections accepted | Verdict |
+|---|---|---|
+| `git show HEAD:...StreamAudioSource.java` (pre-fix) | **2** | FAIL |
+| working tree (post-fix) | **1** | PASS |
+
+Also: `gradlew.bat build --offline` → **BUILD SUCCESSFUL**,
+`build/libs/radio-smile-1.0.1.jar` ≈ **464 KB** (**464,787 bytes**, 2026-12-01 20:02, after the
+self-healing config work — that measurement predates the round-33 line; the tree now builds to 484,906
+bytes, see *Current build status*).
+
+**Commit materials for this round** (the user asked for the commit procedure to be written down here and
+executed by another session, not by this one): five ready-made commits — file snapshots, messages in this
+repo's format, a sha256 `manifest.json` and `apply-commits.ps1` — live in
+`C:\Projects\Smile's Radio\build-verify\round32-commit\` (git-ignored). The procedure, the failure
+modes and the rollback are in **"Commit note (for the session that commits)"** under *Current build status*
+below. The split was verified, not assumed: four cumulative builds plus the full set were all BUILD
+SUCCESSFUL, and the script itself ran end-to-end in a throwaway clone (five commits created, overlapping
+files restored, `BUILD SUCCESSFUL in 1m 34s`).
+
+**Files touched this round**: `PlaylistTimeline.java`, `PlaylistAudioSource.java`,
+`AudioStreamManager.java`, `StreamAudioSource.java`, `HttpAudioClient.java`, `HttpAudioServer.java`,
+`HttpKeys.java`, `SmileSRadio.java`, **`DebugMode.java` (new)**, `RadioStationRegistry.java`,
+`HttpAudioConfig.java`, `RadioCommand.java`, `assets/radio-smile/lang/zh_cn.json`, `en_us.json`.
+
+#### AQ. Round 33: HTTP high-quality audio shipped; remote files detected and progressively cached (2026-12-01 20:0x-21:2x)
+
+> Two sessions ran in parallel. Round 32 (AP: TrackID, debugger-aware logging, self-healing config) is
+> the other line; this section covers only what landed here — **the HTTP audio service** and
+> **remote-file progressive caching**. The two rounds' edits overlap inside the same files, so do not
+> split the commit by file (see the commit note at the end of this section).
+
+**1) HTTP high-quality audio (BETA)**
+
+`docs/HTTP_STREAMING.md` is no longer "design only" — it is marked **shipped (BETA)** and remains the
+authority for field names, status codes and derivations. If the code drifts, fix the document.
+
+Two switches, both required:
+
+| Where | Key | Default |
+|---|---|---|
+| server `stations.json` (top level) | `http_audio.enabled` | `false` (dev mode forces `true` and binds `127.0.0.1`, see AP) |
+| client GUI | `使用更高质量音频服务（BETA）` (`config.radio-smile.useHttpAudio`) | `false` |
+
+Semantics:
+- audio bytes travel over HTTP; S2C keeps only control meaning (subscription, distance, block state, gain);
+- while HTTP is active the server **does not** open an S2C source (never two audio streams per listener),
+  and the client drops late `S2C_AUDIO_CHUNK` packets;
+- any failure (service off, handshake rejected, probe failed, stream dropped) → fall back to S2C **while
+  keeping the play intent**. An early version called `unsubscribeAudio()` in the fallback, which erased
+  "the player still wants this station"; that call is gone;
+- service disabled or client toggle off → the old path only, not a byte goes through the new code.
+
+RSF1 framing (`net/http/RadioFrameCodec.java`, shared with a future S2C v2):
+- 16-byte header: `RSF1` + version + type + flags + payloadLength + sequence;
+- types: `PROGRAM` / `KEEPALIVE_SILENCE` / `SILENCE_WINDOW` / `OUTPUT_GAIN` / `SESSION` / `TRACK` /
+  `KEY_ROTATED` / `MIGRATE` / `END`;
+- control frames ≤ 256 B, audio frames ≤ 64 KiB; on a bad magic the decoder scans forward up to 64 KiB to
+  resync. HTTP chunk splitting/merging and TCP coalescing are absorbed **here** — never assume frame
+  boundaries in callers.
+
+Routes (`HttpAudioServer`):
+
+| Path | Purpose |
+|---|---|
+| `GET /statu` | handshake → `api` / `code` / `playback_id` / bitrate table / probe window; on failure returns **only** `{"api":1}` |
+| `POST /statu` | rotate: atomically returns a fresh "playback id + handshake code" pair (rotate-then-current could hand out a mismatched generation under concurrency) |
+| `/probe` | pre-subscription speed test, ≤ 5 s, picks the tier at 60% of the measured rate |
+| `GET /{stationId}` | the endless RSF1 stream |
+| `POST /ack` | migration acknowledgement |
+
+Auth and the two "identifiers" (the easiest thing for a successor to confuse):
+- `X-Radio-Handshake` (16-byte hex) locates the player; the client **never** reports its UUID (spoofable);
+- subscription key = HMAC(fixed domain + handshake code + stationId), checked by `/probe` and
+  `/{stationId}` with a constant-time comparison;
+- **`playback_id` is a random 5-hex string, not a sequence number**; the server uses it only to find the
+  current/previous generation and the client only compares it for equality. It is **not** the playlist
+  TrackID (also 5 hex, owned by `PlaylistTimeline`) — check which one you are touching. This is exactly
+  the "one name, two meanings" pattern behind most of this project's past bugs;
+- session id = first 16 bytes of `HMAC-SHA256(subscriptionKey, "radio-session-v1\0" + stationId + "\0" + nonce)`,
+  equality-compared only, never parsed or ordered.
+
+Silence keep-alive (explicit user requirement):
+- `SilenceMp3` generates a 500 ms true-silent MP3 **in memory** with ffmpeg (≈ 8777 B at 128k), never on
+  disk — the production box sits at 99% disk and must stay that way;
+- `KEEPALIVE_SILENCE` carries **real audio data**, not an "empty volume declaration": a legal silence frame
+  refreshes the heartbeat and means "server online / currently silent". It must **not** raise NOSIGNAL,
+  must **not** play the weak-network hiss, must **not** trigger the S2C fallback;
+- only **5 s with no complete legal frame at all** counts as no signal.
+  ⚠️ This differs from the old S2C `S2C_AUDIO_SILENCE` (a byte-less declaration) — do not merge the two.
+
+Shared sources (`ChannelSource` / `ChannelSourceRegistry`):
+- keyed by `(stationId, group anchor bitrate)`, `GROUP_RATIO = 1.35` measured against the group's top tier;
+- one ffmpeg re-encode pipe per group; the group streams at the **lowest** requested tier
+  (plan A′: re-encode the existing MP3 output, so the client sees a constant output bitrate);
+- zero subscribers closes the source and kills ffmpeg immediately; `/radio reload` and `/reload` call
+  `reconfigure() + invalidateSources()` so old sources do not linger after a reload.
+
+`MIGRATE` (first cut, deliberately minimal):
+- the client advertises `X-Radio-Flexible-Bitrate`; when a lower group exists the server sends a migrate order;
+- the client opens a **second** connection at the lower tier, preheats 2 program frames or 500 ms, switches
+  the session, then `POST /ack`;
+- the old high-tier stream stays alive until the ACK (re-handshaking must never cut the current stream —
+  user requirement);
+- known limits: no mid-track seek (it joins at the current program position); `/ack` validates
+  `migrationId` and the player only, not the `acceptedSession` bytes.
+
+**2) Remote files: detection and progressive caching**
+
+Two problems stacked on top of each other:
+1. every `http(s)://` in `stations.json` was treated as a live stream (`RadioStation.isStreaming()` looks at
+   the prefix only);
+2. a signed Qobuz link strips to `/file`, has no `.mp3` suffix, so `AudioFormat.ofFile` returns `UNKNOWN`
+   and `AudioStreamManager` refuses it as "network stream is not MP3" — **even though it really is an
+   8.8 MB MP3 file**.
+
+Detection (`RemoteMedia.probe`, one `Range: bytes=0-2047`), in order:
+`icy-metaint` → HLS/M3U content type or a `#EXTM3U` body → `Content-Range` total on 206 → `Content-Length` on
+200 → none of them = live (chunked). A failed probe (timeout/4xx) returns `null` and **keeps the old
+behaviour**: one network hiccup must not change what the config means.
+
+Measured:
+
+```text
+Qobuz signed link  -> FILE  8,834,611 B  audio/mpeg  duration 220,839 ms
+qtfm live stream   -> LIVE  no length    audio/mpeg
+```
+
+Progressive cache (`RemoteAudioCache.GrowingDownload`, one job per URL):
+- writes `<id>.downloading` first; once **512 KB** are in and the full duration is known, the temp file is
+  atomically renamed and published — **playable immediately** (≈ 13 s of 320k, ≈ 32 s of 128k);
+- the rest is appended to the same file; `.proof` is written only when the download completes;
+- `localFileFor()` = wait for complete (for transcoding), `startProgressive()` = return as soon as playable;
+- `isGrowing` / `declaredSize` / `declaredDurationMillis` are what readers ask;
+- live streams are rejected at the top of the download thread and never touch the disk; live entries in a
+  txt playlist are still auto-commented as in round 26.
+
+Player-side changes (this is what makes it "never skip"):
+- `FileAudioSource.read()` on EOF asks "is this file still growing?", and if so retries every 20 ms up to
+  30 s; otherwise it returns `null` so the caller treats it as the end. Without this the playlist treats a
+  temporary EOF as "track finished" — the symptom is **every track playing for ~15 seconds**;
+- the retry **does not hold `read()`'s lock** (`readOnce()` is the synchronized part); sleeping inside the
+  monitor would block the main thread's `seekTo()` and stall the server tick;
+- duration, pacing, `totalBytes` and position all prefer the **declared whole-file values**; the current
+  length of a partially downloaded file would skew the whole timeline;
+- `PlaylistTimeline.durationOf/sizeOf` prefer the declared values too.
+
+Station-level `file: http://…` (`RemoteStationFiles`, daemon thread `RadioSmile-RemoteStation`):
+- config load only **enqueues**; no request ever happens on the main thread;
+- LIVE → left alone (client-direct unchanged); FILE → cached, then the station's `file` is **rewritten in
+  place** to the absolute local MP3 path. `isStreaming()` then returns false, so timeline, seeking, looping
+  and gain all follow the mature local path with no extra branches elsewhere;
+- after a swap the station list is re-sent to online players (clients decide whether to connect upstream
+  from their own copy; without the resend you get double audio);
+- non-MP3 remote files **must finish downloading before transcoding**: feeding half a file to ffmpeg
+  produces a truncated baked artefact, and that artefact is reused on every later play.
+
+**Verification**
+- `gradlew build --offline` → **BUILD SUCCESSFUL**;
+  `build/libs/radio-smile-1.0.1.jar` **484,906 bytes** (2026-12-01 20:18, both batches included).
+- There is no test source set and JUnit is unreachable offline, so `RemoteMedia` was verified by compiling
+  it with JDK 17 plus a standalone harness against the real links (kind and duration both correct).
+  **No unit-test files were added.**
+
+**Awaiting user verification (round 33)**
+- ⚠️ **Turn the HTTP switches on** (server `http_audio.enabled=true` + client GUI checkbox) → one HTTP pull
+  only, no S2C audio; turn them off → instantly back on the old path with no gap.
+- ⚠️ **Track change / brief server silence over HTTP** → no NOSIGNAL, no hiss, no S2C fallback (a legal
+  silence frame is a valid signal; that is the explicit requirement).
+- ⚠️ **Stop the HTTP port (or point it at a wrong port)** → the client falls back to S2C and **keeps playing**
+  (the fallback must not clear the play intent).
+- ⚠️ **Put a file-style direct link in `stations.json`** (e.g. a Qobuz signed URL) → plays within ~15 s,
+  does not skip, finishes the whole track; the log shows "远程频道被判定为文件……转入缓存" followed by
+  "已切换为本地缓存播放".
+- ⚠️ **Nearly full disk** → no save corruption for the sake of caching; existing cache still plays.
+
+**Commit note (for the session that commits)**
+
+⚠️ **Get the directory right first — this is the easiest thing to get wrong**: the real repository is
+`C:\Projects\Smile's Radio` (it has `.git`). `C:\Projects\Smile's Radio mod` has **no `.git`** — it is a
+verification/staging copy, **never commit there**.
+
+The working tree mixes **three lines**: round 32 (TrackID / debugger-aware logging / duplicate upstream
+connection / self-healing config), the HTTP audio service, and remote-file progressive caching. They overlap
+inside `SmileSRadio`, `AudioStreamManager`, `PlaylistTimeline` and `RadioStationRegistry` (each of those
+files contains edits from two lines).
+
+Round 32 is **already packaged** into five commits and **already ran end-to-end in throwaway clones**
+(`-DryRun` against the real repo, then for real twice, then `-Build` once: five commits created, overlapping
+files restored, final tree `BUILD SUCCESSFUL in 1m 34s` / `1m 32s` / `1m 23s`). The real repo was never
+touched: still `9187d5d`, still 28 uncommitted paths, empty index. Everything lives in
+`C:\Projects\Smile's Radio\build-verify\round32-commit\` (git-ignored, so it never shows up in `git add`):
+
+| path | what it is |
+|------|------------|
+| `states/st0 … states/st4` | the exact file content for each of the five commits, in order |
+| `full/` | the four overlapping files in their **current working-tree form** (round 32 + the other line), copied back after the last commit so the other line is not lost |
+| `messages/st0.txt … st4.txt` + `doc.txt` | ready-made messages, in this repo's existing format (title `类别：一句话`, `- ` bullets, `Co-authored-by: WorkBuddy <noreply@workbuddy.cn>`) |
+| `manifest.json` | sha256 + size of every file; the script refuses to run if a snapshot was touched |
+| `apply-commits.ps1` | the whole procedure (does **not** push) |
+
+**Run it** from any PowerShell:
+
+```powershell
+$s = "C:\Projects\Smile's Radio\build-verify\round32-commit\apply-commits.ps1"
+& $s -DryRun     # print what would be committed, change nothing
+& $s             # five commits, then restore the overlapping files
+& $s -Build      # same, then one gradlew build --offline at the end (slow, ~1.5 min)
+```
+
+**The five commits** — each one compiles on its own, verified with four cumulative builds
+(`st0`, `st0+st1`, `st0+st1+st2`, `st0…st3`) plus the full `st0…st4`, all BUILD SUCCESSFUL:
+
+| # | state | files | subject |
+|---|-------|-------|---------|
+| 1 | `st0` | 1 | 修复：网络电台首连未完成时重连线程再连一次，开出两条上游连接 |
+| 2 | `st1` | 3 | 功能：播放轮次对外改为 TrackID，每轮一个随机 5 位 hex |
+| 3 | `st2` | 2 | 功能：调试日志跟着调试器走，Debug 模式下握手日志直接上控制台 |
+| 4 | `st3` | 2 | 功能：电台配置启动前幂等补键，缺失项自动补全并备份原文件 |
+| 5 | `st4` | 21 | 功能：HTTP 高质量音频服务落地（BETA），S2C 只保留控制语义 |
+
+⚠️ **"Each one compiles" is a statement about a *clean* tree, and that distinction matters.** The verification
+was done by `git archive HEAD` into an empty directory + overlaying `states/st0…stN`, then building there.
+Inside the real working tree you **cannot** verify a mid-sequence commit by building: the other line's files
+are still sitting there untracked (`src/main/java/radiosmile/net/http/*`, `HttpAudioClient.java`,
+`HttpAudioRuntime.java`) together with its edits to `RadioServerNetwork.java`, and those reference the
+`AudioStreamManager` HTTP overloads that only arrive with `st4`. A build after `st0`, `st1`, `st2` or
+`st3` therefore fails with:
+
+```
+ChannelSource.java:56: 错误: 找不到符号  this.source = AudioStreamManager.openHttpSource(stationId);
+RadioServerNetwork.java:57: 错误: 无法将类 AudioStreamManager中的方法 subscribe应用到给定类型
+```
+
+That is **expected and harmless** — it is the other line failing to compile against a tree where round 32 is
+committed but the HTTP service is not. Do not "fix" it, do not roll anything back, keep going. Only after
+`st4` (plus the `full/` restore) do all three lines coexist, and that tree builds — verified three times
+(`BUILD SUCCESSFUL in 1m 34s`, `1m 32s`, `1m 23s`). This is why `-Build` builds **once at the end**, not
+after every commit.
+
+**What the script does**, per state, in order:
+
+1. aborts immediately if `git diff --cached` is not empty (nothing unrelated can be swept in);
+2. verifies every file's sha256 against `manifest.json`, overwrites those paths in the working tree,
+   `git add -- <exactly those paths>` (**never `git add -A`**), asserts the staged set contains nothing else,
+   then `git commit -F messages/stN.txt`;
+3. after `st4`, copies `full/` back over the four overlapping files.
+
+**Verify afterwards:**
+
+```powershell
+git -C "C:\Projects\Smile's Radio" log --oneline -6    # 9187d5d + the five new ones
+git -C "C:\Projects\Smile's Radio" status --porcelain   # only the other line (+ docs)
+```
+
+A clean run leaves exactly this behind, and that is correct — it is the *other* line:
+
+```
+ M HANDOVER.md
+ M HANDOVER.zh-CN.md
+ M src/main/java/radiosmile/SmileSRadio.java               (3 lines: RemoteStationFiles.setServer)
+ M src/main/java/radiosmile/net/AudioStreamManager.java     (5 lines)
+ M src/main/java/radiosmile/radio/FileAudioSource.java      (93 lines)
+ M src/main/java/radiosmile/radio/PlaylistTimeline.java     (13 lines)
+ M src/main/java/radiosmile/radio/RadioStationRegistry.java (50 lines)
+ M src/main/java/radiosmile/radio/RemoteAudioCache.java    (513 lines)
+?? .github/modrinth-description.md
+?? docs/
+?? src/main/java/radiosmile/radio/RemoteMedia.java
+?? src/main/java/radiosmile/radio/RemoteStationFiles.java
+```
+
+**Docs are deliberately not in those five commits.** `HANDOVER.md`, `HANDOVER.zh-CN.md`,
+`docs/HTTP_STREAMING.md` (new) and `.github/modrinth-description.md` (new) describe *both* lines and their
+hunks interleave inside the two HANDOVER files, so splitting them is not worth it. If the user wants them
+committed separately:
+
+```powershell
+git -C "C:\Projects\Smile's Radio" add -- HANDOVER.md HANDOVER.zh-CN.md docs/HTTP_STREAMING.md
+git -C "C:\Projects\Smile's Radio" commit -F "C:\Projects\Smile's Radio\build-verify\round32-commit\messages\doc.txt"
+```
+
+Leave `.github/modrinth-description.md` alone unless the user asks — it belongs to the release line.
+
+**If something goes wrong:**
+
+- one bad commit → `git reset --hard HEAD~1`; re-running the script re-copies that state's files anyway;
+- start over → `git reset --hard 9187d5d` restores the tracked tree, but the *untracked* files the commits
+  created (`DebugMode.java`, `net/http/*`, `HttpAudioClient.java`, `HttpAudioRuntime.java`) must be removed
+  by hand — run `git clean -n` first to see the list;
+- the script can only abort **before** its first `git commit` (staged set not empty, hash mismatch, extra
+  staged path), so there is no half-committed state to repair.
+
+Do not fall back to the older "one commit for everything" advice: the split is verified now, and the docs
+stay reviewable on their own.
+
+- `build/`, `run/`, `build-verify/` are in `.gitignore`; none of them can end up in a commit.
+- If anything changed since 2026-12-01 20:18, re-run `./gradlew build --offline` in the real repo and
+  refresh `manifest.json` + `states/` (both are plain file copies — the script hashes them, so a stale
+  snapshot fails loudly instead of committing the wrong content).
+
 ### Current build status
 
-- **`build/libs/radio-smile-1.0.0.jar`, about 362 KB**
-- `gradlew build` → BUILD SUCCESSFUL
-- **git is initialized**, one commit per round; `main` is in sync with origin/main (round 31)
+- **`build/libs/radio-smile-1.0.1.jar`, about 474 KB** (**484,906 bytes**, 2026-12-01 20:18, with the HTTP
+  audio service and the remote-file progressive cache)
+- `gradlew build --offline` → BUILD SUCCESSFUL (round 33, 2026-12-01)
+- **git is initialized**, one commit per round. Rounds 19+ (the whole HTTP audio line), round 32 and round 33
+  are still **uncommitted** in the working tree as of this writing.
+- **Round 32 is packaged for committing** (five commits, scripted, already rehearsed in a throwaway clone):
+  `C:\Projects\Smile's Radio\build-verify\round32-commit\apply-commits.ps1` (git-ignored). See
+  *Commit note* above. Round 33's code and all documentation are intentionally left in the working tree.
 
 ### Awaiting user verification (ask these first next session)
 
 > This list keeps only the **unverified** items. Anything that passed verification has moved down to "Historical verification" below.
+
+**Round 32 (2026-12-01 18:5x, TrackID / HTTP DEBUG / debugger-aware logging / duplicate upstream connection / self-healing station config)**:
+- ⚠️ **The playlist log must now say `TrackID 9d17c`-style 5-hex strings, never `第 871497 轮`** —
+  listen across at least one track boundary and one round boundary; the TrackID printed by
+  `播放列表定位` must equal the one on the following `播放列表切曲` lines; **every track inside one round
+  must share the same TrackID** (only "第 x/N 首" advances — a changing TrackID means a new round); and
+  the value must be **stable across a server restart** for the same round (it is derived from the seed,
+  not from the offset).
+- ⚠️ **The duplicated pair `已连接网络电台 …（会话 1）` / `（会话 2）` must be gone** — switch to an
+  internet station and watch the log: there must be exactly **one** `已连接网络电台` line per real
+  connect, on thread `RadioSmile-StreamConnect`; `RadioSmile-ClientStream` must not print it at all
+  unless the stream actually dropped and reconnected. Same at the 15:45 pattern (select station →
+  subscription → one connect).
+- ⚠️ **Pull the network cable for ~10 s and plug it back in** — the radio must still recover by itself
+  (the reconnect token must not have made recovery a no-op): expect `网络电台连接断开，将自动重连`, then a
+  single `已连接网络电台` with a **higher** session number, then `网络流重连（会话 N -> N+1）`.
+- ⚠️ **Enable the HTTP high-quality audio path and run the client from IDEA in Debug mode** — exactly
+  one `HTTP 握手：` line per side must appear **on the console** (client: elapsed time, full
+  `key_generation`, `code` only as its first 6 hex chars, bitrates, `max_probe_ms`; server: method,
+  player, generation, `code` prefix, bitrates), and no probe / stream-setup / auth DEBUG line may come
+  back. Then **run the same build normally (no debugger)**: those two lines must vanish from the console
+  and go to `run/logs/debug.log` only — the console output must be **exactly as before**, no new lines.
+- ⚠️ **Start the game in IDEA Debug mode while the OLD config is still in place** (the 798-byte file with no
+  `http_audio`, mtime 2026-11-27): the log must show `电台配置已按代码里的键表补齐：新增 http_audio,
+  cache_limit_mb；原文件备份在 …\stations.json.bak` (the key list and order may differ), a
+  `stations.json.bak` must appear beside it, and `HTTP 高质量音频服务已启动（BETA）` must appear **in the
+  same launch** — no second restart, no manual edit. Bind must be `127.0.0.1:25575`, all 4 stations still
+  there, `ffmpeg` / `targetLoudness` **byte-identical**. Then `/radio status` must print the
+  "已启用，端口 25575" line.
+- ⚠️ **Restart once more right after that** — the second start must be a **pure read**: nothing written,
+  **no second `.bak`**, no `补齐` INFO in the log. This is the only visible proof of idempotency (there is
+  no version number left to compare).
+- ⚠️ **Run the same thing WITHOUT a debugger**: the patched-in section must be `enabled=false` /
+  `bind=0.0.0.0` with the "still closed, set it to true yourself" INFO, and `/radio status` must report it
+  as off **with the hint** — production keeps the port closed.
+- ⚠️ **Hand-edit `enabled: true` into an already-patched file and restart** — nothing may be rewritten
+  (no second `.bak`, no `_说明_dev`), because the patch only fills in *missing* keys.
+- ⚠️ **Corrupt the top level on purpose** (replace the whole file with a single `x`): the mod must write
+  `stations.json.broken.bak` beside it, rebuild a default config and still load (empty station list is
+  fine, **no crash**, and the broken original is recoverable from the backup).
+- ⚠️ **`"stations": {...}` or `"http_audio": false`** — exactly one WARN naming the actual type, values
+  left exactly as typed (these two are deliberately **not** auto-repaired), and every other missing key
+  still patched.
 
 **Round 31 (2026-11-27 15:2x, hiss kept playing after mute)**:
 - ⚠️ **Drag the radio volume to 0, then induce a weak network (kill the upstream / unplug /
@@ -2408,7 +3023,7 @@ path is missing `setNetworkNoiseSource()`.
   is `true`, listen through two full rounds (length × average duration × 2); the orders must differ, and the first
   track after a server restart should not always be the same one.
 - ⚠️ **Is the playlist actually cycling** — if some station only ever plays its first track, check that its `file`
-  points at a txt (a txt no longer needs `mode`); the log should show "播放列表定位：第 x 轮 第 y/N 首".
+  points at a txt (a txt no longer needs `mode`); the log should show "播放列表定位：TrackID xxxxx，第 y/N 首".
 - ⚠️ **Were any local entries wrongly commented** — if a txt shows `# [已禁用：文件不存在]` for a file that clearly
   exists, re-read the three path bases in `resolveEntry()`; when *every* entry is missing this round does **not**
   comment anything (WARN only).

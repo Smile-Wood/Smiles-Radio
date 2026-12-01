@@ -2,9 +2,10 @@
 
 [English](HANDOVER.md) | **简体中文**
 
-> 最近更新：2026-11-26 23:05（**第二十四轮**完成；含第十九轮**网络电台架构改造：客户端直连**）
-> 项目路径：`C:\Projects\Smile's Radio mod`
-> 构建产物：`build/libs/radio-smile-1.0.0.jar`（约 **357 KB**，BUILD SUCCESSFUL）
+> 最近更新：2026-12-01 19:5x（**第三十二轮**完成；含第十九轮**网络电台架构改造：客户端直连**、
+> 以及第三十二轮**TrackID / HTTP 握手 DEBUG / 调试器感知日志 / 重复上游连接修复 / 配置自愈**）
+> 项目路径：`C:\Projects\Smile's Radio mod` —— **真正的 git 仓库在 `C:\Projects\Smile's Radio`**
+> 构建产物：`build/libs/radio-smile-1.0.1.jar`（约 **464 KB**，BUILD SUCCESSFUL）
 > 版本控制：已初始化 git，**每轮修复一个提交**
 > 使用说明：面向服主/玩家的完整文档见 [README.md](README.md)（本文件是开发交接）
 
@@ -15,7 +16,7 @@
 | 了解项目是什么、怎么配 | [README.md](README.md) |
 | 快速上手改代码 | 本文「十、快速恢复工作的方法」 |
 | **动手前必读** | 「七、关键技术坑」+「十二、给下一个会话的提醒」 |
-| 查某个 bug 的历史根因 | 「八、当前状态」按轮次排列（**A~AE 共 21 轮**，越靠后越新） |
+| 查某个 bug 的历史根因 | 「八、当前状态」按轮次排列（**A~AP 共 41 条**，越靠后越新） |
 | 查配置在哪、目录结构 | 本文「三、配置文件」或 README |
 
 > ⚠️ **最容易踩的坑**：这套代码里**多数严重 bug 都是"一个函数/字段承担两种语义"**
@@ -108,6 +109,12 @@ config/radio-smile/
 | `mode` | `block`/`single`/`false`/`0`=单曲循环；`sequence`/`order`/`loop`/`true`/`1`=列表循环；`random`/`shuffle`=打乱（第十二轮放宽） |
 | `rate` | 液晶屏与列表右侧显示的频率/档位（如 `FM90.7`）。不填显示 `NETWORK`（第六轮新增） |
 | `seed` | 可选，打乱模式用。不填则按 id 派生（保证多客户端一致） |
+
+**文件是自愈的（第三十二轮，没有版本号）**：每次启动都拿「代码里的键表」（`ffmpeg` /
+`targetLoudness` / `cache_limit_mb` / `http_audio` / `stations` 以及 `_说明_*` 说明文字）和文件里
+已有的键做 diff，**只补缺失的**，已有键一律不改写。一个键都没补的那次启动是**零 IO**
+（不备份、不写盘、不打 INFO）。真要写盘时先把原文件复制成 `stations.json.bak`（重名才追加时间戳）。
+完整细节与行号见第三十二轮第 5 条。
 
 **首次启动自动生成**示范条目（id=example，不加载），带 `_说明_*` 字段解释各配置项。
 服主改掉 id 即启用。
@@ -2274,14 +2281,567 @@ stopForFailure(pos) → stopInternal() → clearVolumeFor(pos)     ← 设定被
 `底噪没有归属方块，按最近一次设定的音量 x 播放`。
 正常情况下永远不该出现——出现就说明有起播路径漏了 `setNetworkNoiseSource()`。
 
+#### AP. 第三十二轮：轮次号改称「TrackID」、HTTP 握手日志、调试器感知日志、重复的上游连接、配置自愈（2026-12-01 18:5x-19:5x）
+
+本轮一次做五件事（**m00002** + **m00368**/**m00388** + **m00453** + **m00608**/**m00634**，
+⑤ 的修法后按 **m00951** 推翻重做）：① 展示给玩家的「轮」改称
+**TrackID**，并改成随机 5 位 hex（后来定为一轮一个）；② HTTP 拉流的握手过程在 DEBUG 级别输出，
+且只留这一条；③ 让「这次是不是调试运行」跟着**运行环境**走而不是日志配置，因为用户用 IDEA 调；
+④ 解释并修掉下面这一对同一秒出现的日志；⑤ 让 HTTP 链路在用户的本地调试里真正跑起来
+（此前一直静默地没走，「我在本地游戏调试似乎不会触发http传输」）：
+
+```
+[15:44:16] [RadioSmile-StreamConnect/INFO] 已连接网络电台 https://...64k.mp3（icy-metaint=16000，会话 1）
+[15:44:16] [RadioSmile-ClientStream/INFO] 已连接网络电台 https://...64k.mp3（icy-metaint=16000，会话 2）
+```
+
+**1）「第 871497 轮」→「TrackID 9d17c」**
+
+那个数字本来就不是序号：`PlaylistTimeline.roundOffset` 是 `[0, 1_000_003)` 里的随机起点
+（`pickFreshRoundOffset`，顺带避开上一次会话的第一首），所以每次启动都不一样、看起来就是随机数。
+`src/main/java/radiosmile/radio/PlaylistTimeline.java` 新增：
+
+- `public String trackId(int roundIndex)`（:453）——`String.format(Locale.ROOT, "%05x", (int) (mixSeed(this.seed, roundIndex) & 0xFFFFFL))`；
+- `public String currentTrackId(long elapsedMillis)`（:464）——`trackId(roundOf(...))`。
+
+它是 **(种子, 轮次) 的纯函数**：同一轮在任何客户端、任何重启后都打出同一个串；但串本身**没有顺序含义**
+（先放哪首仍由轮次决定）。
+
+**为什么名字叫 TrackID，值却是每轮一个** —— 这是有意为之，不是笔误：对玩家来说，正在听的那一首就是「一段播放」
+的全部体感，所以对外用「曲目」来命名，看到 `TrackID 9d17c` 就等于在看「刚才那首」。但**粒度仍是一轮**：
+**一轮里的每一首共用同一个 TrackID**，轮内位置仍由同一行的「第 x/N 首」表达。这样做的好处是 TrackID 与轮次
+严格一一对应，跨日志比对（重启前后、两个客户端之间）不会出现「同一轮印出 5 个不同号、反而更难对齐」的问题。
+
+三处本来会展示轮次号的 INFO（也是全仓仅有的三处）改成：
+
+| 文件 | 行 | 新文案 |
+|---|---|---|
+| `src/main/java/radiosmile/net/AudioStreamManager.java` | 320-321 | `播放列表定位：TrackID {}，第 {}/{} 首，歌内 {} ms` |
+| `src/main/java/radiosmile/radio/PlaylistAudioSource.java` | 179 | `播放列表进入新的 TrackID {}` |
+| `src/main/java/radiosmile/radio/PlaylistAudioSource.java` | 181-183 | `播放列表切曲：TrackID {}，第 {}/{} 首（{}）` |
+
+`PlaylistAudioSource` 里新增 `private String trackId`
+（`src/main/java/radiosmile/radio/PlaylistAudioSource.java:46`），与 `round`/`index`/`current` **在同一段代码里**
+更新（见 `swapTo`），所以日志不可能再出现「写了这一轮、其实在放另一轮」。这一点是必须的：
+`advance()` 原来在**探测曲目之前**就打「进入第 N 轮」，一旦那首打不开、循环往后跳，
+预告行就会和真实播放差一个 TrackID。
+
+**2）HTTP 握手走 DEBUG**
+
+现在**只剩两条**，客户端与服务端各一条，统一前缀 `HTTP 握手：`：
+`src/client/java/radiosmile/client/audio/HttpAudioClient.java:360`
+（`成功 耗时={}ms 代际={} code={} 档位={} 测速上限={}ms`）与
+`src/main/java/radiosmile/net/http/HttpAudioServer.java:195`
+（`签发 {} 玩家={} 代际={} code={} 档位={}`）。机密 `code` 只打前 6 位 hex
+（`HttpKeys.shortHex(byte[], int)`，新增于 `src/main/java/radiosmile/net/http/HttpKeys.java:43`），
+派生的 `X-Radio-Key` 永不出现在日志里。上一轮按「测速 / 建流 / 鉴权」分出的三组前缀
+已经**删除**，不是「暂时关掉」：用户要求「HTTP 只 debug 输出握手那条」，其余阶段的失败靠 HTTP
+状态码（403/409/503）与既有 INFO/WARN 判断。**INFO/WARN 一条都没加也没删**，所以正常日志级别下完全看不出变化。
+
+这两条走的是 `SmileSRadio.debug(...)` 而不是 `LOGGER.debug(...)`，所以**能不能看见**现在由运行环境决定，
+不是由日志配置决定——见下面第 3 条。
+
+**3）调试日志跟着调试器走，而不是跟着日志配置走**
+
+用户是在 IDEA 里用 **Debug 模式**跑 `runClient`。那里控制台只打 INFO 及以上，DEBUG 只落进
+`run/logs/debug.log`——最需要看见诊断信息的地方，恰恰看不见。于是新增
+`src/main/java/radiosmile/DebugMode.java` 做环境检测，新增
+`SmileSRadio.debug(String, Object...)`（`src/main/java/radiosmile/SmileSRadio.java:43`）负责分流：
+
+| 场景 | `SmileSRadio.debug` 的行为 |
+|---|---|
+| 挂着调试器（IDEA Debug / `gradlew --debug-jvm`） | 升级成 `LOGGER.info`，直接打在控制台 |
+| 没挂调试器 | 仍然是 `LOGGER.debug`，正常级别下安静，与以前完全一致 |
+
+检测有两条路，都不碰游戏、开销很小：**启动参数里的 JDWP**（`-agentlib:jdwp=...` / `-Xrunjdwp...`，
+类加载时算一次）与「后 attach」场景下的**JDWP 线程**（`JDWP Command Reader` 等，按线程名扫，
+用 `ThreadGroup.enumerate`、不抓栈）。一旦确认有调试器就把结果缓存住，不会每次握手都去扫线程。
+不想挂调试器又想要这些行，可以用 `-Dradiosmile.debug=true` 或环境变量 `RADIOSMILE_DEBUG=1`。
+
+作用范围是**刻意收紧**的：只有那两条 `HTTP 握手：` 用它，其余仍是普通 `LOGGER.debug`——
+挂上调试器不会把控制台变成诊断信息瀑布。它也从不改变 INFO/WARN 数量：没调试器时输出逐字节与以前相同。
+
+有一处被批准的例外（见下面第 5 条）不是拿它决定日志级别，而是拿它做一个**决策**：
+模组自己刚补出来的配置小节要不要打开。这条例外记在 `DebugMode` 自己的 javadoc 里，
+连同没有变化的安全边界（只绑回环）。
+
+**4）重复的上游连接——同一个实例调了两次 `connect()`**
+
+不是两个 `StreamAudioSource`。`src/main/java/radiosmile/radio/StreamAudioSource.java` 里有两条进
+`connect()` 的路径：构造器起的异步首连（线程 `RadioSmile-StreamConnect`）与 `read()` 里的
+`reconnectIfDue()`（跑在拉流线程上，这里是 `RadioSmile-ClientStream`）。而 `nextReconnectAt` 初值是 **0**，
+于是异步首连还没连完（上游握手约 1 秒）时，第一次 `read()` 就认定「该重连」并开了**第二条**上游连接。
+两次 `this.stream` 赋值谁后落谁生效，输掉那条**再也没人 disconnect**——上游看到两条活着的 TCP，
+我们只读其中一条。这正是那两行日志：同一实例的 `sessionId` 被加了两次（1 与 2），
+线程名恰好是那两个入口。
+
+修法：一个 `private final AtomicBoolean connecting` 令牌。构造器在起线程**之前**先持有；
+`connectQuietly()` 只在 `finally` 释放；`reconnectIfDue()` 用 `compareAndSet(false, true)` 抢，
+抢到后再复查 `closed` / `stream != null`。另外加固：`connect()` 发现已关闭就提前放弃、建连途中被
+`close()` 就回滚（关连接、清 `this.stream`、抛异常）、装新连接前先把旧 `connection` 关干净，
+这样重连路径也不会再漏 socket。
+
+**5）为什么「本地调试不走 HTTP」——老配置文件永远学不会新小节**
+
+现象看着像 HTTP 的 bug，其实是服务端根本没起来。用户的
+`run/config/radio-smile/stations.json`（798 字节，mtime 2026-11-27 13:52）里**根本没有 `http_audio` 小节**，
+于是 `src/main/java/radiosmile/net/http/HttpAudioConfig.java` 的 `fromJson` 整体回退 `DEFAULT`
+（`enabled = false`），`HttpAudioServer.reconfigure()` 打一条
+`HTTP 高质量音频服务已关闭（BETA）`（`src/main/java/radiosmile/net/http/HttpAudioServer.java:57`），
+客户端就一直走 S2C。客户端开关本来就是开的
+（`run/config/radio-smile-client.json` 里 `"useHttpAudio": true`），25575 端口当时也空闲。
+
+根因在 `readIndex()`：它**只在文件不存在时**才写默认配置
+（`boolean justCreated = !Files.exists(index)`），所以老版本模组生成的配置此后再也不被触碰——
+后来新增的每一个顶层小节，对老玩家永远是隐形的，而日志里没有任何一句话说明这件事。
+用户自己把这个根因讲出来了：「我怀疑是 stations.json 没更新」（m00665）、
+「也就是说在更新mod的时候不会更新配置文件版本」（m00670）。
+
+修法是**幂等补键自愈**：读取任何字段之前，先拿「代码里的键表」和文件里已有的键做一次 diff，
+只补**缺失**的那些。绝不是整份重写，也**完全没有版本号**。
+
+**为什么不再记版本号**（`prepareConfig` 的 javadoc，`:474-484`）：判据原来写在**文件里**
+（`configVersion`）。谁把这个数字改错、抄坏，或者从别处拷了一份配置过来，补齐逻辑就整套失灵；
+而且每新增一个顶层键都得记得同时升版本号——忘了就永远补不上，症状还特别安静
+（读取端一路回退默认值，日志看起来一切正常）。
+现在判据只有一条：**代码里的键表和文件里的键做一次 diff**。「这份文件是不是最新」由 diff 结果
+自己回答，不需要任何数字；新增顶层键只需要加一行 `addDefaultXxx(root, patched)`，不用升号。
+
+| 组成 | 位置 |
+|---|---|
+| `JsonObject root = prepareConfig(parsedRoot, index, justCreated)` —— **在读取任何字段之前执行** | `:429` |
+| `private static JsonObject prepareConfig(JsonElement parsed, Path index, boolean justCreated)` | `:538` |
+| 键表遍历：`addDefaultFfmpeg` / `addDefaultTargetLoudness` / `addDefaultCacheLimit` / `addDefaultStations`，各自把补的键收进 `List<String> patched` | `:565-571`（helper `:885` / `:919` / `:957` / `:994`） |
+| 幂等判据 `if (patched.isEmpty() && !repaired) { return root; }` —— 零 IO | `:601` |
+| `private static JsonObject rebuildBrokenConfig(Path index)`（原来返回 `null`，现在永远给出可用的 root） | `:649` |
+| `private static Path backupIndex(Path index, String suffix) throws IOException` | `:679` |
+| `private static JsonObject writeDefaultIndex(Path index)` —— 返回类型由 `void` 改为 `JsonObject`，末尾 `return root;` | `:1027`、`:1106` |
+| 常量 `STATIONS_KEY` `:68`、`DESC_STATIONS_KEY` `:70`、`DESC_STATIONS` `:78-83`、`BACKUP_SUFFIX` `:85`、`BROKEN_BACKUP_SUFFIX` `:87` | `RadioStationRegistry.java` |
+
+顺序是硬要求：先读字段、后补齐的后果是这一次加载仍然读不到 `http_audio`——
+用户看到的是「日志说补齐了，服务还是没起来」，最难查的那种半生效。
+
+**幂等不是锦上添花，它是版本号的替代品。** 「已是最新」的定义是**本次一个键都没补、也没有做任何
+格式修复**；此时方法在写下任何东西之前就返回——不备份、不写盘、不打汇总 INFO，正常启动就是一次纯读。
+这也是为什么每个 helper 都必须写成「has 才跳过」：任何一处无条件 `addProperty` 都会变成每次启动
+重写一遍用户配置、再多出一个 `.bak`。
+
+**只增不改。** 已经存在的键**一个字符都不动**：用户手填的 `ffmpeg` 路径、目标电平、缓存上限、端口、
+频道列表全部原样保留。老文件里如果还留着上个版本的 `configVersion`，这里同样**不去删它**——
+同样属于「只增不改」。
+
+**写前备份。** 有任何改动时先把原文件复制成 `stations.json.bak`（重名时才追加时间戳），
+再把内存里这份 root 写回去。名字只有两种固定形式，用户不用在一堆带时间戳的 `.bak` 里猜
+哪个是补键之前的原样。写盘失败（只读盘、权限）只 WARN 并用内存 root 继续：
+配置读取绝不能因为「盘只读」这类原因整体失败。
+
+**格式修复刻意收窄，只修没有歧义的两种**（`:504-515`）：
+① 顶层是裸数组（早期格式）→ 包成 `{"stations": [...]}`，条目原样搬进去；
+② 顶层是标量或整份文件语法错误 → 原文件备份成 `stations.json.broken.bak`，重建默认配置，
+**然后按新文件继续加载**（旧实现这里返回 `null`，调用方随即 `return List.of()`，玩家的频道列表
+凭空清空，而那份文件多半只是顶层格式不对）。
+
+**可能承载用户数据、又存在多种合理改法的一律只报警不动**：`http_audio` 存在但不是对象、
+`stations` 存在但不是数组。这两种读取端本来就各自回退默认值，再打一条 WARN 说明实际类型就够了——
+改成什么形状应该由人决定，模组替人猜一次，猜错就是把人写的数据冲掉。所以这两种**不会自愈**，
+每次启动 WARN 一次是刻意取舍。
+
+`justCreated` 直接跳过整条 diff（`:559-563`）：刚按键表生成的文件不可能缺键，
+硬走一遍反而会在每次「删配置再重启」时白多一个 `.bak`。补齐本身会打一条 INFO
+「电台配置已按代码里的键表补齐：新增 {}；原文件备份在 {}（已有键一个都没改）」（`:614`）。
+
+**调试环境给能用的默认值，生产环境仍然关着。** 如果补出来的只是 `enabled=false`，
+对报告这个问题的人来说等于什么都没变。所以留了一个范围极窄的例外，**三个条件同时成立**才生效
+（`:517-530`）：
+
+① **这一节是本次新补的** —— 文件里已有 `http_audio`（哪怕 `enabled=false`）就一个字都不动，
+用户显式写下的选择必须被尊重；
+② **当前 JVM 处于调试环境**（`radiosmile.DebugMode.verbose()`：挂着 JDWP 调试器，或显式
+`-Dradiosmile.debug=true` / `RADIOSMILE_DEBUG=1`）；
+③ **只绑本机** —— 写的是 `bind = "127.0.0.1"`（`HttpAudioConfig.DEV_BIND`，
+`HttpAudioConfig.java:33`），不是 DEFAULT 的 `0.0.0.0`。
+
+正式服不会有人挂着调试器跑，第 ② 条根本不成立；就算真有，第 ③ 条也把监听限制在回环地址，
+局域网里的玩家连不上。**暴露面的边界是监听地址，不是开关。**
+
+两条独立的 INFO 说明走了哪个分支：开发分支在 `:619`（「检测到调试器（或已显式打开调试日志），
+新补的 http_audio 已按开发默认开启，且只监听 {}:{}」），生产分支在 `:626`（「仍是关闭……要用请把
+http_audio.enabled 改成 true」（开端口是对外暴露面，不替你打开））。全新生成文件那条路径在
+`:1095` 复述同一句开发说明，所以无论这一节是哪条路径补出来的，「为什么它自己开着、开多大范围」
+都有一句话交代。**已经存在的 `http_audio` 绝不会被开发分支覆盖。**
+同一条规则现在也用在「文件本来就不存在」的全新配置上（`:1051`
+`HttpAudioConfig.addDefaultJson(root, DebugMode.verbose())`）：判据只有一个——「这一节不是用户写的」。
+否则就会出现「删掉配置后本地调试又没有 HTTP 了」，规则变成「取决于你的文件是新是旧」，
+既难解释也难预测。
+
+**可自诊断：`/radio status` 现在报三态**（`src/main/java/radiosmile/RadioCommand.java:298-309`）：
+已启用（`http_on`，带端口）、配置开了但服务没起来（`http_failed`，去日志看启动失败原因）、
+未启用（`http_off`，提示把 `http_audio.enabled` 改 true 再 `/radio reload`）。
+「配置开了但没起来」正是这一轮要消灭的那种状态。
+服务端那边也补了一句：挂着调试器但服务未启用时，`HttpAudioServer.java:68-71` 用
+`SmileSRadio.debug` 打出原因和改法——不再出现「日志里查不出为什么」。
+
+**验证**
+
+用反射跑**真实编译产物**（不复制逻辑）的 harness，放在仓库外的
+`C:\Projects\Smile's Radio mod\verify\`：`ConfigSelfHealCheck.java`（新增；替代按 `configVersion`
+写的 `ConfigUpgradeCheck`）。补键自愈的做法是：把真实配置写成临时副本，反射调用 `prepareConfig`，
+逐条断言——**生产与调试两种模式各 PASS=116 FAIL=0**（断言完全相同，模式只影响 `http_audio` 默认值和
+`DebugMode` 分支）。harness 共 18 个分节，主要断言如下：
+
+| 断言项 | 期望 |
+|---|---|
+| 早期裸数组文件 | 包成 `{"stations": [...]}`，条目逐字节不变，缺失的顶层键补上，`stations.json.bak` 里是原始的裸数组 |
+| 2026-11-27 那份真实老对象（只有 `ffmpeg` / `targetLoudness` / `stations`） | 补出 `cache_limit_mb` + `http_audio`，已有两个值不变，且 `http_audio` **在同一次加载里**就生效 |
+| **幂等**（连续加载两次） | 第二次：mtime 不变、没有新的 `.bak`、完全没有写盘——版本号没了之后，这就是「文件是不是最新」的唯一证据 |
+| 用户手写的 `http_audio {enabled:true, port:1234}` | 一个字符都不改，也不被默认值覆盖；只可能补 `_说明_*` 之类的说明文字 |
+| 顶层是标量 / 整份文件解析不了 | 生成 `stations.json.broken.bak`，重建默认配置，不抛异常，仍然返回可用的频道列表 |
+| `http_audio` 存在但不是对象（`"http_audio": false`） | 只 WARN 一次、原样不动，其余缺键照常补齐 |
+| `stations` 存在但不是数组 | 同样只 WARN 一次，值不被改写 |
+| `stations` 缺失或为 `null` | 补一个空数组，**不**往已有文件里塞示例条目 |
+| 已有值的 JSON 类型写错（`targetLoudness` 是字符串、`cache_limit_mb` 是对象） | 原样保留，绝不覆盖 |
+| 同一目录两次写盘 | 第二份备份追加时间戳，第一份不被覆盖 |
+| `stations.json` 改成只读 | 只 WARN，本次仍按内存里补齐后的结构解析 |
+| 目录里已有 `.bak` 且文件已是最新 | 仍然零写入 |
+| 全文不存在 `configVersion` | 源码里没有，生成的每个文件里也没有（扫描 28 个生成文件，命中 0 次） |
+
+再按分支验一遍：真实文件副本里 4 个频道与 `ffmpeg` / `targetLoudness` 全保留，
+已存在的 `http_audio` 绝不被开发分支覆盖（生产 `enabled=false` / `bind=0.0.0.0`，
+调试 `enabled=true` / `bind=127.0.0.1`；完全没有文件时走 `BrandNewCheck` 同样如此）。
+跑完后 `run/config/radio-smile/stations.json` 仍是 798 字节、mtime 仍是 2026-11-27 13:52:34——
+harness 只在临时副本上操作。
+
+`build-verify/ReconnectRaceCheck.java`（新增，和 `build-verify/` 其余文件一样被 git 忽略）：
+本地起一个 `com.sun.net.httpserver` 假电台，统计被接受的连接数并慢速推流；检查代码完全照抄
+`StreamFeed.run()` 的做法——构造 `StreamAudioSource`，然后在一个 `RadioSmile-ClientStream` 线程里读。
+
+| 版本 | 上游实际接受的连接数 | 结论 |
+|---|---|---|
+| `git show HEAD:...StreamAudioSource.java`（修复前） | **2** | FAIL |
+| 当前工作区（修复后） | **1** | PASS |
+
+另外 `gradlew.bat build --offline` → **BUILD SUCCESSFUL**，
+`build/libs/radio-smile-1.0.1.jar` 约 **464 KB**（**464,787 字节**，2026-12-01 20:02，
+含配置自愈那一批改动；这个数字早于第三十三轮那条线，当前树构建出来是 484,906 字节，
+见 *当前构建状态*）。
+
+**本轮的提交材料**（用户要求把提交步骤写在这里、交给另一个会话执行，不由本会话提交）：
+五个现成的提交——文件快照、按本仓库格式写好的提交消息、带 sha256 的 `manifest.json`、
+以及 `apply-commits.ps1`——都放在 `C:\Projects\Smile's Radio\build-verify\round32-commit\`
+（已被 git 忽略）。具体步骤、失败情形与回滚方式见下面 *当前构建状态* 里的
+**「提交指引（给负责 commit 的会话）」**。拆分是**验证过的**不是假设的：四次累积构建加全量构建
+全部 BUILD SUCCESSFUL，脚本本身也在一个一次性克隆里从头跑到尾（五个提交建成、交叠文件还原、
+`BUILD SUCCESSFUL in 1m 34s`）。
+
+**本轮改动的文件**：`PlaylistTimeline.java`、`PlaylistAudioSource.java`、`AudioStreamManager.java`、
+`StreamAudioSource.java`、`HttpAudioClient.java`、`HttpAudioServer.java`、`HttpKeys.java`、
+`SmileSRadio.java`、**`DebugMode.java`（新增）**、`RadioStationRegistry.java`、
+`HttpAudioConfig.java`、`RadioCommand.java`、`assets/radio-smile/lang/zh_cn.json`、`en_us.json`。
+
+#### AQ. 第三十三轮：HTTP 高质量音频服务落地、远程文件判定与渐进缓存（2026-12-01 20:0x-21:2x）
+
+> 本轮与第三十二轮（AP）是**两个会话并行**做的：AP 的 TrackID / 调试器感知日志 / 配置自愈属于另一条线，
+> 这一节只记本轮新落地的两块——**HTTP 高质量音频服务**与**远程文件渐进缓存**。
+> 两轮的改动在同一批文件里交叠，提交时不要按文件拆（见本节末尾的提交指引）。
+
+**一、HTTP 高质量音频服务（BETA）**
+
+设计文档 `docs/HTTP_STREAMING.md` 已从「设计稿，未实现」改为「已落地（BETA）」，
+字段名、状态码、派生算法以它为准；代码若偏离，回来改文档。
+
+开关两处，缺一不可：
+
+| 位置 | 键 | 默认 |
+|---|---|---|
+| 服务端 `stations.json` 顶层 | `http_audio.enabled` | `false`（开发模式自动 `true` 且只绑 `127.0.0.1`，见 AP） |
+| 客户端 GUI | `使用更高质量音频服务（BETA）`（`config.radio-smile.useHttpAudio`） | `false` |
+
+链路语义：
+- 音频字节走 HTTP，S2C 只保留订阅、距离、方块状态、增益这些控制语义；
+- HTTP 激活时服务端**不建立** S2C 音源（避免同一听众两份音频），客户端收到迟到的
+  `S2C_AUDIO_CHUNK` 直接丢弃；
+- 任何一步失败（服务端没开、握手失败、测速失败、流断）→ 回退 S2C，**保留播放意图**。
+  早期版本在回退里调了 `unsubscribeAudio()`，会把「玩家还想听」这条意图清掉，已改掉；
+- 服务端未启用 / 客户端没开 → 完全走旧路径，一个字节都不经过新代码。
+
+协议 RSF1（`net/http/RadioFrameCodec.java`，HTTP 与将来的 S2C v2 共用）：
+- 16 字节头：`RSF1` + version + type + flags + payloadLength + sequence；
+- 帧型：`PROGRAM` / `KEEPALIVE_SILENCE` / `SILENCE_WINDOW` / `OUTPUT_GAIN` / `SESSION` / `TRACK` /
+  `KEY_ROTATED` / `MIGRATE` / `END`；
+- 控制帧 ≤ 256 B，音频帧 ≤ 64 KiB；magic 不对时向后扫最多 64 KiB 重新同步。
+  HTTP chunk 的拆包/合包与 TCP 粘包全靠这一层兜底，**不要在调用方再假设帧边界**。
+
+路由（`HttpAudioServer`）：
+
+| 路径 | 用途 |
+|---|---|
+| `GET /statu` | 握手：返回 `api` / `code` / `playback_id` / 码率表 / 测速窗口；失败**只返回** `{"api":1}` |
+| `POST /statu` | 轮换：原子地换一组「播放标识 + 握手码」（先 rotate 再 current 会在并发下拿错代，已改为一次给全） |
+| `/probe` | 订阅前测速，最长 5 s，按 60% 有效速率选档 |
+| `GET /{stationId}` | 无限 RSF1 流 |
+| `POST /ack` | 迁移确认 |
+
+鉴权与两个「标识」（**最容易被后人搞混的地方**）：
+- `X-Radio-Handshake`（16 字节 hex）用来定位玩家，客户端**不需要**上报 UUID（UUID 可伪造）；
+- 订阅密钥 = HMAC(固定域 + 握手码 + stationId)，`/probe` 与 `/{stationId}` 都校验它，常量时间比较；
+- **播放标识（`playback_id`）是随机 5 位 hex，不是序号**，服务端只用它定位「当前/上一代」，客户端只判等。
+  它**和播放列表的 TrackID 同名不同物**（那个是 `PlaylistTimeline` 的 5 位 hex）——
+  改任何一边时先确认自己改的是哪个，这正是本项目「一个名字两种语义」的第 11 次复发风险；
+- 会话号 = `HMAC-SHA256(订阅密钥, "radio-session-v1\0" + stationId + "\0" + nonce)` 取前 16 字节，
+  客户端同样只判等，不解析、不排序。
+
+静音保活（用户明确要求）：
+- `SilenceMp3` 在**内存里**用 ffmpeg 生成 500 ms 真空 MP3（128k 约 8777 B），**不落盘**
+  （生产机磁盘长期 99%，这条不能改）；
+- `KEEPALIVE_SILENCE` 是**真实音频数据**，不是「空音量声明」：客户端收到合法静音帧就刷新心跳、
+  保持「服务端在线 / 当前静音」，**不跳 NOSIGNAL、不播弱网底噪、不触发 S2C 回退**；
+- 只有**连续 5 秒没有任何完整合法帧**才判无信号。
+  ⚠️ 这与旧 S2C 的 `S2C_AUDIO_SILENCE`（不带音频字节的声明）语义不同，别混着改。
+
+共享源（`ChannelSource` / `ChannelSourceRegistry`）：
+- 按 `(stationId, 组锚点码率)` 复用，`GROUP_RATIO = 1.35`（相对组内最高档判断「相近」）；
+- 一个共享组只有一条 ffmpeg 重编码管道，组内实际推流码率取**最低**请求档
+  （A′ 方案：拿已有 MP3 产物做输入实时重编码，客户端看到的输出码率恒定）；
+- 订阅归零立刻关源、杀 ffmpeg；`/radio reload` 与 `/reload` 会
+  `reconfigure() + invalidateSources()` 释放旧源（否则重载后旧进程一直挂着）。
+
+迁移 `MIGRATE`（首版，够用为止）：
+- 客户端在请求头声明 `X-Radio-Flexible-Bitrate`，服务端发现存在更低共享组时下发迁移指令；
+- 客户端**另开**一条低码率连接，预热 2 个节目帧或 500 ms 后切会话，再 `POST /ack`；
+- 旧高码率流在 ACK 之前保持（重新握手本身不断旧流，这是用户要求的）；
+- 已知限制：不做曲中 seek（从当前节目位置接上）；`/ack` 只校验 `migrationId` 与玩家，
+  不校验 `acceptedSession` 字节。
+
+**二、远程文件判定与渐进缓存**
+
+原问题是两个叠在一起的：
+1. `stations.json` 里所有 `http(s)://` 一律被当成直播流（`RadioStation.isStreaming()` 只看前缀）；
+2. Qobuz 那种签名直链去掉 query 后是 `/file`，没有 `.mp3` 后缀，`AudioFormat.ofFile` 返回 `UNKNOWN`，
+   随即被「网络流不是 MP3」拒绝——**尽管它确实是一个 8.8 MB 的 MP3 文件**。
+
+判定（`RemoteMedia.probe`，一次 `Range: bytes=0-2047`）按顺序看：
+`icy-metaint` → HLS/M3U 类型或头字节 `#EXTM3U` → 206 的 `Content-Range` 总长 → 200 的 `Content-Length`
+→ 都没有 = 直播流（chunked）。探测失败（超时/4xx）返回 `null`，**保持原行为**，
+不因为一次网络抖动改变配置的含义。
+
+实测：
+
+```text
+Qobuz 签名直链  -> FILE  8,834,611 B  audio/mpeg  时长 220,839 ms
+qtfm 直播       -> LIVE  无文件长度   audio/mpeg
+```
+
+渐进缓存（`RemoteAudioCache` 的 `GrowingDownload`，每 URL 一个任务）：
+- 先写 `<id>.downloading`；写满 **512 KB** 且能算出整首时长 → 原子改名发布成正式文件，**立刻可播**
+  （320k 约 13 s、128k 约 32 s 的数据量）；
+- 剩余字节继续 append 到同一个文件，下完才写 `.proof`；
+- `localFileFor()` = 等完整（转码用），`startProgressive()` = 够开播就返回；
+- `isGrowing` / `declaredSize` / `declaredDurationMillis` 给读端查询；
+- 直播流在下载线程开头就被拦下，**不写盘**；txt 里的直播条目仍按第二十六轮的行为自动注释。
+
+播放端配合（这是「不跳过」的关键）：
+- `FileAudioSource.read()` 遇到 EOF 时先问「文件还在长吗」，是就每 20 ms 重试（上限 30 s），
+  否则返回 `null` 让上层按结束处理——不做这一步，播放列表会把暂时的 EOF 当成播完，
+  表现就是**每首只播十几秒**；
+- 重试时**不持有 `read()` 的锁**（`readOnce()` 才是同步块），否则主线程的 `seekTo()` 会被
+  读线程的 sleep 拖住，服务端 tick 一起卡；
+- 时长、配速、`totalBytes`、定位全部优先用**声明的整首值**，不能用当前文件长度
+  （半个文件算出来的时长会让整条时间轴错位）；
+- `PlaylistTimeline.durationOf/sizeOf` 同样优先声明值。
+
+频道级 `file: http://…`（`RemoteStationFiles`，daemon 线程 `RadioSmile-RemoteStation`）：
+- 配置加载后**只入队**，不在主线程发任何请求；
+- LIVE → 原样放过（客户端直连不变）；FILE → 缓存 → 把该频道 `file` **就地换成本地 MP3 绝对路径**，
+  之后 `isStreaming()` 为 false，时间轴、定位、循环、增益全部自动走本地成熟路径，
+  其它模块不用加分支；
+- 换代后给在线玩家**重发频道列表**（客户端按自己那份列表判断要不要直连上游，不重发会双声道）；
+- 非 MP3 远程文件**必须下完再转码**：半个文件喂 ffmpeg 会产出残缺 baked 产物，
+  而那份残缺产物会被后面每次播放复用。
+
+**本轮验证**
+- `gradlew build --offline` → **BUILD SUCCESSFUL**；
+  `build/libs/radio-smile-1.0.1.jar` **484,906 字节**（2026-12-01 20:18，含 HTTP + 远程文件两批改动）。
+- 项目没有 test 源集、离线也拉不到 JUnit，所以 `RemoteMedia` 是用 JDK 17 单独编译 + 独立 harness
+  跑真实链接验证的（判定与时长都对），**没有**新增单测文件。
+
+**待用户实测（第三十三轮）**
+- ⚠️ **打开 HTTP 开关**（服务端 `http_audio.enabled=true` + 客户端 GUI 勾选）→ 听一个网络电台：
+  客户端只会有一条 HTTP 拉流，S2C 不再推音频；关掉开关 → 立刻回到旧路径且不断音。
+- ⚠️ **HTTP 流里切歌 / 服务端短暂静音** → 不能跳 NOSIGNAL、不能响底噪、不能回退 S2C
+  （合法静音帧就是有效信号，这是用户明确要求的语义）。
+- ⚠️ **把 HTTP 端口停掉（或改错端口）** → 客户端应自动回退 S2C，**并且还在播**
+  （回退不能清播放意图）。
+- ⚠️ **在 `stations.json` 里填一个文件型直链**（如 Qobuz 签名地址）→ 十几秒内开播，
+  不跳过、不切下一首，整首放完；日志里应看到「远程频道被判定为文件……转入缓存」与
+  「已切换为本地缓存播放」。
+- ⚠️ **磁盘接近满** → 不会为了缓存写坏存档，已有的缓存照常可播。
+
+**提交指引（给负责 commit 的会话）**
+
+⚠️ **先认清目录，这是最容易出错的一步**：真正的仓库是 `C:\Projects\Smile's Radio`（有 `.git`）；
+`C:\Projects\Smile's Radio mod` **没有 `.git`**，只是验证/暂存用的副本，**永远不要在那里提交**。
+
+工作区混着**三条线**：第三十二轮（TrackID / 调试器感知日志 / 重复上游连接 / 配置自愈）、
+HTTP 音频服务、远程文件渐进缓存。交叠的文件是 `SmileSRadio`、`AudioStreamManager`、
+`PlaylistTimeline`、`RadioStationRegistry`（同一文件里混着两条线的改动）。
+
+第三十二轮**已经打包好**成五个提交，并且**已经在一次性克隆里从头到尾跑通过**
+（对真仓库跑过 `-DryRun`，之后真跑两次、`-Build` 一次：五个提交建成、交叠文件还原、
+最终树 `BUILD SUCCESSFUL in 1m 34s` / `1m 32s` / `1m 23s`）。真仓库全程没被碰过：
+仍是 `9187d5d`、仍是 28 条未提交、暂存区为空。
+材料全在 `C:\Projects\Smile's Radio\build-verify\round32-commit\`（已被 git 忽略，不会被 `git add` 带上）：
+
+| 路径 | 是什么 |
+|------|--------|
+| `states/st0 … states/st4` | 五个提交各自要写进工作区的文件内容，按顺序 |
+| `full/` | 四个交叠文件的**当前工作区完整版**（第三十二轮 + 另一条线），最后一个提交后拷回去，另一条线不会丢 |
+| `messages/st0.txt … st4.txt` + `doc.txt` | 写好的提交消息，格式与本仓库现有提交一致（标题 `类别：一句话`、`- ` bullets、`Co-authored-by: WorkBuddy <noreply@workbuddy.cn>`） |
+| `manifest.json` | 每个文件的 sha256 + 字节数；快照被动过脚本会直接拒绝执行 |
+| `apply-commits.ps1` | 整套流程（**不 push**） |
+
+**怎么跑**（任意 PowerShell）：
+
+```powershell
+$s = "C:\Projects\Smile's Radio\build-verify\round32-commit\apply-commits.ps1"
+& $s -DryRun     # 只打印要提交什么，不改任何东西
+& $s             # 真提交五个 commit，然后把交叠文件还原
+& $s -Build      # 同上，最后跑一次 gradlew build --offline 收尾（慢约 1.5 分钟）
+```
+
+**五个提交** —— 每一个都能独立编译；已用四次累积构建验证（`st0`、`st0+st1`、`st0+st1+st2`、`st0…st3`）
+加全量 `st0…st4`，全部 BUILD SUCCESSFUL：
+
+| # | 状态 | 文件数 | 标题 |
+|---|------|--------|------|
+| 1 | `st0` | 1 | 修复：网络电台首连未完成时重连线程再连一次，开出两条上游连接 |
+| 2 | `st1` | 3 | 功能：播放轮次对外改为 TrackID，每轮一个随机 5 位 hex |
+| 3 | `st2` | 2 | 功能：调试日志跟着调试器走，Debug 模式下握手日志直接上控制台 |
+| 4 | `st3` | 2 | 功能：电台配置启动前幂等补键，缺失项自动补全并备份原文件 |
+| 5 | `st4` | 21 | 功能：HTTP 高质量音频服务落地（BETA），S2C 只保留控制语义 |
+
+⚠️ **「每个都能独立编译」说的是干净树，这个区别很重要。** 验证方式是 `git archive HEAD` 解到空目录，
+再覆盖 `states/st0…stN`，然后在那里构建。**在真工作区里没法靠构建来验证中间某个提交**：另一条线的
+文件还以未跟踪状态躺在那里（`src/main/java/radiosmile/net/http/*`、`HttpAudioClient.java`、
+`HttpAudioRuntime.java`），加上它对 `RadioServerNetwork.java` 的改动，而这些引用的是只有 `st4` 才带来的
+`AudioStreamManager` HTTP 重载。所以 `st0`、`st1`、`st2`、`st3` 之后去构建一定会报：
+
+```
+ChannelSource.java:56: 错误: 找不到符号  this.source = AudioStreamManager.openHttpSource(stationId);
+RadioServerNetwork.java:57: 错误: 无法将类 AudioStreamManager中的方法 subscribe应用到给定类型
+```
+
+这是**预期的、无害的**——那是另一条线在一个「第三十二轮已提交、HTTP 服务还没提交」的树上编译失败。
+不要去"修"它，不要回滚，继续往下做。只有 `st4` 之后（加上 `full/` 还原）三条线才共存，那棵树能编过，
+已验证三次（`BUILD SUCCESSFUL in 1m 34s`、`1m 32s`、`1m 23s`）。这就是 `-Build` 只在
+**最后构建一次**、而不是每个提交后都构建的原因。
+
+**脚本每一步做什么**（按 `st0`→`st4` 顺序）：
+
+1. 先看 `git diff --cached` 是不是空的，不空就立刻中止（不可能把无关改动扫进来）；
+2. 逐个文件按 `manifest.json` 校验 sha256 → 覆盖进工作区 →
+   `git add -- <就这些路径>`（**绝不用 `git add -A`**）→ 断言暂存区没有多余路径 →
+   `git commit -F messages/stN.txt`；
+3. `st4` 之后把 `full/` 拷回四个交叠文件。
+
+**提交后自检**：
+
+```powershell
+git -C "C:\Projects\Smile's Radio" log --oneline -6    # 9187d5d + 新的五个
+git -C "C:\Projects\Smile's Radio" status --porcelain   # 只剩另一条线（+ 文档）
+```
+
+跑完剩下的应当正好是下面这些，**这是对的**，它们是**另一条线**：
+
+```
+ M HANDOVER.md
+ M HANDOVER.zh-CN.md
+ M src/main/java/radiosmile/SmileSRadio.java               (3 行：RemoteStationFiles.setServer)
+ M src/main/java/radiosmile/net/AudioStreamManager.java     (5 行)
+ M src/main/java/radiosmile/radio/FileAudioSource.java      (93 行)
+ M src/main/java/radiosmile/radio/PlaylistTimeline.java     (13 行)
+ M src/main/java/radiosmile/radio/RadioStationRegistry.java (50 行)
+ M src/main/java/radiosmile/radio/RemoteAudioCache.java    (513 行)
+?? .github/modrinth-description.md
+?? docs/
+?? src/main/java/radiosmile/radio/RemoteMedia.java
+?? src/main/java/radiosmile/radio/RemoteStationFiles.java
+```
+
+**文档刻意没有进这五个提交。** `HANDOVER.md`、`HANDOVER.zh-CN.md`、`docs/HTTP_STREAMING.md`（新）、
+`.github/modrinth-description.md`（新）同时描述两条线，两个 HANDOVER 里的 hunk 又互相交错，硬拆不划算。
+用户要求单独提交文档就这样：
+
+```powershell
+git -C "C:\Projects\Smile's Radio" add -- HANDOVER.md HANDOVER.zh-CN.md docs/HTTP_STREAMING.md
+git -C "C:\Projects\Smile's Radio" commit -F "C:\Projects\Smile's Radio\build-verify\round32-commit\messages\doc.txt"
+```
+
+`.github/modrinth-description.md` 属于发布线，用户没提就别动。
+
+**出问题怎么办**：
+
+- 某一个提交不对 → `git reset --hard HEAD~1`；重跑脚本会把这个状态的文件再拷一遍；
+- 想从头来 → `git reset --hard 9187d5d` 能还原已跟踪的文件，但提交新产生的**未跟踪**文件
+  （`DebugMode.java`、`net/http/*`、`HttpAudioClient.java`、`HttpAudioRuntime.java`）得手工删，
+  先 `git clean -n` 看清楚再删；
+- 脚本只可能在**第一个 `git commit` 之前**中止（暂存区非空、hash 不符、暂存了多余路径），
+  不会留下半截提交。
+
+不要退回「一次提交全部」的老办法：拆分现在已经验证过，而且文档还能单独审。
+
+- `build/`、`run/`、`build-verify/` 都在 `.gitignore` 里，进不了提交。
+- 如果 2026-12-01 20:18 之后还有改动，先在真仓库重跑 `./gradlew build --offline`，
+  再刷新 `states/` 与 `manifest.json`（就是普通文件拷贝，脚本会核对 hash，快照过期会直接报错，
+  而不是把错的内容提交进去）。
+
 ### 当前构建状态
-- **`build/libs/radio-smile-1.0.0.jar`，约 362 KB**
-- `gradlew build` → BUILD SUCCESSFUL
-- **git 已初始化**，每轮一个提交；最新 `main` 与 origin/main 同步（第三十一轮）
+- **`build/libs/radio-smile-1.0.1.jar`，约 474 KB**（**484,906 字节**，2026-12-01 20:18，
+  含 HTTP 音频服务 + 远程文件渐进缓存）
+- `gradlew build --offline` → BUILD SUCCESSFUL（第三十三轮，2026-12-01）
+- **git 已初始化**，每轮一个提交。第十九轮之后（整条 HTTP 音频线）、第三十二轮与
+  第三十三轮目前仍**未提交**，都在工作区里。
+- **第三十二轮已经打包好可提交**（五个提交、有脚本、已在一次性克隆里走通一遍）：
+  `C:\Projects\Smile's Radio\build-verify\round32-commit\apply-commits.ps1`（已被 git 忽略）。
+  见上面 *提交指引*。第三十三轮的代码与全部文档刻意留在工作区。
 
 ### 待用户实测确认（下次会话优先问这些）
 
 > 本清单只保留**尚未验证**的项。已验证通过的移到下方「历史验证」。
+
+**第三十二轮（2026-12-01 18:5x，TrackID / HTTP DEBUG / 调试器感知日志 / 重复上游连接 / 配置自愈）**：
+- ⚠️ **播放列表日志应显示 `TrackID 9d17c` 这种 5 位 hex，不能再出现 `第 871497 轮`** —
+  至少听过一个切曲点和一个换轮点；`播放列表定位` 打出的 TrackID 必须与随后 `播放列表切曲` 的一致；
+  **一轮内各首必须共用同一个 TrackID**（只有「第 x/N 首」在变，TrackID 变了就说明已经换轮）；
+  并且**同一轮在服务端重启后仍是同一个串**（它由种子决定，与随机偏移无关）。
+- ⚠️ **成对的 `已连接网络电台 …（会话 1）` / `（会话 2）` 必须消失** — 换到网络电台看日志：
+  每次真实建连只能有**一条** `已连接网络电台`，且线程名是 `RadioSmile-StreamConnect`；
+  `RadioSmile-ClientStream` 除非上游真的断了重连，否则不该打这条。15:45 那次的情形
+  （选台 → 订阅 → 一次建连）同样只能有一条。
+- ⚠️ **拔网线约 10 秒再接回** — 电台仍要能自己恢复（令牌不能把恢复变成空操作）：
+  应当看到 `网络电台连接断开，将自动重连`，随后**一条** `已连接网络电台`（会话号变大），
+  再一条 `网络流重连（会话 N -> N+1）`。
+- ⚠️ **打开 HTTP 高质量音频，并用 IDEA 的 Debug 模式跑客户端** — 客户端与服务端各只能出现**一条**
+  `HTTP 握手：`，而且必须**直接打在控制台**上（客户端：耗时、完整 `key_generation`、`code` 前 6 位 hex、
+  档位、`max_probe_ms`；服务端：方法、玩家、代际、`code` 前 6 位、档位），且测速 / 建流 / 鉴权那三组
+  逐阶段 DEBUG 不许再出现。然后用**同一份构建正常启动（不挂调试器）**：这两条必须从控制台消失、
+  只进 `run/logs/debug.log`，控制台输出**和以前一模一样**——不许新增行。
+- ⚠️ **用 IDEA 的 Debug 模式、拿那份老配置直接启动**（798 字节、没有 `http_audio` 的那份）：
+  日志应出现 `电台配置已按代码里的键表补齐：新增 http_audio, cache_limit_mb；原文件备份在 …\stations.json.bak`
+  （键列表和顺序可能不同），旁边多出 `stations.json.bak`，并且**同一次启动内**就打
+  `HTTP 高质量音频服务已启动（BETA）`——不需要第二次重启、不需要手改配置。绑定必须是
+  `127.0.0.1:25575`，4 个频道都在，`ffmpeg` / `targetLoudness` **逐字节不变**。随后 `/radio status`
+  应打出「已启用，端口 25575」。
+- ⚠️ **紧接着再重启一次** — 第二次启动必须是**纯读**：不写任何东西、**没有第二个 `.bak`**、
+  日志里没有「补齐」那条 INFO。版本号没了之后，这是幂等性唯一能用肉眼验证的证据。
+- ⚠️ **同样的流程去掉调试器再跑一次** — 补出来的小节必须是 `enabled=false` / `bind=0.0.0.0`，
+  并打「仍是关闭，要自己改 true」那条 INFO；`/radio status` 要报未启用**并带提示**——
+  生产环境不替用户开端口。
+- ⚠️ **在已经补齐过的文件里手改 `enabled: true` 再重启** — 不许被重写（不应再多出 `.bak`、
+  也不应出现 `_说明_dev`），因为补齐只补**缺失**的键。
+- ⚠️ **故意把顶层改坏**（整份文件只留一个 `x`）：模组必须把它备份成 `stations.json.broken.bak`，
+  重建一份默认配置并**继续加载**（频道列表空着可以，**不许崩**，坏掉的原文件能从备份里找回）。
+- ⚠️ **`"stations": {...}` 或 `"http_audio": false`** — 只出现一条 WARN 说明实际类型，
+  值原样保留（这两种是刻意**不**自动修复的），其余缺键照常补齐。
 
 **第三十一轮（2026-11-27 15:2x，静音后底噪仍响）**：
 - ⚠️ **把收音机音量拖到 0，然后制造弱网（断上游 / 拔网线 / 停服务端推送），应当彻底没有底噪** — 本轮核心。
@@ -2339,7 +2899,7 @@ stopForFailure(pos) → stopInternal() → clearVolumeFor(pos)     ← 设定被
   连着听满两轮（列表长度 × 平均时长 × 2），两轮顺序不应相同；
   重启服务端后第一首也不应总是同一首。
 - ⚠️ **列表是否真的在轮播** — 若某个频道永远只播第一首，检查它的 `file` 是否指向 txt
-  （现在 txt 不再需要写 `mode`）；日志里应有「播放列表定位：第 x 轮 第 y/N 首」。
+  （现在 txt 不再需要写 `mode`）；日志里应有「播放列表定位：TrackID xxxxx，第 y/N 首」。
 - ⚠️ **本地条目有没有被误注释** — 若发现 txt 里出现 `# [已禁用：文件不存在]` 但文件明明在，
   回看 `resolveEntry()` 的三级基准；全部条目都缺失时本轮<b>不会</b>注释（只有 WARN）。
 
