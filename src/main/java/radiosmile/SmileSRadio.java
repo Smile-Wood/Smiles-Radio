@@ -24,6 +24,29 @@ public class SmileSRadio implements ModInitializer {
 	// That way, it's clear which mod wrote info, warnings, and errors.
 	public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
 
+	/**
+	 * 诊断日志：<b>不在调试环境里时是 DEBUG，在调试环境里升级成 INFO</b>。
+	 *
+	 * <h2>为什么不是纯 {@code LOGGER.debug}</h2>
+	 * 按约定诊断日志都写成 DEBUG（正常玩家看不到）。但排障往往就是在 IDEA 里用
+	 * Debug 模式跑 {@code runClient}——那时控制台只显示 INFO 及以上，DEBUG 只落进
+	 * {@code run/logs/debug.log}，还得改日志配置或去翻文件才能看到。
+	 * 所以「要不要出声」交给运行环境判断（见 {@link DebugMode}）：
+	 * 挂着调试器就直接打到控制台，没挂就仍然是安静的 DEBUG。
+	 *
+	 * <p>用 SLF4J 的占位符写法调用，例如
+	 * {@code SmileSRadio.debug("HTTP 握手：成功 耗时={}ms", millis)}。
+	 * <b>不要</b>拿它替代真正的 INFO/WARN——那些行是给玩家和服主看的，
+	 * 数量不该随环境变化。
+	 */
+	public static void debug(String format, Object... arguments) {
+		if (DebugMode.verbose()) {
+			LOGGER.info(format, arguments);
+		} else {
+			LOGGER.debug(format, arguments);
+		}
+	}
+
 	@Override
 	public void onInitialize() {
 		// 方块必须先于物品注册：方块物品的构造需要方块实例。
