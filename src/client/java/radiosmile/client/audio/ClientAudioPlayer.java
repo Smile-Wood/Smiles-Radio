@@ -95,7 +95,7 @@ public final class ClientAudioPlayer {
 		}
 	}
 
-	private record Ingest(BlockPos pos, String stationId, int trackIndex, int sessionId,
+	private record Ingest(BlockPos pos, String stationId, int trackIndex, String sessionId,
 			radiosmile.radio.AudioFormat format, byte[] data) {
 	}
 
@@ -115,7 +115,19 @@ public final class ClientAudioPlayer {
 	}
 
 	/** 由网络线程调用：只入队，立即返回，不阻塞渲染。 */
+	/** HTTP 通道入口：会话号是 32 位 hex 的不透明哈希，只判相等。 */
+	public static void enqueueHttp(BlockPos pos, String stationId, int trackIndex, String sessionId,
+			byte[] data) {
+		enqueue(pos, stationId, trackIndex, sessionId,
+				radiosmile.radio.AudioFormat.MP3, data);
+	}
+
 	public static void enqueue(BlockPos pos, String stationId, int trackIndex, int sessionId,
+			radiosmile.radio.AudioFormat format, byte[] data) {
+		enqueue(pos, stationId, trackIndex, Integer.toString(sessionId), format, data);
+	}
+
+	private static void enqueue(BlockPos pos, String stationId, int trackIndex, String sessionId,
 			radiosmile.radio.AudioFormat format, byte[] data) {
 		if (!RadioClientConfig.get().enableStreaming) {
 			return;
@@ -152,7 +164,7 @@ public final class ClientAudioPlayer {
 		 * 旧解码器会把它当成同一条流继续解，听感是声音突然「卡回」
 		 * 到断线前的位置附近。会话号变化即视为「这是一条新流」。
 		 */
-		int sessionId = -1;
+		String sessionId = null;
 		long chunks;
 		/**
 		 * 最近一次收到数据块的时刻（毫秒）。
@@ -318,7 +330,7 @@ public final class ClientAudioPlayer {
 
 
 	/** 接收一个音频块。 */
-	private static void handleChunk(BlockPos pos, String stationId, int trackIndex, int sessionId,
+	private static void handleChunk(BlockPos pos, String stationId, int trackIndex, String sessionId,
 			radiosmile.radio.AudioFormat format, byte[] data) {
 
 		if (!RadioClientConfig.get().enableStreaming) {
@@ -334,8 +346,8 @@ public final class ClientAudioPlayer {
 		// <b>会话号变化 = 上游断过又重连</b>：字节流不连续，必须重建解码器。
 		// 不处理的话，旧解码器会把断线前后的字节当连续流解开，
 		// 听感是声音突然「卡回」到断线前的位置附近。
-		boolean streamRestarted = stream != null && stream.sessionId >= 0
-				&& stream.sessionId != sessionId;
+		boolean streamRestarted = stream != null && stream.sessionId != null
+				&& !stream.sessionId.equals(sessionId);
 		if (stationChanged || trackChanged || streamRestarted) {
 			// 只记「会话号变了」——那是真的换了一条字节流，值得留痕。
 			// 换台/换曲不记：播放列表每几分钟一首，日志里刷这种正常事件没有价值。
@@ -695,6 +707,7 @@ public final class ClientAudioPlayer {
 	private static void stopInternal(BlockPos pos, boolean forFailure) {
 		// 网络电台拉流任务一并停掉（客户端直连上游：流的生命周期跟播放实例走）。
 		stopStreamFeed(pos);
+		HttpAudioClient.stop(pos);
 		Stream stream = STREAMS.remove(pos.asLong());
 		if (stream != null) {
 			stream.close();
@@ -860,6 +873,7 @@ public final class ClientAudioPlayer {
 	 * 若反过来，解码线程可能在声卡被关后又写入一帧。
 	 */
 	public static void stopAll() {
+		HttpAudioClient.stopAll();
 		// 网络电台拉流任务全部停止（客户端直连上游，退出世界时关掉所有连接）
 		for (StreamFeed feed : FEEDS.values()) {
 			feed.stop();
@@ -1071,7 +1085,8 @@ public final class ClientAudioPlayer {
 						Thread.sleep(20L);
 						continue;
 					}
-					handleUpstreamChunk(this.pos, this.stationId, source.sessionId(), data);
+					handleUpstreamChunk(this.pos, this.stationId,
+						Integer.toString(source.sessionId()), data);
 				}
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
@@ -1092,12 +1107,12 @@ public final class ClientAudioPlayer {
 	 * 上游连接而不是 S2C_AUDIO_CHUNK——没有服务端心跳/空包，也不需要配速。
 	 */
 	private static void handleUpstreamChunk(BlockPos pos, String stationId,
-			int sessionId, byte[] data) {
+			String sessionId, byte[] data) {
 		long key = pos.asLong();
 		Stream stream = STREAMS.get(key);
 		// 会话号变化 = 上游断过又重连：字节流不连续，必须重建解码器。
 		// 重连空窗用过渡静音窗声明（不响调台噪——重连不是换台）。
-		if (stream != null && stream.sessionId >= 0 && stream.sessionId != sessionId) {
+		if (stream != null && stream.sessionId != null && !stream.sessionId.equals(sessionId)) {
 			SmileSRadio.LOGGER.info("网络流重连（会话 {} -> {}），重建解码器 @{}",
 					stream.sessionId, sessionId, pos);
 			stream.close();

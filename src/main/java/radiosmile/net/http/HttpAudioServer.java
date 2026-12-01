@@ -1,0 +1,461 @@
+package radiosmile.net.http;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
+import com.sun.net.httpserver.HttpServer;
+
+import radiosmile.SmileSRadio;
+import radiosmile.radio.HttpAudioRuntime;
+import radiosmile.radio.RadioStation;
+import radiosmile.radio.RadioStationRegistry;
+
+/**
+ * HTTP 高质量音频服务。
+ *
+ * <p>只传输音频字节与 {@code RSF1} 帧；订阅状态、距离/方块校验、音量仍由既有 S2C
+ * 通道负责。HTTP 服务失败不会影响 S2C。
+ */
+public final class HttpAudioServer {
+	private static HttpServer server;
+	private static ExecutorService executor;
+	private static String signature = "";
+	private static volatile int boundPort;
+	private static final AtomicInteger ACTIVE_SESSIONS = new AtomicInteger();
+	private static final Map<Object, ChannelSourceRegistry.TrackedSubscriber> LIVE = new ConcurrentHashMap<>();
+
+	private HttpAudioServer() {
+	}
+
+	/** 配置加载/重载后调用；配置不变则幂等。 */
+	public static synchronized void reconfigure() {
+		HttpAudioConfig config = RadioStationRegistry.httpAudio();
+		String next = config.bind() + ":" + config.port() + ":" + config.enabled();
+		if (next.equals(signature)) {
+			return;
+		}
+		stop();
+		signature = next;
+		if (!config.enabled()) {
+			SmileSRadio.LOGGER.info("HTTP 高质量音频服务已关闭（BETA）");
+			// 这一行专门为「本地调试却看不到 HTTP 传输」这个反复出现的问题而加。
+			// 常见情形是：老存档的 stations.json 是升级前生成的，没有 http_audio 小节，
+			// 于是 enabled 取默认值 false——但界面上「使用更高质量音频服务」是客户端选项，
+			// 玩家开了它却依然只走 S2C，日志里只有一句「已关闭」，看不出是配置缺了。
+			// 用 SmileSRadio.debug 而不是 LOGGER.info：挂调试器（IDEA Debug 跑 runClient，
+			// 正是这个问题唯一会被注意到的地方）时它升级成 INFO 直接打在控制台，
+			// 平时仍然是安静的 DEBUG，不污染正式服务器的日志。
+			// 措辞注意：SmileSRadio.debug 的「出声」条件不止调试器，还包括显式打开的
+			// -Dradiosmile.debug / RADIOSMILE_DEBUG=1（见 DebugMode#verbose），所以不写死
+			// 「调试器已连接」，而是把两种「诊断已开启」的原因一起说清楚。
+			SmileSRadio.debug("诊断日志已开启（检测到调试器，或显式打开了 radiosmile.debug），"
+					+ "但 HTTP 高质量音频服务未启用：服务端 stations.json 的 http_audio.enabled=false"
+					+ "（老存档升级后缺该小节时会取默认值），本次仍走 S2C 通道；"
+					+ "要验证 HTTP 链路就把它改成 true 再执行 /radio reload");
+			return;
+		}
+		try {
+			InetSocketAddress address = new InetSocketAddress(
+					config.bind() == null || config.bind().isBlank() ? "0.0.0.0" : config.bind(),
+					config.port());
+			server = HttpServer.create(address, 0);
+			server.createContext("/statu", new StatusHandler());
+			server.createContext("/probe", new ProbeHandler());
+			server.createContext("/ack", new AckHandler());
+			server.createContext("/", new StreamHandler());
+			int threads = Math.max(4, Math.min(64, config.maxSessions() + 4));
+			ExecutorService old = executor;
+			executor = Executors.newFixedThreadPool(threads, new ThreadFactory() {
+				private final AtomicInteger seq = new AtomicInteger();
+
+				@Override
+				public Thread newThread(Runnable r) {
+					Thread t = new Thread(r, "RadioSmile-Http-" + seq.incrementAndGet());
+					t.setDaemon(true);
+					return t;
+				}
+			});
+			server.setExecutor(executor);
+			server.start();
+			boundPort = server.getAddress().getPort();
+			HttpAudioRuntime.setEnabled(true);
+			HttpAudioRuntime.setPort(boundPort);
+			HttpAudioRuntime.setHost(config.advertiseHost());
+			SmileSRadio.LOGGER.info("HTTP 高质量音频服务已启动（BETA）：{}",
+					server.getAddress().getAddress().getHostAddress() + ":" + boundPort);
+			if (old != null) {
+				old.shutdownNow();
+			}
+		} catch (Throwable t) {
+			SmileSRadio.LOGGER.error("HTTP 高质量音频服务启动失败，S2C 通道不受影响", t);
+			stop();
+		}
+	}
+
+	/** 配置重载时调用：不换端口，但让已建立的共享源按新配置重建。 */
+	public static void invalidateSources() {
+		ChannelSourceRegistry.closeAll();
+		for (ChannelSourceRegistry.TrackedSubscriber sub : LIVE.values()) {
+			sub.close();
+		}
+	}
+
+	public static synchronized void stop() {
+		HttpServer old = server;
+		server = null;
+		boundPort = 0;
+		HttpAudioRuntime.setEnabled(false);
+		HttpAudioRuntime.setPort(0);
+		for (ChannelSourceRegistry.TrackedSubscriber sub : LIVE.values()) {
+			sub.close();
+		}
+		LIVE.clear();
+		ACTIVE_SESSIONS.set(0);
+		ChannelSourceRegistry.closeAll();
+		if (old != null) {
+			old.stop(0);
+		}
+		ExecutorService pool = executor;
+		executor = null;
+		if (pool != null) {
+			pool.shutdownNow();
+		}
+	}
+
+	public static boolean isRunning() {
+		return server != null;
+	}
+
+	public static int port() {
+		return boundPort;
+	}
+
+	private abstract static class BaseHandler implements HttpHandler {
+		@Override
+		public final void handle(HttpExchange exchange) throws IOException {
+			try {
+				handleExchange(exchange);
+			} catch (Throwable t) {
+				SmileSRadio.LOGGER.warn("HTTP 音频请求异常：{}", exchange.getRequestURI(), t);
+				if (!exchange.getResponseHeaders().containsKey("Content-Type")) {
+					sendJson(exchange, 500, "{\"error\":\"internal\"}");
+				}
+			}
+		}
+
+		abstract void handleExchange(HttpExchange exchange) throws IOException;
+	}
+
+	private static final class StatusHandler extends BaseHandler {
+		@Override
+		void handleExchange(HttpExchange exchange) throws IOException {
+			if (!"GET".equals(exchange.getRequestMethod()) && !"POST".equals(exchange.getRequestMethod())) {
+				sendJson(exchange, 405, "{\"api\":1}");
+				return;
+			}
+			byte[] presented = HttpKeys.parseHex16(header(exchange, "X-Radio-Handshake"));
+			UUID playerId = HandshakeRegistry.playerForHandshakeKey(presented);
+			if (playerId == null) {
+				// 密钥无效时对外仍是 200 + api，避免暴露「这个密钥存在与否」。
+				handshakeFailure(exchange);
+				return;
+			}
+			// 每次访问都刷新握手密钥有效期；POST 明确轮换握手码与代际。
+			HandshakeRegistry.refreshHandshakeKey(playerId);
+			HandshakeRegistry.Handshake handshake = "POST".equals(exchange.getRequestMethod())
+					? HandshakeRegistry.rotateAndCurrent(playerId) : HandshakeRegistry.current(playerId);
+			HttpAudioConfig config = RadioStationRegistry.httpAudio();
+			JsonObject json = new JsonObject();
+			json.addProperty("api", 1);
+			json.addProperty("code", HttpKeys.hex(handshake.code()));
+			json.addProperty("key_generation", HttpKeys.hex(handshake.generation()));
+			json.addProperty("probe_until", System.currentTimeMillis()
+					+ TimeUnit.SECONDS.toMillis(config.ttlSeconds()));
+			JsonArrayBuilder.writeBitrates(json, config.bitrates());
+			json.addProperty("max_probe_ms", config.probeWindowMs());
+			// 唯一保留的一条握手日志：code 是订阅密钥的种子只留前 6 位，代际可完整打印。
+			// 用 SmileSRadio.debug：调试器下升级成 INFO，直接打在控制台。
+			SmileSRadio.debug("HTTP 握手：签发 {} 玩家={} 代际={} code={} 档位={}",
+					exchange.getRequestMethod(), playerId, HttpKeys.hex(handshake.generation()),
+					HttpKeys.shortHex(handshake.code(), 6), config.bitrates());
+			sendJson(exchange, 200, json.toString());
+		}
+	}
+
+	private static final class ProbeHandler extends BaseHandler {
+		@Override
+		void handleExchange(HttpExchange exchange) throws IOException {
+			if (!"GET".equals(exchange.getRequestMethod())) {
+				sendJson(exchange, 405, "{\"error\":\"forbidden\"}");
+				return;
+			}
+			if (!authenticate(exchange, "_probe", null)) {
+				forbidden(exchange);
+				return;
+			}
+			String raw = query(exchange, "bytes");
+			int bytes = 64 * 1024;
+			try {
+				if (raw != null) {
+					bytes = Integer.parseInt(raw);
+				}
+			} catch (NumberFormatException ignored) {
+			}
+			bytes = Math.max(1, Math.min(1024 * 1024, bytes));
+			exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
+			exchange.getResponseHeaders().set("Cache-Control", "no-store");
+			exchange.sendResponseHeaders(200, bytes);
+			try (OutputStream out = exchange.getResponseBody()) {
+				byte[] buf = new byte[8192];
+				java.util.Random random = new java.util.Random();
+				int left = bytes;
+				while (left > 0) {
+					int n = Math.min(left, buf.length);
+					random.nextBytes(buf);
+					out.write(buf, 0, n);
+					left -= n;
+				}
+			}
+		}
+	}
+
+	private static final class AckHandler extends BaseHandler {
+		@Override
+		void handleExchange(HttpExchange exchange) throws IOException {
+			if (!"POST".equals(exchange.getRequestMethod())) {
+				sendJson(exchange, 405, "{\"error\":\"forbidden\"}");
+				return;
+			}
+			String station = header(exchange, "X-Radio-Station");
+			if (station == null || !authenticate(exchange, station, null)) {
+				forbidden(exchange);
+				return;
+			}
+			// ACK 同时承担两件事：确认迁移完成、撤销上一代握手码。
+			byte[] generation = HttpKeys.parseHex16(header(exchange, "X-Radio-Key-Generation"));
+			UUID playerId = HandshakeRegistry.playerForGeneration(generation);
+			byte[] rawBody = readExchangeBody(exchange, 1024);
+			JsonObject body = rawBody.length == 0 ? new JsonObject()
+					: JsonParser.parseString(new String(rawBody, StandardCharsets.UTF_8)).getAsJsonObject();
+			if (body.has("migrationId")) {
+				int migrationId = body.get("migrationId").getAsInt();
+				if (!ChannelSourceRegistry.ackMigration(migrationId, playerId)) {
+					sendJson(exchange, 409, "{\"error\":\"unknown_migration\"}");
+					return;
+				}
+				SmileSRadio.LOGGER.debug("收到迁移确认：migrationId={} @{}", migrationId, station);
+			}
+			HandshakeRegistry.retirePrevious(playerId, generation);
+			exchange.sendResponseHeaders(204, -1);
+			exchange.close();
+		}
+	}
+
+	private static final class StreamHandler extends BaseHandler {
+		@Override
+		void handleExchange(HttpExchange exchange) throws IOException {
+			if (!"GET".equals(exchange.getRequestMethod())) {
+				sendJson(exchange, 405, "{\"error\":\"forbidden\"}");
+				return;
+			}
+			String path = exchange.getRequestURI().getRawPath();
+			String stationId;
+			try {
+				stationId = URLDecoder.decode(path.substring(1), StandardCharsets.UTF_8);
+			} catch (Exception e) {
+				sendJson(exchange, 400, "{\"error\":\"bad_station\"}");
+				return;
+			}
+			if (stationId.isEmpty() || !stationExists(stationId)) {
+				sendJson(exchange, 404, "{\"error\":\"station_not_found\"}");
+				return;
+			}
+			if (!headerEquals(exchange, "X-Radio-Station", stationId)
+					|| !authenticate(exchange, stationId, stationId)) {
+				forbidden(exchange);
+				return;
+			}
+			HttpAudioConfig config = RadioStationRegistry.httpAudio();
+			String bitrateText = header(exchange, "X-Radio-Bitrate");
+			if (bitrateText == null || bitrateText.isBlank()) {
+				bitrateText = config.defaultBitrate();
+			}
+			bitrateText = bitrateText.toLowerCase(Locale.ROOT);
+			int bitrate = HttpAudioConfig.bitrateKbps(bitrateText);
+			if (bitrate <= 0 || !config.bitrates().contains(bitrateText)) {
+				sendJson(exchange, 409, "{\"error\":\"unsupported_bitrate\"}");
+				return;
+			}
+			// 客户端测速成功时才带这个头；缺省视为「明确要求当前档，不许降档」。
+			int flexible = HttpAudioConfig.bitrateKbps(header(exchange, "X-Radio-Flexible-Bitrate"));
+			if (flexible <= 0 || !config.bitrates().contains(bitrateText(flexible))) {
+				flexible = bitrate;
+			}
+			if (ACTIVE_SESSIONS.get() >= config.maxSessions()) {
+				sendJson(exchange, 503, "{\"error\":\"busy\"}");
+				return;
+			}
+			byte[] generation = HttpKeys.parseHex16(header(exchange, "X-Radio-Key-Generation"));
+			UUID playerId = HandshakeRegistry.playerForGeneration(generation);
+			byte[] code = HandshakeRegistry.codeForGeneration(playerId, generation);
+			byte[] subscriptionKey = HttpKeys.subscriptionKey(code == null ? new byte[16] : code, stationId);
+
+			ChannelSourceRegistry.TrackedSubscriber subscriber;
+			try {
+				subscriber = ChannelSourceRegistry.subscribe(stationId, bitrate, subscriptionKey,
+						playerId, flexible);
+			} catch (IOException e) {
+				sendJson(exchange, 404, "{\"error\":\"no_audio\"}");
+				return;
+			}
+			ACTIVE_SESSIONS.incrementAndGet();
+			LIVE.put(exchange, subscriber);
+			int ticket = ACTIVE_SESSIONS.get();
+			try {
+				exchange.getResponseHeaders().set("Content-Type", "application/x-radio-stream;version=1");
+				exchange.getResponseHeaders().set("Transfer-Encoding", "chunked");
+				exchange.getResponseHeaders().set("Cache-Control", "no-store");
+				exchange.getResponseHeaders().set("X-Radio-Bitrate", bitrateText);
+				String sessionHex = HttpKeys.hex(subscriber.delegate().sessionId());
+				exchange.getResponseHeaders().set("X-Radio-Session", sessionHex);
+				exchange.sendResponseHeaders(200, 0);
+				try (OutputStream out = exchange.getResponseBody()) {
+					while (!subscriber.delegate().isClosed()) {
+						byte[] frame;
+						try {
+							frame = subscriber.delegate().poll(1000L);
+						} catch (InterruptedException e) {
+							Thread.currentThread().interrupt();
+							break;
+						}
+						if (frame == null) {
+							out.flush();
+							continue;
+						}
+						out.write(frame);
+						out.flush();
+					}
+				}
+			} catch (IOException e) {
+				SmileSRadio.LOGGER.debug("HTTP 音频连接已断开：{} @{}", stationId, ticket);
+			} finally {
+				LIVE.remove(exchange);
+				ACTIVE_SESSIONS.decrementAndGet();
+				subscriber.close();
+			}
+		}
+	}
+
+	private static boolean stationExists(String stationId) {
+		for (RadioStation station : RadioStationRegistry.stations()) {
+			if (station.id().equals(stationId)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean authenticate(HttpExchange exchange, String stationId, String pathStation) {
+		byte[] generation = HttpKeys.parseHex16(header(exchange, "X-Radio-Key-Generation"));
+		UUID playerId = HandshakeRegistry.playerForGeneration(generation);
+		if (playerId == null) {
+			// 代际无效：多半是客户端拿着旧代际，或服务端重启后登记表已清空。
+			return false;
+		}
+		byte[] code = HandshakeRegistry.codeForGeneration(playerId, generation);
+		if (code == null) {
+			// 代际认得玩家，但对应握手码已过期（超出宽限期）。
+			return false;
+		}
+		byte[] presented = HttpKeys.parseHex16(header(exchange, "X-Radio-Key"));
+		if (!HttpKeys.constantTimeEquals(HttpKeys.subscriptionKey(code, stationId), presented)) {
+			// 订阅密钥不符：站名与派生参数对不上，或客户端仍在用上一代的码。
+			return false;
+		}
+		return true;
+	}
+
+	private static void handshakeFailure(HttpExchange exchange) throws IOException {
+		// 用户要求：握手失败仍返回 200，且只返回 API 版本。
+		sendJson(exchange, 200, "{\"api\":1}");
+	}
+
+	private static void forbidden(HttpExchange exchange) throws IOException {
+		sendJson(exchange, 403, "{\"error\":\"forbidden\"}");
+	}
+
+	private static void sendJson(HttpExchange exchange, int code, String json) throws IOException {
+		byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+		exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+		exchange.getResponseHeaders().set("Cache-Control", "no-store");
+		exchange.sendResponseHeaders(code, bytes.length);
+		try (OutputStream out = exchange.getResponseBody()) {
+			out.write(bytes);
+		}
+	}
+
+	private static String bitrateText(int kbps) {
+		return kbps + "k";
+	}
+
+	private static byte[] readExchangeBody(HttpExchange exchange, int limit) throws IOException {
+		try (InputStream in = exchange.getRequestBody()) {
+			byte[] data = in.readNBytes(limit + 1);
+			if (data.length > limit) {
+				throw new IOException("ACK 正文过长");
+			}
+			return data;
+		}
+	}
+
+	private static String header(HttpExchange exchange, String name) {
+		return exchange.getRequestHeaders().getFirst(name);
+	}
+
+	private static boolean headerEquals(HttpExchange exchange, String name, String expected) {
+		String value = header(exchange, name);
+		return value != null && expected.equals(value);
+	}
+
+	private static String query(HttpExchange exchange, String key) {
+		String raw = exchange.getRequestURI().getRawQuery();
+		if (raw == null) {
+			return null;
+		}
+		for (String part : raw.split("&")) {
+			int i = part.indexOf('=');
+			if (i > 0 && part.substring(0, i).equals(key)) {
+				return part.substring(i + 1);
+			}
+		}
+		return null;
+	}
+
+	/** 极小的 JSON 数组写入器，避免为几个字符串再包一层模型。 */
+	private static final class JsonArrayBuilder {
+		static void writeBitrates(JsonObject json, java.util.List<String> bitrates) {
+			com.google.gson.JsonArray arr = new com.google.gson.JsonArray();
+			for (String rate : bitrates) {
+				arr.add(rate);
+			}
+			json.add("bitrates", arr);
+		}
+	}
+}

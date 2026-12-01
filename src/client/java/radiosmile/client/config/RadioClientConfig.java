@@ -42,6 +42,9 @@ public final class RadioClientConfig {
 	/** 允许服务端向本机推送音频流（关闭后收音机静音，仅显示界面）。 */
 	public boolean enableStreaming = true;
 
+	/** 使用服务端 HTTP 高质量音频通道（BETA）；关闭时与现有 S2C 行为完全一致。 */
+	public boolean useHttpAudio = false;
+
 	/** 在界面上显示网络状态（分块大小、缓冲量等调试信息）。 */
 	public boolean showNetworkStats = false;
 

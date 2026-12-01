@@ -1,0 +1,678 @@
+package radiosmile.client.audio;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.URLEncoder;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.core.BlockPos;
+
+import radiosmile.SmileSRadio;
+import radiosmile.client.config.RadioClientConfig;
+import radiosmile.client.radio.ClientRadioNetwork;
+import radiosmile.net.http.HttpAudioConfig;
+import radiosmile.net.http.HttpKeys;
+import radiosmile.net.http.RadioFrameCodec;
+import radiosmile.radio.AudioFormat;
+
+/** 客户端 HTTP 高质量音频拉流（BETA）。 */
+public final class HttpAudioClient {
+	private static final Map<Long, StreamTask> ACTIVE = new ConcurrentHashMap<>();
+	private static final java.util.Set<Long> FALLBACK = ConcurrentHashMap.newKeySet();
+	/** 迁移期间同一方块会同时有高码率旧流和低码率新流，单独登记。 */
+	private static final Map<Long, Migration> MIGRATIONS = new ConcurrentHashMap<>();
+
+	private static volatile boolean serverEnabled;
+	private static volatile int serverPort;
+	private static volatile String advertiseHost = "";
+	private static volatile byte[] handshakeKey;
+	private static volatile List<String> bitrates = List.of("128k");
+	private static volatile String defaultBitrate = "128k";
+	private static volatile int maxProbeMs = 5000;
+	private static volatile boolean rotateNextHandshake;
+
+	private HttpAudioClient() {
+	}
+
+	/** 由 {@code S2C_STATIONS} 的追加字段更新。 */
+	public static void configure(boolean enabled, int port, String host, String key,
+			String rates, String fallback, int probeMs) {
+		serverEnabled = enabled;
+		serverPort = port;
+		advertiseHost = host == null ? "" : host.trim();
+		handshakeKey = HttpKeys.parseHex16(key);
+		List<String> parsed = new ArrayList<>();
+		if (rates != null) {
+			for (String rate : rates.split(",")) {
+				String clean = rate.trim().toLowerCase(Locale.ROOT);
+				if (HttpAudioConfig.bitrateKbps(clean) > 0) {
+					parsed.add(clean);
+				}
+			}
+		}
+		bitrates = parsed.isEmpty() ? List.of("128k") : List.copyOf(parsed);
+		defaultBitrate = fallback == null || !bitrates.contains(fallback.toLowerCase(Locale.ROOT))
+				? bitrates.get(bitrates.size() - 1) : fallback.toLowerCase(Locale.ROOT);
+		maxProbeMs = Math.max(1000, Math.min(5000, probeMs));
+	}
+
+	public static boolean canUse() {
+		return RadioClientConfig.get().useHttpAudio && serverEnabled && serverPort > 0
+				&& handshakeKey != null;
+	}
+
+	public static boolean isActive(BlockPos pos) {
+		return pos != null && (ACTIVE.containsKey(pos.asLong()) || MIGRATIONS.containsKey(pos.asLong()));
+	}
+
+	public static boolean shouldFallback(BlockPos pos) {
+		return pos != null && FALLBACK.contains(pos.asLong());
+	}
+
+	public static void markFallback(BlockPos pos) {
+		if (pos != null) {
+			FALLBACK.add(pos.asLong());
+		}
+	}
+
+	public static void onConfigChanged() {
+		if (!RadioClientConfig.get().useHttpAudio) {
+			stopAll();
+			FALLBACK.clear();
+		} else {
+			FALLBACK.clear();
+		}
+	}
+
+	public static void start(BlockPos pos, String stationId) {
+		if (!canUse() || pos == null || stationId == null || FALLBACK.contains(pos.asLong())) {
+			return;
+		}
+		long key = pos.asLong();
+		StreamTask existing = ACTIVE.get(key);
+		if (existing != null && existing.stationId.equals(stationId) && !existing.stopped) {
+			return;
+		}
+		if (existing != null) {
+			existing.stop();
+		}
+		StreamTask task = new StreamTask(pos.immutable(), stationId);
+		ACTIVE.put(key, task);
+		task.start();
+	}
+
+	public static void stop(BlockPos pos) {
+		if (pos == null) {
+			return;
+		}
+		Migration migration = MIGRATIONS.remove(pos.asLong());
+		if (migration != null) {
+			migration.cancel();
+		}
+		StreamTask task = ACTIVE.remove(pos.asLong());
+		if (task != null) {
+			task.stop();
+		}
+	}
+
+	public static void stopAll() {
+		for (Migration migration : new ArrayList<>(MIGRATIONS.values())) {
+			migration.cancel();
+		}
+		MIGRATIONS.clear();
+		for (StreamTask task : new ArrayList<>(ACTIVE.values())) {
+			task.stop();
+		}
+		ACTIVE.clear();
+	}
+
+	/** HTTP 失败后转回 S2C：只切换通道，不撤销「玩家还想听」的播放意图。 */
+	private static void fallbackToS2C(StreamTask task) {
+		if (task.stopped) {
+			return;
+		}
+		task.stop();
+		ACTIVE.remove(task.pos.asLong(), task);
+		Migration migration = MIGRATIONS.remove(task.pos.asLong());
+		if (migration != null) {
+			migration.cancel();
+		}
+		FALLBACK.add(task.pos.asLong());
+		// 不能走 unsubscribeAudio()：它会清掉 REQUESTED，回退后服务端再回 OK
+		// 时播放意图已经没了，底噪与自动重订阅都会失去依据。
+		// subscribeAudioS2C() 只发送 useHttp=false 的订阅包，保留原有意图。
+		Minecraft.getInstance().execute(() ->
+				ClientRadioNetwork.subscribeAudioS2C(task.pos, task.stationId));
+	}
+
+	private static String bitrateText(int kbps) {
+		return kbps + "k";
+	}
+
+	/** 握手响应取值：缺失返回占位符，对象/数组保留 JSON 形态。 */
+	private static String jsonText(JsonObject json, String key) {
+		if (json == null || !json.has(key) || json.get(key).isJsonNull()) {
+			return "<缺失>";
+		}
+		com.google.gson.JsonElement element = json.get(key);
+		return element.isJsonPrimitive() ? element.getAsString() : element.toString();
+	}
+
+	/** {@code code} 是密钥：日志只展示前 6 位，缺字段或格式非法时给占位符。 */
+	private static String codePrefix(JsonObject json) {
+		if (json == null || !json.has("code") || json.get("code").isJsonNull()) {
+			return "<缺失>";
+		}
+		try {
+			byte[] code = HttpKeys.parseHex16(json.get("code").getAsString());
+			return code == null ? "<非法>" : HttpKeys.shortHex(code, 6);
+		} catch (RuntimeException e) {
+			return "<非法>";
+		}
+	}
+
+	private static String baseUrl() throws IOException {
+		String host = advertiseHost;
+		if (host == null || host.isBlank()) {
+			net.minecraft.client.multiplayer.ServerData data = Minecraft.getInstance().getCurrentServer();
+			host = data == null || data.ip == null ? "127.0.0.1" : data.ip;
+		}
+		host = host.trim();
+		if (host.startsWith("[") && host.contains("]")) {
+			int end = host.indexOf(']');
+			return "http://" + host.substring(0, end + 1) + ":" + serverPort;
+		}
+		int colon = host.lastIndexOf(':');
+		if (colon > 0 && host.substring(colon + 1).chars().allMatch(Character::isDigit)) {
+			host = host.substring(0, colon);
+		}
+		return "http://" + host + ":" + serverPort;
+	}
+
+	private static HttpURLConnection open(String url, String method) throws IOException {
+		HttpURLConnection connection = (HttpURLConnection) new java.net.URL(url).openConnection();
+		connection.setRequestMethod(method);
+		connection.setConnectTimeout(5000);
+		// 5 秒没有任何完整帧就回退；读超时必须不晚于这个判定窗。
+		connection.setReadTimeout(5000);
+		connection.setUseCaches(false);
+		return connection;
+	}
+
+	private static byte[] readBody(HttpURLConnection connection, int limit) throws IOException {
+		try (InputStream in = connection.getInputStream()) {
+			byte[] data = in.readNBytes(limit + 1);
+			if (data.length > limit) {
+				throw new IOException("响应过长");
+			}
+			return data;
+		}
+	}
+
+	/** 迁移确认：失败只记日志，音频切换本身已经完成，不能反过来打断播放。 */
+	private static void sendAck(StreamTask task, int migrationId, String acceptedSession,
+			int consumedSequence) {
+		try {
+			JsonObject json = new JsonObject();
+			json.addProperty("migrationId", migrationId);
+			json.addProperty("acceptedSession", acceptedSession);
+			json.addProperty("consumedSequence", consumedSequence);
+			byte[] bytes = json.toString().getBytes(StandardCharsets.UTF_8);
+			HttpURLConnection connection = open(baseUrl() + "/ack", "POST");
+			try {
+				connection.setRequestProperty("X-Radio-Station", task.stationId);
+				connection.setRequestProperty("X-Radio-Key", HttpKeys.hex(
+						HttpKeys.subscriptionKey(task.code, task.stationId)));
+				connection.setRequestProperty("X-Radio-Key-Generation", HttpKeys.hex(task.generation));
+				connection.setRequestProperty("Content-Type", "application/json");
+				connection.setDoOutput(true);
+				connection.setFixedLengthStreamingMode(bytes.length);
+				try (OutputStream out = connection.getOutputStream()) {
+					out.write(bytes);
+				}
+				int status = connection.getResponseCode();
+				if (status != 204) {
+					SmileSRadio.LOGGER.debug("迁移 ACK 未被接受：{}", status);
+				}
+			} finally {
+				connection.disconnect();
+			}
+		} catch (Throwable t) {
+			SmileSRadio.LOGGER.debug("迁移 ACK 发送失败：{}", t.getMessage());
+		}
+	}
+
+	private static final class StreamTask {
+		private final BlockPos pos;
+		private final String stationId;
+		/** >0 时不再测速，直接按迁移目标码率建流。 */
+		private final int forcedBitrate;
+		private volatile Migration migration;
+		private volatile byte[] code;
+		private volatile byte[] generation;
+		/** 测速成功时允许服务端降到最低档；测速失败则视为明确要求当前档。 */
+		private volatile int flexibleKbps;
+		private volatile boolean probeSucceeded;
+		private volatile int lastSequence;
+		private volatile boolean stopped;
+		private volatile Thread thread;
+		private final java.util.Set<Integer> seenSequences = ConcurrentHashMap.newKeySet();
+
+		StreamTask(BlockPos pos, String stationId) {
+			this(pos, stationId, 0, null);
+		}
+
+		StreamTask(BlockPos pos, String stationId, int forcedBitrate, Migration migration) {
+			this.pos = pos;
+			this.stationId = stationId;
+			this.forcedBitrate = forcedBitrate;
+			this.migration = migration;
+		}
+
+		void start() {
+			Thread t = new Thread(this::run, "RadioSmile-HttpAudio-" + pos.asLong());
+			t.setDaemon(true);
+			thread = t;
+			t.start();
+		}
+
+		void stop() {
+			stopped = true;
+			Thread t = thread;
+			if (t != null) {
+				t.interrupt();
+			}
+		}
+
+		private void run() {
+			try {
+				JsonObject handshake = handshake();
+				if (handshake == null) {
+					throw new IOException("握手失败");
+				}
+				String codeHex = handshake.get("code").getAsString();
+				String generationHex = handshake.get("key_generation").getAsString();
+				byte[] handshakeCode = HttpKeys.parseHex16(codeHex);
+				byte[] handshakeGeneration = HttpKeys.parseHex16(generationHex);
+				if (handshakeCode == null || handshakeGeneration == null) {
+					throw new IOException("握手响应格式错误");
+				}
+				this.code = handshakeCode;
+				this.generation = handshakeGeneration;
+				String bitrate;
+				if (forcedBitrate > 0) {
+					bitrate = bitrateText(forcedBitrate);
+				} else {
+					bitrate = probe(handshakeCode, handshakeGeneration);
+					if (probeSucceeded) {
+						flexibleKbps = bitrates.stream().mapToInt(HttpAudioConfig::bitrateKbps)
+								.filter(v -> v > 0).min().orElse(0);
+					}
+				}
+				stream(handshakeCode, handshakeGeneration, bitrate);
+			} catch (IOException e) {
+				if (!stopped) {
+					SmileSRadio.LOGGER.info("HTTP 音频失败，回退 S2C：{} @{}", stationId, pos, e.getMessage());
+					fallbackToS2C(this);
+				}
+			} catch (Throwable t) {
+				if (!stopped) {
+					SmileSRadio.LOGGER.warn("HTTP 音频异常，回退 S2C：{} @{}", stationId, pos, t);
+					fallbackToS2C(this);
+				}
+			}
+		}
+
+		private JsonObject handshake() throws IOException {
+			String url = baseUrl() + "/statu";
+			String method = rotateNextHandshake ? "POST" : "GET";
+			long started = System.currentTimeMillis();
+			HttpURLConnection connection = open(url, method);
+			rotateNextHandshake = false;
+			try {
+				connection.setRequestProperty("X-Radio-Handshake", HttpKeys.hex(handshakeKey));
+				int status = connection.getResponseCode();
+				byte[] body = status >= 400
+						? connection.getErrorStream().readAllBytes()
+						: readBody(connection, 4096);
+				String text = new String(body, StandardCharsets.UTF_8);
+				// 解析失败仍然向上抛（行为不变），只是不再单独打日志。
+				JsonObject json = JsonParser.parseString(text).getAsJsonObject();
+				if (json.has("code") && json.has("key_generation")) {
+					// 唯一保留的一条握手日志：code 是密钥只留前 6 位，代际是不透明值可完整打印。
+					// 用 SmileSRadio.debug：调试器下升级成 INFO，直接打在控制台。
+					SmileSRadio.debug("HTTP 握手：成功 耗时={}ms 代际={} code={} 档位={} 测速上限={}ms",
+							System.currentTimeMillis() - started, jsonText(json, "key_generation"), codePrefix(json),
+							jsonText(json, "bitrates"), jsonText(json, "max_probe_ms"));
+					return json;
+				}
+				return null;
+			} finally {
+				connection.disconnect();
+			}
+		}
+
+		private String probe(byte[] code, byte[] generation) throws IOException {
+			long deadline = System.currentTimeMillis() + maxProbeMs;
+			long bytes = 0;
+			long started = System.currentTimeMillis();
+			try {
+				byte[] probeKey = HttpKeys.subscriptionKey(code, "_probe");
+				HttpURLConnection connection = open(baseUrl() + "/probe?bytes=262144", "GET");
+				try {
+					connection.setRequestProperty("X-Radio-Station", "_probe");
+					connection.setRequestProperty("X-Radio-Key", HttpKeys.hex(probeKey));
+					connection.setRequestProperty("X-Radio-Key-Generation", HttpKeys.hex(generation));
+					int status = connection.getResponseCode();
+					if (status != 200) {
+						// 测速失败不致命：直接落到默认档建流。
+						return defaultBitrate;
+					}
+					long remaining = Math.max(100, deadline - System.currentTimeMillis());
+					connection.setReadTimeout((int) Math.min(Integer.MAX_VALUE, remaining));
+					try (InputStream in = connection.getInputStream()) {
+						byte[] buf = new byte[8192];
+						int n;
+						while (System.currentTimeMillis() < deadline && (n = in.read(buf)) > 0) {
+							bytes += n;
+							if (bytes >= 262144) {
+								break;
+							}
+						}
+					}
+				} finally {
+					connection.disconnect();
+				}
+			} catch (IOException e) {
+				SmileSRadio.LOGGER.debug("HTTP 测速失败，使用默认档：{}", e.getMessage());
+				return defaultBitrate;
+			}
+			long elapsed = Math.max(1L, System.currentTimeMillis() - started);
+			long kbps = bytes * 8L / elapsed;
+			long target = kbps * 60L / 100L;
+			String best = defaultBitrate;
+			int bestRate = 0;
+			for (String rate : bitrates) {
+				int value = HttpAudioConfig.bitrateKbps(rate);
+				if (value <= target && value > bestRate) {
+					best = rate;
+					bestRate = value;
+				}
+			}
+			if (bestRate == 0) {
+				long min = Long.MAX_VALUE;
+				for (String rate : bitrates) {
+					int value = HttpAudioConfig.bitrateKbps(rate);
+					if (Math.abs(value - target) < min) {
+						min = Math.abs(value - target);
+						best = rate;
+					}
+				}
+			}
+			probeSucceeded = true;
+			return best;
+		}
+
+		private void stream(byte[] code, byte[] generation, String bitrate) throws IOException {
+			String url = baseUrl() + "/" + URLEncoder.encode(stationId, StandardCharsets.UTF_8);
+			HttpURLConnection connection = open(url, "GET");
+			byte[] subKey = HttpKeys.subscriptionKey(code, stationId);
+			connection.setRequestProperty("X-Radio-Station", stationId);
+			connection.setRequestProperty("X-Radio-Key", HttpKeys.hex(subKey));
+			connection.setRequestProperty("X-Radio-Key-Generation", HttpKeys.hex(generation));
+			connection.setRequestProperty("X-Radio-Bitrate", bitrate);
+			if (flexibleKbps > 0) {
+				connection.setRequestProperty("X-Radio-Flexible-Bitrate", bitrateText(flexibleKbps));
+			}
+			int status = connection.getResponseCode();
+			if (status == 403) {
+				// 连续 403 才回退；这里先轮换一次握手码重试。
+				rotateNextHandshake = true;
+				connection.disconnect();
+				JsonObject fresh = handshake();
+				if (fresh == null) {
+					throw new IOException("403 后握手失败");
+				}
+				byte[] newCode = HttpKeys.parseHex16(fresh.get("code").getAsString());
+				byte[] newGen = HttpKeys.parseHex16(fresh.get("key_generation").getAsString());
+				if (newCode == null || newGen == null) {
+					throw new IOException("403 后握手格式错误");
+				}
+				this.code = newCode;
+				this.generation = newGen;
+				connection = open(url, "GET");
+				connection.setRequestProperty("X-Radio-Station", stationId);
+				connection.setRequestProperty("X-Radio-Key",
+						HttpKeys.hex(HttpKeys.subscriptionKey(newCode, stationId)));
+				connection.setRequestProperty("X-Radio-Key-Generation", HttpKeys.hex(newGen));
+				connection.setRequestProperty("X-Radio-Bitrate", bitrate);
+				if (flexibleKbps > 0) {
+					connection.setRequestProperty("X-Radio-Flexible-Bitrate", bitrateText(flexibleKbps));
+				}
+				status = connection.getResponseCode();
+				if (status == 403) {
+					connection.disconnect();
+					throw new IOException("连续 403");
+				}
+			}
+			if (status != 200) {
+				connection.disconnect();
+				throw new IOException("音频响应 " + status);
+			}
+			String sessionHeader = connection.getHeaderField("X-Radio-Session");
+			final String[] session = {sessionHeader};
+			RadioFrameCodec.Decoder decoder = new RadioFrameCodec.Decoder();
+			long lastFrameAt = System.currentTimeMillis();
+			try (InputStream in = connection.getInputStream()) {
+				byte[] buf = new byte[16384];
+				int n;
+				while (!stopped && (n = in.read(buf)) > 0) {
+					decoder.feed(buf, 0, n);
+					RadioFrameCodec.Frame frame;
+					while (!stopped && (frame = decoder.next()) != null) {
+						// 合法静音帧也刷新这里；5 秒没有「任何完整帧」才判无信号。
+						lastFrameAt = System.currentTimeMillis();
+						handle(frame, session, bitrate);
+					}
+					if (System.currentTimeMillis() - lastFrameAt > 5000L) {
+						throw new IOException("5 秒没有有效帧");
+					}
+				}
+			} finally {
+				connection.disconnect();
+			}
+		}
+
+		private void handle(RadioFrameCodec.Frame frame, String[] session, String bitrate) {
+			lastSequence = frame.sequence();
+			byte[] payload = frame.payload();
+			switch (frame.type()) {
+				case RadioFrameCodec.TYPE_PROGRAM, RadioFrameCodec.TYPE_KEEPALIVE_SILENCE -> {
+					Migration active = migration;
+					if (active != null && active.switched && active.targetTask != this) {
+						// 迁移完成后旧高码率流可能还有在途帧：绝不能再喂进同一解码器。
+						return;
+					}
+					if (active != null && active.targetTask == this && !active.switched) {
+						active.onPrimingFrame(frame, session[0]);
+						return;
+					}
+					if (seenSequences.add(frame.sequence()) && seenSequences.size() > 2048) {
+						seenSequences.clear();
+						seenSequences.add(frame.sequence());
+					}
+					// 自然换曲由连续 MP3 字节流承载，不用 trackIndex 触发重建；
+					// 真正的字节流跳变由 SESSION 帧表达。
+					ClientAudioPlayer.enqueueHttp(pos, stationId, 0, session[0], payload);
+				}
+				case RadioFrameCodec.TYPE_SILENCE_WINDOW -> {
+					if (payload.length >= 4) {
+						int millis = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN).getInt();
+						PcmSink.INSTANCE.beginTransitionSilence(Math.max(0, millis));
+					}
+				}
+				case RadioFrameCodec.TYPE_OUTPUT_GAIN -> {
+					if (payload.length >= 8) {
+						ByteBuffer buf = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN);
+						float gain = buf.getFloat();
+						int hash = buf.getInt();
+						if (hash == HttpKeys.stationHash(stationId)) {
+							PcmSink.INSTANCE.setStreamGain(pos.asLong(), stationId, gain);
+						}
+					}
+				}
+				case RadioFrameCodec.TYPE_SESSION -> {
+					if (payload.length >= 16) {
+						session[0] = HttpKeys.hex(Arrays.copyOf(payload, 16));
+					}
+				}
+				case RadioFrameCodec.TYPE_KEY_ROTATED -> rotateNextHandshake = true;
+				case RadioFrameCodec.TYPE_MIGRATE -> {
+					if (payload.length >= 20) {
+						ByteBuffer buf = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN);
+						int migrationId = buf.getInt();
+						buf.getLong();  // sourcePositionMs：首版以节目位置对齐，暂不跳转
+						buf.getLong();  // targetPositionMs：同上
+						int targetKbps = buf.getShort() & 0xFFFF;
+						if (targetKbps > 0) {
+							beginMigration(migrationId, targetKbps);
+						}
+					}
+				}
+				case RadioFrameCodec.TYPE_END -> throw new IllegalStateException("服务端结束流");
+				default -> SmileSRadio.LOGGER.debug("忽略未知 HTTP 音频帧：{}", frame.type());
+			}
+		}
+
+		/** 收到 MIGRATE：旧流继续供数，另开低码率流预热。 */
+		private void beginMigration(int migrationId, int targetKbps) {
+			long key = pos.asLong();
+			Migration existing = MIGRATIONS.get(key);
+			if (existing != null && existing.migrationId == migrationId) {
+				return;
+			}
+			if (existing != null) {
+				existing.cancel();
+			}
+			Migration migration = new Migration(key, migrationId, this, pos, stationId);
+			this.migration = migration;
+			MIGRATIONS.put(key, migration);
+			migration.startTarget(targetKbps);
+			SmileSRadio.LOGGER.info("开始 HTTP 音频降档迁移：{} -> {}k（migrationId={}）",
+					stationId, targetKbps, migrationId);
+		}
+	}
+
+	/**
+	 * 一次跨码率迁移的状态。
+	 *
+	 * <p>旧流在 ACK 前保持供数；新流先攒够 2 个节目帧或 500 ms，再把缓存帧按顺序
+	 * 灌进同一解码器会话，最后确认并停止旧流。两条流都不全速追赶，避免弱网被瞬时双压。
+	 */
+	private static final class Migration {
+		private final long key;
+		private final int migrationId;
+		private final StreamTask oldTask;
+		private final BlockPos pos;
+		private final String stationId;
+		private final List<RadioFrameCodec.Frame> primed = new ArrayList<>();
+		private volatile StreamTask targetTask;
+		private volatile boolean switched;
+		private volatile long firstFrameAt;
+
+		Migration(long key, int migrationId, StreamTask oldTask, BlockPos pos, String stationId) {
+			this.key = key;
+			this.migrationId = migrationId;
+			this.oldTask = oldTask;
+			this.pos = pos;
+			this.stationId = stationId;
+		}
+
+		void startTarget(int bitrateKbps) {
+			StreamTask task = new StreamTask(pos, stationId, bitrateKbps, this);
+			targetTask = task;
+			task.start();
+		}
+
+		synchronized void onPrimingFrame(RadioFrameCodec.Frame frame, String sessionId) {
+			if (switched || targetTask == null) {
+				return;
+			}
+			int type = frame.type();
+			if (type != RadioFrameCodec.TYPE_PROGRAM && type != RadioFrameCodec.TYPE_KEEPALIVE_SILENCE) {
+				return;
+			}
+			if (primed.size() < 16) {
+				primed.add(frame);
+			}
+			if (type != RadioFrameCodec.TYPE_PROGRAM) {
+				return;
+			}
+			if (firstFrameAt <= 0L) {
+				firstFrameAt = System.currentTimeMillis();
+			}
+			int programs = 0;
+			for (RadioFrameCodec.Frame primedFrame : primed) {
+				if (primedFrame.type() == RadioFrameCodec.TYPE_PROGRAM) {
+					programs++;
+				}
+			}
+			if (programs >= 2 || System.currentTimeMillis() - firstFrameAt >= 500L) {
+				switchTo(sessionId);
+			}
+		}
+
+		private synchronized void switchTo(String sessionId) {
+			if (switched || MIGRATIONS.get(key) != this) {
+				// 退订 / 配置关闭 / 回退都可能已经取消这次迁移。
+				switched = true;
+				return;
+			}
+			switched = true;
+			for (RadioFrameCodec.Frame frame : primed) {
+				ClientAudioPlayer.enqueueHttp(pos, stationId, 0, sessionId, frame.payload());
+			}
+			primed.clear();
+			ACTIVE.remove(key, oldTask);
+			if (targetTask != null) {
+				targetTask.migration = null;
+				ACTIVE.put(key, targetTask);
+			}
+			// 旧流在 ACK 前始终没有停；此刻才断开，避免切换瞬间无声。
+			oldTask.stop();
+			PcmSink.INSTANCE.beginTransitionSilence(100);
+			StreamTask ackTask = targetTask == null ? oldTask : targetTask;
+			sendAck(ackTask, migrationId, sessionId, oldTask.lastSequence);
+			MIGRATIONS.remove(key, this);
+		}
+
+		void cancel() {
+			switched = true;
+			if (oldTask != null) {
+				oldTask.migration = null;
+				oldTask.stop();
+			}
+			if (targetTask != null) {
+				targetTask.migration = null;
+				targetTask.stop();
+			}
+			MIGRATIONS.remove(key, this);
+		}
+	}
+}

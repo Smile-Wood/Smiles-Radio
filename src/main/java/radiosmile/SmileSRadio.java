@@ -10,6 +10,7 @@ import org.slf4j.LoggerFactory;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 
 import radiosmile.net.RadioNetworking;
+import radiosmile.net.http.HttpAudioServer;
 import radiosmile.radio.RadioStationRegistry;
 import radiosmile.registry.ModBlockEntities;
 import radiosmile.registry.ModBlocks;
@@ -65,6 +66,7 @@ public class SmileSRadio implements ModInitializer {
 			RadioReloadListener.setServer(server);
 			RadioStationRegistry.load(server.getWorldPath(
 					net.minecraft.world.level.storage.LevelResource.ROOT));
+			HttpAudioServer.reconfigure();
 		});
 
 		// /reload（数据包重载）也要重新加载电台配置并重置播放计时基准。
@@ -119,8 +121,10 @@ public class SmileSRadio implements ModInitializer {
 				});
 
 		// 服务端停止时统一关闭所有音频源
-		ServerLifecycleEvents.SERVER_STOPPING.register(server ->
-				radiosmile.net.AudioStreamManager.shutdown());
+		ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+			HttpAudioServer.stop();
+			radiosmile.net.AudioStreamManager.shutdown();
+		});
 
 		LOGGER.info("Smile's Radio 已加载");
 	}

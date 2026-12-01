@@ -13,6 +13,10 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 
 import radiosmile.SmileSRadio;
+import radiosmile.net.http.HandshakeRegistry;
+import radiosmile.net.http.HttpAudioServer;
+import radiosmile.net.http.HttpKeys;
+import radiosmile.radio.HttpAudioRuntime;
 import radiosmile.radio.RadioStation;
 import radiosmile.radio.RadioStationRegistry;
 
@@ -48,8 +52,10 @@ public final class RadioServerNetwork {
 					String stationId = buf.readUtf();
 					int bandwidthKbps = buf.readVarInt();
 					int maxChunk = buf.readVarInt();
+					// 追加字段：旧服务端读到前 4 项即可，尾随字节不影响解析。
+					boolean useHttpAudio = buf.isReadable() && buf.readBoolean();
 					server.execute(() -> AudioStreamManager.subscribe(
-							player, pos, stationId, bandwidthKbps, maxChunk));
+							player, pos, stationId, bandwidthKbps, maxChunk, useHttpAudio));
 				});
 
 		ServerPlayNetworking.registerGlobalReceiver(RadioNetworking.C2S_AUDIO_UNSUBSCRIBE,
@@ -100,6 +106,23 @@ public final class RadioServerNetwork {
 		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
 		buf.writeLong(RadioStationRegistry.startEpochMillis());
 		buf.writeUtf(json);
+		// HTTP 握手凭证只在服务端确实启用该 BETA 功能时下发。
+		// 追加在既有字段之后：旧客户端只读前两个字段，尾随字节不会破坏解析。
+		buf.writeBoolean(HttpAudioRuntime.enabled());
+		buf.writeInt(HttpAudioRuntime.port());
+		buf.writeUtf(HttpAudioRuntime.host() == null ? "" : HttpAudioRuntime.host());
+		String handshakeKey = HttpAudioRuntime.enabled()
+				? HttpKeys.hex(HandshakeRegistry.handshakeKey(player.getUUID())) : "";
+		buf.writeUtf(handshakeKey);
+		if (HttpAudioRuntime.enabled()) {
+			buf.writeUtf(String.join(",", RadioStationRegistry.httpAudio().bitrates()));
+			buf.writeUtf(RadioStationRegistry.httpAudio().defaultBitrate());
+			buf.writeVarInt(RadioStationRegistry.httpAudio().probeWindowMs());
+		} else {
+			buf.writeUtf("");
+			buf.writeUtf("");
+			buf.writeVarInt(5000);
+		}
 		ServerPlayNetworking.send(player, RadioNetworking.S2C_STATIONS, buf);
 	}
 

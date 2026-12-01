@@ -17,6 +17,9 @@
 	"config.radio-smile.enableStreaming": "Receive audio stream",
 	"config.radio-smile.enableStreaming.tip": "When off, radios stay silent but the UI still works",
 
+	"config.radio-smile.useHttpAudio": "Use higher quality audio service (BETA)",
+	"config.radio-smile.useHttpAudio.tip": "Uses HTTP for smoother, higher quality audio; actual quality depends on server performance",
+
 	"config.radio-smile.maxBandwidth": "Bandwidth (KB/s)",
 	"config.radio-smile.maxBandwidth.tip": "Expected audio stream bandwidth. The server derives chunk sizes from this; actual values adapt to network conditions",
 
@@ -34,6 +37,10 @@
 
 	"command.radio-smile.reloaded": "Radio config reloaded: %s station(s), playback progress reset (epoch %s)",
 	"command.radio-smile.status": "Current: %s station(s), epoch %s",
+
+	"command.radio-smile.status.http_on": "HTTP high-quality audio service: enabled, port %s",
+	"command.radio-smile.status.http_failed": "HTTP high-quality audio service: enabled in config but not running (check the startup failure in the log)",
+	"command.radio-smile.status.http_off": "HTTP high-quality audio service: disabled (stations.json http_audio.enabled=false; set it to true then /radio reload)",
 
 	"command.radio-smile.reloaded_station": "Station %s reloaded, %s subscription(s) resynced",
 

@@ -1,0 +1,208 @@
+package radiosmile.net.http;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import radiosmile.SmileSRadio;
+import radiosmile.radio.RadioStationRegistry;
+
+/**
+ * 频道共享源登记表。
+ *
+ * <p>key 是「电台 + 共享组锚点码率」。阈值 1.35 相对组内最高档判定；
+ * 组内实际推流码率取最低请求档，从而避免链式漂移把高档听众一路拉低。
+ */
+public final class ChannelSourceRegistry {
+	private static final double GROUP_RATIO = 1.35;
+	private static final Map<String, ChannelSource> SOURCES = new ConcurrentHashMap<>();
+	private static final Map<String, Integer> COUNTS = new ConcurrentHashMap<>();
+	private static final AtomicInteger MIGRATION_IDS = new AtomicInteger();
+	/** 迁移确认登记表；只保留 5 秒，ACK 丢失时客户端可以重发。 */
+	private static final Map<Integer, Migration> MIGRATIONS = new ConcurrentHashMap<>();
+
+	private record Migration(UUID playerId, long expiresAt) {
+	}
+
+	private ChannelSourceRegistry() {
+	}
+
+	public static TrackedSubscriber subscribe(String stationId, int requestedKbps,
+			byte[] subscriptionKey, UUID playerId, int minAcceptableKbps) throws IOException {
+		int anchor = anchorFor(stationId, requestedKbps);
+		String key = stationId + "\0" + anchor;
+		ChannelSource channel = SOURCES.computeIfAbsent(key, ignored -> {
+			try {
+				return new ChannelSource(stationId, requestedKbps, anchor);
+			} catch (IOException e) {
+				SmileSRadio.LOGGER.warn("建立 HTTP 共享音源失败：{} / {}k —— {}",
+						stationId, requestedKbps, e.getMessage());
+				return null;
+			}
+		});
+		if (channel == null || channel.isClosed()) {
+			SOURCES.remove(key);
+			throw new IOException("电台没有可用音源：" + stationId);
+		}
+		ChannelSource.Subscriber sub = channel.subscribe(subscriptionKey, requestedKbps,
+				playerId, minAcceptableKbps);
+		COUNTS.merge(key, 1, Integer::sum);
+		// 新档位建立后，检查是否有更高档的宽松订阅可以降下来；高码率旧流在 ACK 前不动。
+		maybeMigrate(stationId, anchor, playerId);
+		return new TrackedSubscriber(channel, key, sub);
+	}
+
+	/**
+	 * 给更高共享组里「请求档位不高于新档」的订阅发迁移指令。
+	 *
+	 * <p>请求档位就是客户端的明确需求，只有它本身 ≤ 新档时才允许迁；
+	 * 明确要高档的订阅永远不被动降档。迁移指令只发一次，重复调用幂等。
+	 */
+	private static void maybeMigrate(String stationId, int targetKbps, UUID ignoredPlayerId) {
+		String prefix = stationId + "\0";
+		for (Map.Entry<String, ChannelSource> entry : new ArrayList<>(SOURCES.entrySet())) {
+			if (!entry.getKey().startsWith(prefix)) {
+				continue;
+			}
+			int highKbps = anchorOf(entry.getKey(), prefix.length());
+			if (highKbps <= targetKbps) {
+				continue;
+			}
+			ChannelSource high = entry.getValue();
+			long position = high.positionMillis();
+			for (ChannelSource.Subscriber sub : high.subscribersSnapshot()) {
+				if (sub.isClosed() || sub.minAcceptableKbps() > targetKbps) {
+					continue;
+				}
+				int migrationId = MIGRATION_IDS.incrementAndGet();
+				MIGRATIONS.put(migrationId, new Migration(sub.playerId(),
+						System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(5)));
+				high.sendMigrate(sub, migrationId, position, position, targetKbps);
+				SmileSRadio.LOGGER.info("HTTP 音频降档迁移：{} {}k -> {}k（migrationId={}）",
+						stationId, highKbps, targetKbps, migrationId);
+			}
+		}
+	}
+
+	private static int anchorOf(String key, int from) {
+		try {
+			return Integer.parseInt(key.substring(from));
+		} catch (NumberFormatException e) {
+			return 0;
+		}
+	}
+
+	/** 迁移确认；只认 5 秒内登记的迁移，且必须是同一玩家。 */
+	public static boolean ackMigration(int migrationId, UUID playerId) {
+		sweepMigrations();
+		Migration migration = MIGRATIONS.get(migrationId);
+		if (migration == null || !migration.playerId().equals(playerId)) {
+			return false;
+		}
+		MIGRATIONS.remove(migrationId);
+		return true;
+	}
+
+	private static void sweepMigrations() {
+		long now = System.currentTimeMillis();
+		MIGRATIONS.entrySet().removeIf(entry -> entry.getValue().expiresAt() <= now);
+	}
+
+	public static void closeAll() {
+		for (ChannelSource source : new ArrayList<>(SOURCES.values())) {
+			source.close();
+		}
+		SOURCES.clear();
+		COUNTS.clear();
+		MIGRATIONS.clear();
+	}
+
+	/**
+	 * 选共享组锚点：优先命中已有组；否则按默认档位做 1.35 分组，
+	 * 取该组最低档作为锚点。
+	 */
+	private static int anchorFor(String stationId, int requestedKbps) {
+		List<Integer> existing = new ArrayList<>();
+		for (String key : SOURCES.keySet()) {
+			if (key.startsWith(stationId + "\0")) {
+				try {
+					existing.add(Integer.parseInt(key.substring(stationId.length() + 1)));
+				} catch (NumberFormatException ignored) {
+				}
+			}
+		}
+		existing.sort(Comparator.naturalOrder());
+		for (int anchor : existing) {
+			if (sameGroup(anchor, requestedKbps)) {
+				return anchor;
+			}
+		}
+		List<String> rates = RadioStationRegistry.httpAudio().bitrates();
+		List<Integer> parsed = new ArrayList<>();
+		for (String rate : rates) {
+			int kbps = HttpAudioConfig.bitrateKbps(rate);
+			if (kbps > 0) {
+				parsed.add(kbps);
+			}
+		}
+		parsed.sort(Comparator.reverseOrder());
+		int groupHigh = 0;
+		int groupLow = requestedKbps;
+		for (int rate : parsed) {
+			if (groupHigh == 0 || !sameGroup(groupHigh, rate)) {
+				if (sameGroup(groupHigh, requestedKbps) && groupHigh != 0) {
+					return groupLow;
+				}
+				groupHigh = rate;
+				groupLow = rate;
+			} else {
+				groupLow = rate;
+			}
+			if (rate == requestedKbps) {
+				return groupLow;
+			}
+		}
+		return groupLow > 0 ? groupLow : requestedKbps;
+	}
+
+	private static boolean sameGroup(int a, int b) {
+		int high = Math.max(a, b);
+		int low = Math.min(a, b);
+		return high <= low * GROUP_RATIO;
+	}
+
+	/** 包装订阅，关闭时减少计数并在归零时立即释放共享源。 */
+	public static final class TrackedSubscriber {
+		private final ChannelSource channel;
+		private final String key;
+		private final ChannelSource.Subscriber delegate;
+
+		TrackedSubscriber(ChannelSource channel, String key, ChannelSource.Subscriber delegate) {
+			this.channel = channel;
+			this.key = key;
+			this.delegate = delegate;
+		}
+
+		public ChannelSource.Subscriber delegate() {
+			return delegate;
+		}
+
+		public void close() {
+			try {
+				delegate.close();
+			} finally {
+				Integer left = COUNTS.computeIfPresent(key, (k, n) -> n <= 1 ? null : n - 1);
+				if (left == null) {
+					SOURCES.remove(key, channel);
+					channel.close();
+				}
+			}
+		}
+	}
+}

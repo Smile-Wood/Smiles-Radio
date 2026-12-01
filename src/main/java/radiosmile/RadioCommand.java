@@ -88,6 +88,8 @@ public final class RadioCommand {
 		// 关键：只改计时基准是不够的——已建立的订阅持有固定的文件指针，
 		// 必须重建才能让所有人真正从新位置开始播（详见 AudioStreamManager#rebuildAll）。
 		java.util.List<String> rebuilt = radiosmile.net.AudioStreamManager.rebuildAll();
+		radiosmile.net.http.HttpAudioServer.reconfigure();
+		radiosmile.net.http.HttpAudioServer.invalidateSources();
 
 		// 通知客户端「哪些频道发生了跳变」：只有听这些频道的玩家才播调台噪。
 		// 网络电台不在这份清单里（重载不动它的订阅），所以听网络台的玩家保持安静。
@@ -261,13 +263,50 @@ public final class RadioCommand {
 		return null;
 	}
 
-	/** 只报告当前状态，不重载。 */
+	/**
+	 * 只报告当前状态，不重载。
+	 *
+	 * <p>第二条回显专门报 HTTP 高质量音频服务（BETA）的状态。之所以值得单列一条：
+	 * 「听不到 HTTP 音质」这个问题在实际排障里几乎都是配置问题而不是代码问题，
+	 * 而 HTTP 链路是<b>可选</b>的——关掉它时服务端只打一句 INFO 就静默退回 S2C，
+	 * 玩家侧完全看不出区别（听起来正常，只是音质不是高质量那档）。
+	 * 让服主能用一条命令确认「现在是真没开，还是开了但没起来」，就不用去翻日志猜。
+	 *
+	 * <h2>三态为什么必须分开</h2>
+	 * <ul>
+	 *   <li><b>运行中</b>：给出实际监听端口。配置里写的端口是 0 时由系统分配，
+	 *       只有报真实端口才能和客户端/防火墙对得上。</li>
+	 *   <li><b>配置开了却没运行</b>：这是最常见、也最难自己想明白的一种——
+	 *       {@code reconfigure()} 里启动失败只打一条 ERROR 然后 {@code stop()}，
+	 *       服务端照常跑，只是悄悄退回 S2C。所以这里要明确说「去看日志」，
+	 *       而不是笼统地报「未启用」，否则服主会去改配置，越改越糊涂。</li>
+	 *   <li><b>配置也没开</b>：直接给出下一步动作（改 enabled 再 reload），
+	 *       这是老存档升级后缺 {@code http_audio} 小节时的默认状态。</li>
+	 * </ul>
+	 *
+	 * <p>返回值语义保持不变（仍是频道数）：命令返回值只影响红石/函数里的执行结果统计，
+	 * HTTP 状态不该改变「这条命令成功与否」。
+	 */
 	private static int status(CommandContext<CommandSourceStack> context) {
 		CommandSourceStack source = context.getSource();
 		int count = RadioStationRegistry.stations().size();
 		long epoch = RadioStationRegistry.startEpochMillis();
 		source.sendSuccess(() -> Component.translatable(
 				"command.radio-smile.status", count, epoch), false);
+
+		// 三个键都带「HTTP 高质量音频服务：」前缀，是一条独立、自解释的状态行。
+		if (radiosmile.net.http.HttpAudioServer.isRunning()) {
+			int port = radiosmile.net.http.HttpAudioServer.port();
+			source.sendSuccess(() -> Component.translatable(
+					"command.radio-smile.status.http_on", port), false);
+		} else if (RadioStationRegistry.httpAudio().enabled()) {
+			// 配置说开、进程里却没有 server：启动阶段抛异常被 catch 掉了（端口占用、绑定地址非法等）。
+			source.sendSuccess(() -> Component.translatable(
+					"command.radio-smile.status.http_failed"), false);
+		} else {
+			source.sendSuccess(() -> Component.translatable(
+					"command.radio-smile.status.http_off"), false);
+		}
 		return count;
 	}
 }

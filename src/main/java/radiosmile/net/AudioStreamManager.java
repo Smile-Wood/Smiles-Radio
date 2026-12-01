@@ -15,6 +15,7 @@ import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.server.level.ServerPlayer;
 
 import radiosmile.SmileSRadio;
+import radiosmile.net.http.HttpAudioServer;
 import radiosmile.radio.AudioSource;
 import radiosmile.radio.FileAudioSource;
 import radiosmile.radio.RadioStation;
@@ -50,7 +51,7 @@ public final class AudioStreamManager {
 	private static final Map<UUID, StreamingSub> STREAMING_SUBS = new ConcurrentHashMap<>();
 
 	/** 网络电台的一条订阅登记（见 {@link #STREAMING_SUBS}）。 */
-	private record StreamingSub(ServerPlayer player, BlockPos pos, String stationId) {
+	private record StreamingSub(ServerPlayer player, BlockPos pos, String stationId, boolean httpAudio) {
 	}
 
 	/**
@@ -76,6 +77,14 @@ public final class AudioStreamManager {
 	/** 建立订阅。失败时给客户端发状态码并返回 null。 */
 	public static AudioSubscription subscribe(ServerPlayer player, BlockPos pos, String stationId,
 			int bandwidthKbps, int clientMaxChunk) {
+		return subscribe(player, pos, stationId, bandwidthKbps, clientMaxChunk, false);
+	}
+
+	/**
+	 * @param useHttpAudio 客户端使用 HTTP 拉流时服务端只保留订阅状态，不建立第二份音源
+	 */
+	public static AudioSubscription subscribe(ServerPlayer player, BlockPos pos, String stationId,
+			int bandwidthKbps, int clientMaxChunk, boolean useHttpAudio) {
 		// <b>幂等</b>：同频道、同方块的重复订阅直接复用现有订阅。
 		//
 		// 早期无条件先 unsubscribe 再重建，配合客户端的「数据超时自动重订阅」，
@@ -120,6 +129,28 @@ public final class AudioStreamManager {
 			return null;
 		}
 
+		// HTTP 音频：服务端也只保留订阅状态；音频字节由客户端从 HTTP 端口拉取。
+		// 这里不能同时建立 S2C 音源，否则同一听众两份解码、CPU 与带宽双份消耗。
+		if (useHttpAudio && HttpAudioServer.isRunning()) {
+			UUID subKey = key(player, pos);
+			StreamingSub existing = STREAMING_SUBS.get(subKey);
+			if (existing != null && existing.stationId().equals(stationId) && existing.httpAudio()) {
+				sendStatus(player, pos, AudioStatus.OK);
+				return null;
+			}
+			long count = SUBSCRIPTIONS.values().stream()
+					.filter(s -> s.player().getUUID().equals(player.getUUID())).count()
+					+ STREAMING_SUBS.values().stream()
+							.filter(s -> s.player().getUUID().equals(player.getUUID())).count();
+			if (count >= MAX_SUBSCRIPTIONS_PER_PLAYER) {
+				sendStatus(player, pos, AudioStatus.STOPPED);
+				return null;
+			}
+			STREAMING_SUBS.put(subKey, new StreamingSub(player, pos.immutable(), stationId, true));
+			sendStatus(player, pos, AudioStatus.OK);
+			return null;
+		}
+
 		// <b>网络电台：纯订阅状态机</b>（架构约定：客户端自己从上游拉流）。
 		//
 		// 服务端不做任何音频工作——不建源、不读流、不推送、不重连。
@@ -149,7 +180,7 @@ public final class AudioStreamManager {
 				sendStatus(player, pos, AudioStatus.STOPPED);
 				return null;
 			}
-			STREAMING_SUBS.put(subKey, new StreamingSub(player, pos.immutable(), stationId));
+			STREAMING_SUBS.put(subKey, new StreamingSub(player, pos.immutable(), stationId, false));
 			sendStatus(player, pos, AudioStatus.OK);
 			// <b>增益随订阅回复下发</b>（用户提议）：网络电台的增益不该由客户端自己猜，
 			// 服务端在订阅成立的那一刻就说清楚——透传流恒为 1.0。
@@ -225,6 +256,12 @@ public final class AudioStreamManager {
 	 * 这样中途加入、以及播完若干首之后，所有人算出的曲目与位置都一致；
 	 * 播到最后一首末尾时取模自然回到第 0 首（循环），随机模式的顺序由固定 seed 决定。
 	 */
+	/** HTTP 共享源使用同一个音源工厂，但不对每个玩家单独建立订阅。 */
+	public static AudioSource openHttpSource(String stationId) {
+		RadioStation station = findByid(stationId);
+		return station == null ? null : openSource(station);
+	}
+
 	private static AudioSource openSource(RadioStation station) {
 		try {
 			if (station.isStreaming()) {

@@ -17,6 +17,9 @@
 	"config.radio-smile.enableStreaming": "接收音频流",
 	"config.radio-smile.enableStreaming.tip": "关闭后收音机不会出声，仅保留界面操作",
 
+	"config.radio-smile.useHttpAudio": "使用更高质量音频服务（BETA）",
+	"config.radio-smile.useHttpAudio.tip": "使用 HTTP 协议传输更连续、高质量的数据，具体效果受服务端性能影响",
+
 	"config.radio-smile.maxBandwidth": "带宽上限",
 	"config.radio-smile.maxBandwidth.tip": "期望的音频流带宽。服务端据此决定分块大小，实际值会随网络状况自动调整",
 
@@ -33,6 +36,10 @@
 
 	"command.radio-smile.reloaded": "电台配置已重新加载：%s 个频道，播放进度已重置（计时基准 %s）",
 	"command.radio-smile.status": "当前 %s 个频道，计时基准 %s",
+
+	"command.radio-smile.status.http_on": "HTTP 高质量音频服务：已启用，端口 %s",
+	"command.radio-smile.status.http_failed": "HTTP 高质量音频服务：配置已开启但服务未运行（检查日志中的启动失败原因）",
+	"command.radio-smile.status.http_off": "HTTP 高质量音频服务：未启用（stations.json 的 http_audio.enabled=false，改 true 后 /radio reload）",
 
 	"command.radio-smile.reloaded_station": "频道 %s 已刷新，重建 %s 个订阅",
 

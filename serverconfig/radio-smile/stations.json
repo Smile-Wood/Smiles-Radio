@@ -29,5 +29,16 @@
       "file": "https://example.com/stream.ogg",
       "mode": "block"
     }
-  ]
+  ],
+  "http_audio": {
+    "enabled": false,
+    "port": 25575,
+    "bind": "0.0.0.0",
+    "advertise_host": "",
+    "max_sessions": 32,
+    "session_ttl_seconds": 120,
+    "probe_window_ms": 5000,
+    "bitrates": ["192k", "160k", "128k", "96k", "64k"],
+    "default_bitrate": "128k"
+  }
 }

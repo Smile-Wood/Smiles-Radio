@@ -1,6 +1,7 @@
 package radiosmile.client.config;
 
 import radiosmile.SmileSRadio;
+import radiosmile.client.radio.ClientRadioNetwork;
 import smile_libbox.api.ui.ConfigSpec;
 import smile_libbox.api.ui.Ui;
 
@@ -28,7 +29,12 @@ public final class RadioConfigScreenFactory {
 		ConfigSpec spec = new ConfigSpec(
 				Ui.tr("config.radio-smile.title"),
 				parent,
-				config::save);
+				() -> {
+					config.save();
+					// 开启 BETA 时立刻取一次握手密钥；关闭后清掉正在运行的 HTTP 流。
+					radiosmile.client.audio.HttpAudioClient.onConfigChanged();
+					ClientRadioNetwork.requestStations();
+				});
 
 		// ---- 流设置 ----
 		ConfigSpec.Page stream = spec.page(Ui.tr("config.radio-smile.tab.stream"));
@@ -39,6 +45,13 @@ public final class RadioConfigScreenFactory {
 				config.enableStreaming,
 				defaults.enableStreaming,
 				value -> config.enableStreaming = value);
+
+		stream.toggle("useHttpAudio",
+				Ui.tr("config.radio-smile.useHttpAudio"),
+				Ui.tr("config.radio-smile.useHttpAudio.tip"),
+				config.useHttpAudio,
+				defaults.useHttpAudio,
+				value -> config.useHttpAudio = value);
 
 		stream.number("maxBandwidthKbps",
 				Ui.tr("config.radio-smile.maxBandwidth"),

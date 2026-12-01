@@ -22,6 +22,16 @@ public final class ClientRadioNetwork {
 				(Minecraft client, ClientPacketListener handler, FriendlyByteBuf buf, PacketSender sender) -> {
 					long epoch = buf.readLong();
 					String json = buf.readUtf(1 << 20);
+					// HTTP BETA 握手信息追加在既有字段之后；旧服务端不会发这些字段。
+					boolean httpEnabled = buf.isReadable() && buf.readBoolean();
+					int httpPort = httpEnabled && buf.isReadable() ? buf.readInt() : 0;
+					String httpHost = httpEnabled && buf.isReadable() ? buf.readUtf(1024) : "";
+					String httpKey = httpEnabled && buf.isReadable() ? buf.readUtf(1024) : "";
+					String httpRates = httpEnabled && buf.isReadable() ? buf.readUtf(1024) : "";
+					String httpDefault = httpEnabled && buf.isReadable() ? buf.readUtf(64) : "";
+					int httpProbeMs = httpEnabled && buf.isReadable() ? buf.readVarInt() : 5000;
+					radiosmile.client.audio.HttpAudioClient.configure(httpEnabled, httpPort,
+							httpHost, httpKey, httpRates, httpDefault, httpProbeMs);
 					client.execute(() -> ClientRadioData.acceptStations(epoch, json));
 				});
 
@@ -100,6 +110,10 @@ public final class ClientRadioNetwork {
 					int formatId = buf.readVarInt();
 					byte[] data = buf.readByteArray(1 << 20);
 					AUDIO_CHUNK_COUNT.incrementAndGet();
+					// HTTP 通道启用后 S2C 不再推音频字节；即便迟到的旧块也不能喂进同一条解码器。
+					if (radiosmile.client.audio.HttpAudioClient.isActive(pos)) {
+						return;
+					}
 					// 不能在渲染线程喂音频：管道满时 feed() 会阻塞，直接卡住画面。
 					// 这里交给专用的音频摄入线程。
 					radiosmile.client.audio.ClientAudioPlayer.enqueue(
@@ -283,12 +297,17 @@ public final class ClientRadioNetwork {
 											instanceof radiosmile.block.entity.RadioBlockEntity be) {
 								radiosmile.radio.RadioStation station =
 										radiosmile.client.radio.ClientRadioData.findStation(be.getStation());
-								if (station != null && station.isStreaming()) {
-									radiosmile.client.audio.ClientAudioPlayer.startStreamFeed(
-											pos, station.id(), station.file());
-								} else {
-									radiosmile.client.audio.ClientAudioPlayer.stopStreamFeed(pos);
-								}
+								if (station != null && radiosmile.client.audio.HttpAudioClient.canUse()
+									&& !radiosmile.client.audio.HttpAudioClient.shouldFallback(pos)) {
+								// HTTP 模式下服务端只保留订阅状态，音频从 HTTP 端口拉取。
+								radiosmile.client.audio.ClientAudioPlayer.stopStreamFeed(pos);
+								radiosmile.client.audio.HttpAudioClient.start(pos, station.id());
+							} else if (station != null && station.isStreaming()) {
+								radiosmile.client.audio.ClientAudioPlayer.startStreamFeed(
+										pos, station.id(), station.file());
+							} else {
+								radiosmile.client.audio.ClientAudioPlayer.stopStreamFeed(pos);
+							}
 							}
 						}
 					});
@@ -417,6 +436,25 @@ public final class ClientRadioNetwork {
 		buf.writeUtf(stationId);
 		buf.writeVarInt(config.maxBandwidthKbps);
 		buf.writeVarInt(config.maxChunkBytes);
+		boolean useHttp = config.useHttpAudio
+				&& radiosmile.client.audio.HttpAudioClient.canUse()
+				&& !radiosmile.client.audio.HttpAudioClient.shouldFallback(pos);
+		buf.writeBoolean(useHttp);
+		ClientPlayNetworking.send(RadioNetworking.C2S_AUDIO_SUBSCRIBE, buf);
+	}
+
+	/** 明确以旧 S2C 通道重新订阅（HTTP 失败后的回退）。 */
+	public static void subscribeAudioS2C(net.minecraft.core.BlockPos pos, String stationId) {
+		if (!ClientPlayNetworking.canSend(RadioNetworking.C2S_AUDIO_SUBSCRIBE)) {
+			return;
+		}
+		var config = radiosmile.client.config.RadioClientConfig.get();
+		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+		buf.writeBlockPos(pos == null ? net.minecraft.core.BlockPos.ZERO : pos);
+		buf.writeUtf(stationId);
+		buf.writeVarInt(config.maxBandwidthKbps);
+		buf.writeVarInt(config.maxChunkBytes);
+		buf.writeBoolean(false);
 		ClientPlayNetworking.send(RadioNetworking.C2S_AUDIO_SUBSCRIBE, buf);
 	}
 
