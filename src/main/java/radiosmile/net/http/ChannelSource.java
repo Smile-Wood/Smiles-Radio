@@ -592,6 +592,18 @@ public final class ChannelSource {
 			return true;
 		}
 
+		/**
+		 * 客户端放弃这次迁移（低码率新流没起来，或位置对不上）。
+		 *
+		 * <p>必须把占位清掉，否则这条订阅<b>永远</b>不会再被降档——
+		 * 早期版本没有这个入口，客户端一旦拒绝一次迁移，之后所有降档机会都被吃掉。
+		 */
+		synchronized void clearMigration(int migrationId) {
+			if (pendingMigrationId == migrationId) {
+				pendingMigrationId = 0;
+			}
+		}
+
 		public byte[] sessionId() {
 			return HttpKeys.sessionId(subscriptionKey, stationId, currentNonce);
 		}

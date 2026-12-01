@@ -121,6 +121,8 @@ public final class Mp3StreamDecoder implements AutoCloseable {
 
 	/** 上一次成功解出帧时 {@link #bytesFed} 的值。 */
 	private volatile long bytesFedAtLastFrame;
+	/** 上一次成功解出帧的时刻，配合字节数一起判断「僵死」。 */
+	private volatile long lastFrameAt = System.currentTimeMillis();
 
 	/**
 	 * 僵死判据：连续这么多字节没有解出任何一帧（正常约每 1KB 一帧）。
@@ -130,6 +132,23 @@ public final class Mp3StreamDecoder implements AutoCloseable {
 	 * 既不会被订阅时的高速预载误判，也远小于「一帧都不出」这种真僵死。
 	 */
 	private static final long STALL_BYTES = 128L * 1024L;
+
+	/**
+	 * 僵死的<b>快速</b>判据：累计这么多字节没出帧，且已经过去 {@link #STALL_MILLIS}。
+	 *
+	 * <h2>为什么光有字节阈值不够</h2>
+	 * 128 KB 的单一阈值换算成时间完全取决于码率：128 kbps 下要<b>八秒</b>，
+	 * 320 kbps 下也要三秒多。而它要兜的故障（换曲时码率/采样率/声道变化，
+	 * JLayer 的 strict sync 从此永远匹配不上）是<b>一发生就百分百无法自愈</b>的——
+	 * 这几秒里客户端彻底没有输出，抖动缓冲被抽干，混音器还会把弱网底噪拉满。
+	 * 听感就是「换歌顿好久」+「沙沙声」，而不是一个可以等它自己好的小卡顿。
+	 *
+	 * <p>正常播放时每 1 KB 左右就会解出一帧，所以「16 KB 且超过 1.2 秒」这个组合
+	 * 在健康流上不可能成立；它只在真的解不出帧时触发。宁可丢一秒音频，
+	 * 也不要僵着不出声——重建后 {@code ClientAudioPlayer} 会从下一块重新同步。
+	 */
+	private static final long STALL_BYTES_FAST = 16L * 1024L;
+	private static final long STALL_MILLIS = 1_200L;
 
 	/**
 	 * 解码线程是否还能继续解数据。
@@ -144,8 +163,14 @@ public final class Mp3StreamDecoder implements AutoCloseable {
 		if (this.closed || this.ended || !this.decodeThread.isAlive()) {
 			return false;
 		}
+		long sinceLast = this.bytesFed.get() - this.bytesFedAtLastFrame;
 		// 僵死：字节一直在进，却长时间一帧都解不出来
-		return this.bytesFed.get() - this.bytesFedAtLastFrame < STALL_BYTES;
+		if (sinceLast >= STALL_BYTES) {
+			return false;
+		}
+		// 同上，但换算成时间：卡住的代价是「完全没声」，早一点重建远好过死等
+		return !(sinceLast >= STALL_BYTES_FAST
+				&& System.currentTimeMillis() - this.lastFrameAt >= STALL_MILLIS);
 	}
 
 	/**
@@ -228,6 +253,7 @@ public final class Mp3StreamDecoder implements AutoCloseable {
 					}
 					// 记下「解到这一帧时已经喂了多少字节」：僵死判据的基准点
 					this.bytesFedAtLastFrame = this.bytesFed.get();
+					this.lastFrameAt = System.currentTimeMillis();
 					bitstream.closeFrame();
 					consecutiveFailures = 0;
 					// <b>恢复过就不重复报告</b>：同一条流坏一次只报一次，免得刷屏

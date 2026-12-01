@@ -74,6 +74,13 @@ public final class ChannelSourceRegistry {
 	 */
 	private static void maybeMigrate(String stationId, int targetKbps, UUID ignoredPlayerId) {
 		String prefix = stationId + "\0";
+		// <b>目标档的真实节目位置</b>：两个共享组各自持有一个 AudioSource，
+		// 位置由各自读到的字节决定，并不天然相等。早期这里把源位置直接当目标位置
+		// 发出去（两个字段同一个值），客户端据此对齐必然是错的——那正是
+		// 「切档后跳一段/缺一段」的测量基础。拿不到（返回 -1）时如实发 -1，
+		// 让客户端知道「这一版无法对齐」，而不是把一个编出来的数字当对齐依据。
+		ChannelSource target = SOURCES.get(prefix + targetKbps);
+		long targetPos = target == null ? -1L : target.positionMillis();
 		for (Map.Entry<String, ChannelSource> entry : new ArrayList<>(SOURCES.entrySet())) {
 			if (!entry.getKey().startsWith(prefix)) {
 				continue;
@@ -91,9 +98,9 @@ public final class ChannelSourceRegistry {
 				int migrationId = MIGRATION_IDS.incrementAndGet();
 				MIGRATIONS.put(migrationId, new Migration(sub.playerId(), high, sub,
 						System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(5)));
-				high.sendMigrate(sub, migrationId, position, position, targetKbps);
-				SmileSRadio.LOGGER.info("HTTP 音频降档迁移：{} {}k -> {}k（migrationId={}）",
-						stationId, highKbps, targetKbps, migrationId);
+				high.sendMigrate(sub, migrationId, position, targetPos, targetKbps);
+				SmileSRadio.LOGGER.info("HTTP 音频降档迁移：{} {}k -> {}k（migrationId={}，位置 {} / {} ms）",
+						stationId, highKbps, targetKbps, migrationId, position, targetPos);
 			}
 		}
 	}
@@ -122,6 +129,28 @@ public final class ChannelSourceRegistry {
 			migration.source().unsubscribe(migration.subscriber());
 		} catch (Throwable t) {
 			SmileSRadio.LOGGER.debug("迁移 ACK 后关闭旧订阅失败：{}", t.getMessage());
+		}
+		return true;
+	}
+
+	/**
+	 * 客户端<b>放弃</b>这次迁移：低码率新流没起来，或者位置对不上。
+	 *
+	 * <p>与 {@link #ackMigration} 的区别是<b>什么都不关</b>——旧高码率订阅继续用，
+	 * 只是把「已发过迁移」的占位清掉，让之后还有降档机会。
+	 * 没有这个入口时，客户端一旦拒绝一次迁移，这条订阅就永久失去降档资格。
+	 */
+	public static boolean abortMigration(int migrationId, UUID playerId) {
+		sweepMigrations();
+		Migration migration = MIGRATIONS.get(migrationId);
+		if (migration == null || !migration.playerId().equals(playerId)) {
+			return false;
+		}
+		MIGRATIONS.remove(migrationId);
+		try {
+			migration.subscriber().clearMigration(migrationId);
+		} catch (Throwable t) {
+			SmileSRadio.LOGGER.debug("撤销迁移占位失败：{}", t.getMessage());
 		}
 		return true;
 	}

@@ -634,6 +634,25 @@ public final class PcmSink {
 		}
 	}
 
+	/**
+	 * 某个方块当前<b>已解码、尚未播出</b>的音频时长（毫秒）。
+	 *
+	 * <p>码率迁移靠它决定「什么时候可以切」：旧流缓冲里压着的这一段就是切换时的
+	 * 衔接余量，缓冲见底再切，混音器立刻断粮，听感是切档处一截空白。
+	 *
+	 * @param blockPos 方块坐标打包值（与 {@link #offer} 的 {@code blockPos} 同源）
+	 * @return 毫秒数；该方块没有音源时为 0
+	 */
+	public int bufferedMillis(long blockPos) {
+		synchronized (this.lock) {
+			SourceBuffer buffer = this.sources.get(blockPos);
+			if (buffer == null || buffer.length <= 0) {
+				return 0;
+			}
+			return (int) ((long) buffer.length / OUT_CHANNELS * 1000L / OUT_RATE);
+		}
+	}
+
 	/** 采样率/声道转换。 */
 	private static float[] convert(short[] in, int length, int rate, int channels) {
 		if (length <= 0 || channels <= 0) {

@@ -446,6 +446,12 @@ public final class ClientAudioPlayer {
 			// 有流 = 播放意图存在。断网若导致取不到数据，底噪才该响；
 			// 空选/关机时这个标志会被清掉，那时安静才是对的。
 			PcmSink.INSTANCE.setPlaybackWanted(true);
+			// <b>同时登记底噪的归属方块</b>：换台分支里有这一句，但「首次起播」
+			// 走不到那里，于是底噪的归属一直是 -1。之后只要欠载，
+			// {@code overlayNetworkNoise} 就只能退到「玩家最后一次设定的音量」，
+			// 并打出「底噪没有归属方块」那条日志——音量与声像都不跟随本台。
+			// 播放意图和归属必须成对登记，缺一个都不成立。
+			PcmSink.INSTANCE.setNetworkNoiseSource(pos);
 			// 注册方块世界坐标，混音器据此做距离衰减
 			PcmSink.INSTANCE.setSourcePosition(key, pos);
 			PcmSink.INSTANCE.start();

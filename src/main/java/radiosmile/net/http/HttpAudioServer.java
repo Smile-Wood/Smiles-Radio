@@ -310,11 +310,19 @@ public final class HttpAudioServer {
 					: JsonParser.parseString(new String(rawBody, StandardCharsets.UTF_8)).getAsJsonObject();
 			if (body.has("migrationId")) {
 				int migrationId = body.get("migrationId").getAsInt();
-				if (!ChannelSourceRegistry.ackMigration(migrationId, playerId)) {
+				// result=abort：低码率新流没起来（或位置对不上），旧流继续用。
+				// 不能走 ack：ack 会摘掉旧订阅，那等于「迁移失败还赔上原来那条」。
+				boolean abort = body.has("result")
+						&& "abort".equalsIgnoreCase(body.get("result").getAsString());
+				boolean ok = abort
+						? ChannelSourceRegistry.abortMigration(migrationId, playerId)
+						: ChannelSourceRegistry.ackMigration(migrationId, playerId);
+				if (!ok) {
 					sendJson(exchange, 409, "{\"error\":\"unknown_migration\"}");
 					return;
 				}
-				SmileSRadio.LOGGER.debug("收到迁移确认：migrationId={} @{}", migrationId, station);
+				SmileSRadio.LOGGER.debug("收到迁移{}：migrationId={} @{}",
+						abort ? "放弃" : "确认", migrationId, station);
 			}
 			HandshakeRegistry.retirePrevious(playerId, generation);
 			exchange.sendResponseHeaders(204, -1);

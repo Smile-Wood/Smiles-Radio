@@ -136,6 +136,12 @@ public final class FileAudioSource implements AudioSource {
 				return;
 			}
 			this.raf.seek(aligned);
+			// <b>必须同步已读字节数</b>：{@link #positionMillis()} 是按
+			// {@code bytesRead - audioDataStart} 换算的，只挪文件指针不改它，
+			// 新建的音源会一直上报「0 ms」——明明是定位到第 3 分钟的。
+			// 这条路径的调用方（HTTP 共享组、码率迁移的对齐校验）都拿它当
+			// 「两条流是不是同一段节目」的证据，报 0 等于把校验变成瞎判。
+			this.bytesRead = aligned;
 			this.skipMillis = 0L;
 			SmileSRadio.LOGGER.info("MP3 定位到 {} ms（字节偏移 {}/{}，音频起点 {}）",
 					target, aligned, fileSize, audioStart);

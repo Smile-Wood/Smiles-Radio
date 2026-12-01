@@ -258,11 +258,34 @@ public final class HttpAudioClient {
 	/** 迁移确认：失败只记日志，音频切换本身已经完成，不能反过来打断播放。 */
 	private static void sendAck(StreamTask task, int migrationId, String acceptedSession,
 			int consumedSequence) {
+		JsonObject json = new JsonObject();
+		json.addProperty("migrationId", migrationId);
+		json.addProperty("acceptedSession", acceptedSession);
+		json.addProperty("consumedSequence", consumedSequence);
+		postAck(task, json, "迁移 ACK");
+	}
+
+	/**
+	 * 告诉服务端「这次迁移我放弃了」。
+	 *
+	 * <p>必须发：服务端在发出 MIGRATE 时就给这条订阅打了「已迁过」的标记，
+	 * 不撤销的话它<b>永远不会</b>再收到降档指令。而 {@code /ack} 的正常语义是
+	 * 「我切过去了，把旧订阅摘掉」——用它来报失败等于迁移没成还赔掉旧流。
+	 *
+	 * @return 是否真的把消息发出去了（发不出去也不影响音频，服务端 5 秒后会自然过期）
+	 */
+	private static void sendAbort(StreamTask task, int migrationId) {
+		if (task == null) {
+			return;
+		}
+		JsonObject json = new JsonObject();
+		json.addProperty("migrationId", migrationId);
+		json.addProperty("result", "abort");
+		postAck(task, json, "迁移放弃");
+	}
+
+	private static void postAck(StreamTask task, JsonObject json, String what) {
 		try {
-			JsonObject json = new JsonObject();
-			json.addProperty("migrationId", migrationId);
-			json.addProperty("acceptedSession", acceptedSession);
-			json.addProperty("consumedSequence", consumedSequence);
 			byte[] bytes = json.toString().getBytes(StandardCharsets.UTF_8);
 			HttpURLConnection connection = open(baseUrl() + "/ack", "POST");
 			try {
@@ -278,13 +301,13 @@ public final class HttpAudioClient {
 				}
 				int status = connection.getResponseCode();
 				if (status != 204) {
-					SmileSRadio.LOGGER.debug("迁移 ACK 未被接受：{}", status);
+					SmileSRadio.LOGGER.debug("{} 未被接受：{}", what, status);
 				}
 			} finally {
 				connection.disconnect();
 			}
 		} catch (Throwable t) {
-			SmileSRadio.LOGGER.debug("迁移 ACK 发送失败：{}", t.getMessage());
+			SmileSRadio.LOGGER.debug("{} 发送失败：{}", what, t.getMessage());
 		}
 	}
 
@@ -308,6 +331,15 @@ public final class HttpAudioClient {
 		/** 连接维持超过这个时长就算「稳定过」，重连计数归零，避免长跑后被历史失败拖累。 */
 		private static final long STABLE_MS = 10_000L;
 
+		/**
+		 * 收到一个静音保活帧时，为混音器打开的过渡窗（毫秒）。
+		 *
+		 * <p>取值与服务端静音模板的时长一致（500 ms）：服务端每 500 ms 发一帧，
+		 * 客户端每收到一帧就把窗口顺延同样长度，于是「链路活着但暂时没节目」的整段时间
+		 * 都被这个窗覆盖，混音器不会把正常的静音窗当成弱网去响底噪。
+		 */
+		private static final int SILENCE_FRAME_MILLIS = 500;
+
 		private final BlockPos pos;
 		private final String stationId;
 		/** >0 时不再测速，直接按迁移目标码率建流。 */
@@ -323,6 +355,25 @@ public final class HttpAudioClient {
 		private volatile int flexibleKbps;
 		private volatile boolean probeSucceeded;
 		private volatile int lastSequence;
+		/**
+		 * 当前正在播的那一首在本轮内的序号（来自服务端 {@code TRACK} 帧）。
+		 *
+		 * <h2>为什么这条流<b>必须</b>跟着换曲序号走</h2>
+		 * 早期这里恒传 0，理由写的是「自然换曲由连续 MP3 字节流承载，不用重建解码器」。
+		 * 那个假设是错的：JLayer 首帧之后会切到 {@code STRICT_SYNC}，而
+		 * {@code syncword = header & 0xFFF80CC0} <b>把码率索引、采样率、声道模式都算在内</b>
+		 * （见 jlayer {@code Header.read_header}）。播放列表里两首曲子的<b>码率不同</b>
+		 * （典型：320k 原曲接 128k 转码产物）时，解码器此后<b>永远</b>匹配不上同步字：
+		 * 不抛异常、不产帧、线程也不死，字节全被 {@code do{}while(!sync)} 吃掉。
+		 * 客户端要等 {@code STALL_BYTES}(128 KB) 才判定僵死并重建——
+		 * 128 kbps 下那是<b>八秒</b>的完全静音：听感正是「换歌延迟特别大」，
+		 * 这段时间抖动缓冲被抽干，混音器同时把弱网底噪拉满。
+		 *
+		 * <p>所以 HTTP 通道也要像 S2C 一样按换曲序号重建解码器：
+		 * {@code ClientAudioPlayer.handleChunk} 的 {@code trackChanged} 分支会换掉解码器，
+		 * 但<b>不</b> flush 抖动缓冲（旧曲尾巴继续播完），只开一个很短的过渡窗。
+		 */
+		private volatile int trackIndex;
 		private volatile boolean stopped;
 		private volatile Thread thread;
 		/** 当前正在读的长连接，{@link #stop()} 要靠它把阻塞的 read 踢醒。 */
@@ -393,6 +444,9 @@ public final class HttpAudioClient {
 						reconnects = 0;
 					}
 					if (!scheduleReconnect(MAX_END_RECONNECTS, "服务端结束流")) {
+						if (abortMigrationIfPriming("服务端反复结束新流")) {
+							return;
+						}
 						SmileSRadio.LOGGER.info("HTTP 音频服务端连续结束，回退 S2C：{} @{}", stationId, pos);
 						fallbackToS2C(this);
 						return;
@@ -405,6 +459,9 @@ public final class HttpAudioClient {
 						reconnects = 0;
 					}
 					if (!scheduleReconnect(MAX_END_RECONNECTS, "服务端发送 END")) {
+						if (abortMigrationIfPriming("服务端反复发送 END")) {
+							return;
+						}
 						SmileSRadio.LOGGER.info("HTTP 音频服务端连续结束，回退 S2C：{} @{}", stationId, pos);
 						fallbackToS2C(this);
 						return;
@@ -417,6 +474,9 @@ public final class HttpAudioClient {
 						reconnects = 0;
 					}
 					if (!scheduleReconnect(MAX_ERROR_RECONNECTS, e.getMessage())) {
+						if (abortMigrationIfPriming("新流重连失败：" + e.getMessage())) {
+							return;
+						}
 						SmileSRadio.LOGGER.info("HTTP 音频失败，回退 S2C：{} @{}（{}）",
 								stationId, pos, e.getMessage());
 						fallbackToS2C(this);
@@ -426,11 +486,40 @@ public final class HttpAudioClient {
 					if (stopped) {
 						return;
 					}
+					if (abortMigrationIfPriming("新流异常：" + t)) {
+						return;
+					}
 					SmileSRadio.LOGGER.warn("HTTP 音频异常，回退 S2C：{} @{}", stationId, pos, t);
 					fallbackToS2C(this);
 					return;
 				}
 			}
+		}
+
+		/**
+		 * 迁移的<b>新流</b>彻底失败时：放弃这次迁移，旧流照常播，不拖累整条通道。
+		 *
+		 * <h2>为什么不能直接回退 S2C</h2>
+		 * 迁移期间同一方块上有两条流：正在出声的旧高码率流、还在预热的新低码率流。
+		 * 新流失败（低码率共享组起不来、ffmpeg 转码没就绪、端口抖动）时，
+		 * 旧流<b>完好无损</b>，玩家本来可以继续按原码率听。
+		 * 早期这里直接走 {@link #fallbackToS2C}，两个后果都很难看：
+		 * <ul>
+		 *   <li>它会把<b>旧流一起 stop</b>（见 fallbackToS2C 里的 migration.cancel），
+		 *       本来没出问题的那条流也被关掉；</li>
+		 *   <li>整条通道降级成 S2C，音质直接掉一档，还要走一遍拆音源/重订阅。</li>
+		 * </ul>
+		 * 更要紧的是观感：玩家听到的是「本来好好的，一降档就断断续续」——
+		 * 而真正的原因只是一次可以安全放弃的优化。
+		 *
+		 * @return {@code true} 表示这条任务只是迁移的探路者、已经退出，调用方应直接返回
+		 */
+		private boolean abortMigrationIfPriming(String reason) {
+			Migration active = migration;
+			if (active == null) {
+				return false;
+			}
+			return active.abort(this, reason);
 		}
 
 		/**
@@ -670,7 +759,7 @@ public final class HttpAudioClient {
 			lastSequence = frame.sequence();
 			byte[] payload = frame.payload();
 			switch (frame.type()) {
-				case RadioFrameCodec.TYPE_PROGRAM, RadioFrameCodec.TYPE_KEEPALIVE_SILENCE -> {
+				case RadioFrameCodec.TYPE_PROGRAM -> {
 					Migration active = migration;
 					if (active != null && active.switched && active.targetTask != this) {
 						// 迁移完成后旧高码率流可能还有在途帧：绝不能再喂进同一解码器。
@@ -684,9 +773,40 @@ public final class HttpAudioClient {
 						seenSequences.clear();
 						seenSequences.add(frame.sequence());
 					}
-					// 自然换曲由连续 MP3 字节流承载，不用 trackIndex 触发重建；
-					// 真正的字节流跳变由 SESSION 帧表达。
-					ClientAudioPlayer.enqueueHttp(pos, stationId, 0, session[0], payload);
+					// 换曲序号随帧一起下来：客户端据此在喂<b>新曲第一个字节之前</b>
+					// 换掉解码器（见 {@link #trackIndex} 的注释）。这里只记序号，
+					// 真正的重建发生在 {@code ClientAudioPlayer.handleChunk}。
+					ClientAudioPlayer.enqueueHttp(pos, stationId, trackIndex, session[0], payload);
+				}
+				case RadioFrameCodec.TYPE_KEEPALIVE_SILENCE -> {
+					// <b>静音保活帧绝不能喂进解码器。</b>
+					//
+					// 它是服务端用「组锚点码率 + 44100 Hz 立体声」现生成的 MP3，而节目流
+					// 的采样率、声道、码率索引都可能与它不同。JLayer 首帧之后是
+					// {@code STRICT_SYNC}，其 {@code syncword = header & 0xFFF80C00}
+					// <b>把码率索引与采样率都算在内</b>：一旦插进一帧不匹配的静音，
+					// 之后<b>所有</b>节目字节都再也匹配不上，不抛异常、不产帧、线程也不死。
+					// 客户端要等僵死判据（或换曲）才重建，这段时间就是「切歌先是没声、
+					// 接着沙沙响、再等好几秒才接上」。
+					//
+					// 而静音帧本来要提供的东西，客户端<b>并不需要</b>：
+					// 混音器没有数据时输出的是数字 0，和真静音完全等价；
+					// 「别把这个空窗当弱网」由 {@code SILENCE_WINDOW} 帧
+					// （{@code beginTransitionSilence}）负责，本来就有独立通路。
+					// 所以这里只留「链路还活着」这一个语义。
+					Migration active = migration;
+					if (active != null) {
+						if (active.switched && active.targetTask != this) {
+							// 已切换后旧流的残帧：连过渡窗都不该由它来续。
+							return;
+						}
+						if (active.targetTask == this && !active.switched) {
+							// 预热期只想知道「新流确实在出帧」，同样不喂解码器。
+							active.onPrimingFrame(frame, session[0]);
+							return;
+						}
+					}
+					PcmSink.INSTANCE.beginTransitionSilence(SILENCE_FRAME_MILLIS);
 				}
 				case RadioFrameCodec.TYPE_SILENCE_WINDOW -> {
 					if (payload.length >= 4) {
@@ -704,6 +824,12 @@ public final class HttpAudioClient {
 						}
 					}
 				}
+				case RadioFrameCodec.TYPE_TRACK -> {
+					// payload = [trackIndex:int32][positionMillis:int64]
+					if (payload.length >= 4) {
+						trackIndex = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN).getInt();
+					}
+				}
 				case RadioFrameCodec.TYPE_SESSION -> {
 					if (payload.length >= 16) {
 						session[0] = HttpKeys.hex(Arrays.copyOf(payload, 16));
@@ -714,11 +840,11 @@ public final class HttpAudioClient {
 					if (payload.length >= 20) {
 						ByteBuffer buf = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN);
 						int migrationId = buf.getInt();
-						buf.getLong();  // sourcePositionMs：首版以节目位置对齐，暂不跳转
-						buf.getLong();  // targetPositionMs：同上
+						long sourcePos = buf.getLong();
+						long targetPos = buf.getLong();
 						int targetKbps = buf.getShort() & 0xFFFF;
 						if (targetKbps > 0) {
-							beginMigration(migrationId, targetKbps);
+							beginMigration(migrationId, targetKbps, sourcePos, targetPos);
 						}
 					}
 				}
@@ -728,7 +854,7 @@ public final class HttpAudioClient {
 		}
 
 		/** 收到 MIGRATE：旧流继续供数，另开低码率流预热。 */
-		private void beginMigration(int migrationId, int targetKbps) {
+		private void beginMigration(int migrationId, int targetKbps, long sourcePos, long targetPos) {
 			long key = pos.asLong();
 			Migration existing = MIGRATIONS.get(key);
 			if (existing != null && existing.migrationId == migrationId) {
@@ -737,7 +863,8 @@ public final class HttpAudioClient {
 			if (existing != null) {
 				existing.cancel();
 			}
-			Migration migration = new Migration(key, migrationId, this, pos, stationId);
+			Migration migration = new Migration(key, migrationId, this, pos, stationId,
+					sourcePos, targetPos);
 			this.migration = migration;
 			MIGRATIONS.put(key, migration);
 			migration.startTarget(targetKbps);
@@ -759,27 +886,45 @@ public final class HttpAudioClient {
 		private final StreamTask oldTask;
 		private final BlockPos pos;
 		private final String stationId;
+		/** 服务端给出的两条流的节目位置（毫秒，未知为 -1），只用于校验与留痕。 */
+		private final long sourcePos;
+		private final long targetPos;
 		private final List<RadioFrameCodec.Frame> primed = new ArrayList<>();
+		/**
+		 * 预热期间收到的<b>最新一个节目帧</b>。
+		 *
+		 * <p>单独存一份，不受 {@link #primed} 的长度上限约束：新流起步时若先来一串
+		 * 静音保活帧，那个列表会被静音占满，之后真正的节目帧一个都进不去，
+		 * 切换时 {@code lastProgramFrame()} 只能返回 {@code null} —— 衔接帧丢失，
+		 * 听感就是「切档处缺一小段」。
+		 */
+		private RadioFrameCodec.Frame lastProgram;
 		private volatile StreamTask targetTask;
+		private volatile int targetKbps;
 		private volatile boolean switched;
+		private volatile boolean aborted;
 		private volatile long firstFrameAt;
 
-		Migration(long key, int migrationId, StreamTask oldTask, BlockPos pos, String stationId) {
+		Migration(long key, int migrationId, StreamTask oldTask, BlockPos pos, String stationId,
+				long sourcePos, long targetPos) {
 			this.key = key;
 			this.migrationId = migrationId;
 			this.oldTask = oldTask;
 			this.pos = pos;
 			this.stationId = stationId;
+			this.sourcePos = sourcePos;
+			this.targetPos = targetPos;
 		}
 
 		void startTarget(int bitrateKbps) {
+			targetKbps = bitrateKbps;
 			StreamTask task = new StreamTask(pos, stationId, bitrateKbps, this);
 			targetTask = task;
 			task.start();
 		}
 
 		synchronized void onPrimingFrame(RadioFrameCodec.Frame frame, String sessionId) {
-			if (switched || targetTask == null) {
+			if (switched || aborted || targetTask == null) {
 				return;
 			}
 			int type = frame.type();
@@ -792,6 +937,7 @@ public final class HttpAudioClient {
 			if (type != RadioFrameCodec.TYPE_PROGRAM) {
 				return;
 			}
+			lastProgram = frame;
 			if (firstFrameAt <= 0L) {
 				firstFrameAt = System.currentTimeMillis();
 			}
@@ -802,31 +948,67 @@ public final class HttpAudioClient {
 				}
 			}
 			if (programs >= 2 || System.currentTimeMillis() - firstFrameAt >= 500L) {
-				switchTo(sessionId);
+				// <b>旧流还得留够衔接余量</b>：切过去之后新流是按实时节奏来的，
+				// 旧流缓冲里压着的那几百毫秒就是唯一的缓冲。见底时切换，
+				// 混音器下一块就没数据，听感是切档处一截空白。
+				// 缓冲实在回不上来（上游本身在抖）也不能无限等，2 秒后照切。
+				int buffered = PcmSink.INSTANCE.bufferedMillis(pos.asLong());
+				if (buffered >= MIN_HANDOVER_BUFFER_MILLIS
+						|| System.currentTimeMillis() - firstFrameAt >= 2000L) {
+					switchTo(sessionId, buffered);
+				}
 			}
 		}
+
+		/** 切换时旧流至少要留下的缓冲（毫秒）。 */
+		private static final int MIN_HANDOVER_BUFFER_MILLIS = 200;
 
 		/**
 		 * 预热帧里<b>最后一个节目帧</b>（跳过静音保活帧）。
 		 *
 		 * <p>只留这一帧：它离切换点最近，重复量最小；静音保活帧绝不能当衔接——
 		 * 那会在切档处插进一段真静音，听感是「咔」的一下断掉。
+		 *
+		 * <p>取自 {@link #lastProgram} 而不是扫描 {@link #primed}：新流起步时若先来一串
+		 * 静音保活帧，列表会被静音占满，真正的节目帧再也进不去，扫描只能得到
+		 * {@code null}，衔接帧就这么丢了。
 		 */
 		private RadioFrameCodec.Frame lastProgramFrame() {
-			for (int i = primed.size() - 1; i >= 0; i--) {
-				RadioFrameCodec.Frame frame = primed.get(i);
-				if (frame.type() == RadioFrameCodec.TYPE_PROGRAM) {
-					return frame;
-				}
-			}
-			return null;
+			return lastProgram;
 		}
 
-		private synchronized void switchTo(String sessionId) {
+		private synchronized void switchTo(String sessionId, int bufferedMillis) {
 			if (switched || MIGRATIONS.get(key) != this) {
 				// 退订 / 配置关闭 / 回退都可能已经取消这次迁移。
 				switched = true;
 				return;
+			}
+			if (aborted) {
+				return;
+			}
+			// <b>位置校验</b>：两个共享组各自持有一个 AudioSource，节目位置并不天然相等。
+			// 差得远说明两条流根本不是同一段节目（例如低档源刚定位到别的曲目），
+			// 这时候切过去就是「跳一大段」或「来回打转」。宁可放弃这次降档——
+			// 降档只是省 CPU 的优化，听感才是底线。
+			if (sourcePos > 0L && targetPos > 0L) {
+				long drift = Math.abs(targetPos - sourcePos);
+				if (drift > MAX_MIGRATION_DRIFT_MILLIS) {
+					aborted = true;
+					MIGRATIONS.remove(key, this);
+					SmileSRadio.LOGGER.info(
+							"放弃 HTTP 音频降档迁移：两条流节目位置差 {} ms（{} vs {}），"
+									+ "切换会跳段，保持原码率 @{}",
+							drift, sourcePos, targetPos, pos);
+					if (targetTask != null) {
+						targetTask.migration = null;
+						targetTask.stop();
+					}
+					if (oldTask != null) {
+						oldTask.migration = null;   // 旧流从未停过，恢复供数即可
+					}
+					sendAbort(targetTask != null ? targetTask : oldTask, migrationId);
+					return;
+				}
 			}
 			switched = true;
 			// <b>不重放全部预热帧</b>（这是「切码率时跳一下」的直接来源）。
@@ -844,8 +1026,16 @@ public final class HttpAudioClient {
 			RadioFrameCodec.Frame bridge = lastProgramFrame();
 			primed.clear();
 			if (bridge != null) {
-				ClientAudioPlayer.enqueueHttp(pos, stationId, 0, sessionId, bridge.payload());
+				// 迁移不换曲，两条流的曲目序号必然相同；用新流的（它刚从订阅响应里拿到最新值）。
+				int bridgeTrack = targetTask != null ? targetTask.trackIndex : oldTask.trackIndex;
+				ClientAudioPlayer.enqueueHttp(pos, stationId, bridgeTrack, sessionId, bridge.payload());
 			}
+			// 切换点必须能事后复盘：位置差是「两条流是否同一段节目」的唯一证据，
+			// 缓冲深度是「衔接后会不会立刻断粮」的唯一证据。两者都不打日志的话，
+			// 下次再有人报「切档后声音碎了」，只能靠猜。
+			SmileSRadio.debug("HTTP 迁移切换：{} {}k 位置 {}->{}，旧流缓冲 {} ms，衔接帧 {} B",
+					stationId, targetKbps, sourcePos, targetPos, bufferedMillis,
+					bridge == null ? 0 : bridge.payload().length);
 			ACTIVE.remove(key, oldTask);
 			if (targetTask != null) {
 				targetTask.migration = null;
@@ -861,6 +1051,15 @@ public final class HttpAudioClient {
 			MIGRATIONS.remove(key, this);
 		}
 
+		/**
+		 * 允许的最大节目位置偏差（毫秒）。
+		 *
+		 * <p>两个共享组各自读同一个文件、按同一个基准定位，正常应在几百毫秒内；
+		 * 转码管道本身也有百毫秒级延迟，所以留到 1.5 秒。超过它就不是「同一个位置」，
+		 * 而是「两条不同的节目」，切过去必然跳段。
+		 */
+		private static final long MAX_MIGRATION_DRIFT_MILLIS = 1500L;
+
 		void cancel() {
 			switched = true;
 			if (oldTask != null) {
@@ -872,6 +1071,46 @@ public final class HttpAudioClient {
 				targetTask.stop();
 			}
 			MIGRATIONS.remove(key, this);
+		}
+
+		/**
+		 * <b>放弃这次迁移</b>：旧流继续原码率播放，新流与迁移登记一起撤掉。
+		 *
+		 * <p>与 {@link #cancel()} 的区别只有一条，但很关键：
+		 * {@code cancel()} 会把<b>旧流也停掉</b>（那是「用户退订/关通道」的语义），
+		 * 而这里旧流是健康的、玩家还在听，绝不能连坐。所以只把旧流身上的
+		 * {@code migration} 标记摘掉，它的帧照常流向解码器。
+		 *
+		 * @param reporter 发起放弃的那条任务（通常是失败的新流），只用于日志与兜底发消息
+		 * @param reason   放弃原因，直接写进日志便于服主定位
+		 * @return 是否真的执行了放弃（{@code false} 表示已经切换过或早已放弃）
+		 */
+		boolean abort(StreamTask reporter, String reason) {
+			StreamTask old;
+			synchronized (this) {
+				if (switched || aborted) {
+					return false;
+				}
+				aborted = true;
+				MIGRATIONS.remove(key, this);
+				StreamTask target = targetTask;
+				if (target != null) {
+					target.migration = null;
+					target.stop();
+				}
+				old = oldTask;
+				if (old != null) {
+					old.migration = null;   // 旧流一直在供数，摘掉标记即恢复正常
+				}
+			}
+			SmileSRadio.LOGGER.info("放弃 HTTP 音频降档迁移（{}）：{} -> {}k，旧流继续 @{}",
+					reason, stationId, targetKbps, pos);
+			// 必须告诉服务端，否则这条订阅带着「已迁过」的标记，此后永远不会再降档。
+			// 用<b>新流</b>的凭据发（它刚握过手，代际最新）；新流连握手都没走完时退回旧流的。
+			StreamTask auth = (reporter != null && reporter.code != null
+					&& reporter.generation != null) ? reporter : old;
+			sendAbort(auth, migrationId);
+			return true;
 		}
 	}
 }
