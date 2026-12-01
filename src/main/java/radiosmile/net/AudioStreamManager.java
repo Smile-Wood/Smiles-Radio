@@ -261,8 +261,11 @@ public final class AudioStreamManager {
 							RadioStationRegistry.isRandomEffective(station),
 								station.seed(), RadioStationRegistry.headBeforeReload(station.id()));
 				if (timeline != null) {
-					// 轮次与轮内位置都由统一的计时基准算出，因此任何时刻加入的玩家
-					// 都会落在同一轮、同一首、同一位置（多人同步的前提）。
+					// 轮内位置与歌内偏移都由统一的计时基准算出，因此任何时刻
+					// 加入的玩家都会落在同一轮、同一首、同一位置（多人同步的前提）。
+					// 轮次号只作内部机制，日志里一律改称 TrackID——它由 {@code (种子, 轮次)}
+					// 算出、是纯函数，同一段播放在任何客户端/重启后都是同一个串
+					// （一轮内的各首共用这个串），且<b>不参与任何计算</b>。
 					long position = currentPlaybackOffsetMillis(station.id());
 					int round = timeline.roundOf(position);
 					long positionInRound = timeline.positionInRound(position);
@@ -277,8 +280,8 @@ public final class AudioStreamManager {
 						// 不要再落到下面的单文件分支重试（只会把同一个错误再打一遍日志）。
 						return null;
 					}
-					SmileSRadio.LOGGER.info("播放列表定位：第 {} 轮 第 {}/{} 首，歌内 {} ms",
-							round + 1, index + 1, timeline.size(), offsetInTrack);
+					SmileSRadio.LOGGER.info("播放列表定位：TrackID {}，第 {}/{} 首，歌内 {} ms",
+							timeline.trackId(round), index + 1, timeline.size(), offsetInTrack);
 					return new radiosmile.radio.PlaylistAudioSource(
 							timeline, round, index, trackSource);
 				}

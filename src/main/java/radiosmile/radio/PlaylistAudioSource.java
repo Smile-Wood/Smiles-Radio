@@ -26,10 +26,24 @@ import radiosmile.SmileSRadio;
  */
 public final class PlaylistAudioSource implements AudioSource {
 	private final PlaylistTimeline timeline;
-	/** 当前轮次。 */
+	/**
+	 * 当前这段播放的轮次（内部机制，<b>不对外展示</b>）。
+	 *
+	 * <p>它的绝对值含启动时的随机偏移，对玩家没有意义；日志一律用它换算出的
+	 * {@link #trackId}（即「这段播放的 TrackID」）来说同一段。
+	 */
 	private int round;
 	/** 当前曲目在本轮内的序号。 */
 	private int index;
+	/**
+	 * 当前这段播放（即当前这一轮）的 TrackID（5 位 hex，{@code (种子, 轮次)} 的纯函数）。
+	 *
+	 * <p>与 {@link #round} 同一时刻更新（见 {@link #swapTo}），因此日志里的 TrackID
+	 * 与此刻真正在播的那一段<b>永远一致</b>，不会出现「日志写了下一轮、实际还在上一轮」的错位。
+	 *
+	 * <p>注意粒度：<b>一轮内的各首共用同一个 TrackID</b>，轮内位置由 {@link #index} 表达。
+	 */
+	private String trackId;
 	/** 当前曲目的底层音源。 */
 	private AudioSource current;
 	private volatile boolean closed;
@@ -49,6 +63,7 @@ public final class PlaylistAudioSource implements AudioSource {
 			AudioSource startSource) {
 		this.timeline = timeline;
 		this.round = startRound;
+		this.trackId = timeline.trackId(startRound);
 		this.index = startIndex;
 		this.current = startSource;
 	}
@@ -118,7 +133,9 @@ public final class PlaylistAudioSource implements AudioSource {
 			// 本轮播完：生成下一轮（随机模式会重新洗牌并避开上一轮末尾的曲目）
 			nextIndex = 0;
 			nextRound = this.round + 1;
-			SmileSRadio.LOGGER.info("播放列表进入第 {} 轮", nextRound + 1);
+			// 切曲日志 + 进入新 TrackID 的日志都不在这里打：本条曲目可能打不开，
+			// 下面的跳过逻辑会把 probeRound 推到更后面。两者统一在 swapTo() 里
+			// 按<b>实际生效</b>的 round 打，避免日志预告与真实播放错位。
 		}
 		Path file = this.timeline.fileAt(nextRound, nextIndex);
 		if (file == null) {
@@ -151,11 +168,18 @@ public final class PlaylistAudioSource implements AudioSource {
 		} catch (Throwable ignored) {
 			// 旧曲目关闭失败不影响换曲
 		}
+		boolean roundChanged = newRound != this.round;
 		this.round = newRound;
+		// TrackID 与 round/index 同一时刻更新：日志、trackIndex()、当前音源三者必须指向同一段
+		this.trackId = this.timeline.trackId(newRound);
 		this.index = newIndex;
 		this.current = opened;
-		SmileSRadio.LOGGER.info("播放列表切曲：第 {} 轮 第 {}/{} 首（{}）",
-				newRound + 1, newIndex + 1, this.timeline.size(),
+		if (roundChanged) {
+			// 按<b>实际生效</b>的轮次打（跳过打不开的曲目后可能连跳几轮）
+			SmileSRadio.LOGGER.info("播放列表进入新的 TrackID {}", this.trackId);
+		}
+		SmileSRadio.LOGGER.info("播放列表切曲：TrackID {}，第 {}/{} 首（{}）",
+				this.trackId, newIndex + 1, this.timeline.size(),
 				this.timeline.fileAt(newRound, newIndex).getFileName());
 		return true;
 	}

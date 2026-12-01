@@ -41,6 +41,15 @@ import radiosmile.SmileSRadio;
  * <h2>时长必须按「转码后的 MP3」算</h2>
  * 实际推流用的是 {@code cache/baked/*.mp3}（模组内只推 MP3，见 {@link AudioFormat}）。
  * 时间轴必须与<b>真正发出去的字节</b>对应，否则每首歌的边界都会漂移。
+ *
+ * <h2>对外称呼</h2>
+ * 轮次号是<b>内部机制</b>，不面向玩家展示：它的绝对值取决于启动时随机抽的
+ * {@link #roundOffset}，玩家看到的只会是一个又大又乱跳的数字。
+ * 对外一律显示为 <b>TrackID</b>（5 位小写 hex，见 {@link #trackId(int)}）：
+ * 它是 {@code (种子, 轮次)} 的纯函数，<b>一轮内的各首共用同一个 TrackID</b>
+ * （名字取「曲目」是因为对玩家它就代表「当前在放的那一首」）。
+ * 它<b>不是序号、不参与任何计算</b>，唯一用途是让玩家/日志能对齐「同一段播放」——
+ * 两行日志的 TrackID 相同，就说明它们属于同一轮。
  */
 public final class PlaylistTimeline {
 	/**
@@ -211,7 +220,7 @@ public final class PlaylistTimeline {
 		}
 		PlaylistTimeline timeline = new PlaylistTimeline(tracks, random, seed, avoidHead);
 		CACHE.put(key, timeline);
-		SmileSRadio.LOGGER.debug("播放列表：{} 首，每轮 {} ms，随机={} 冷却={} 首",
+		SmileSRadio.LOGGER.debug("播放列表：{} 首，每段播放 {} ms，随机={} 冷却={} 首",
 				tracks.size(), timeline.roundTotalMillis, random, timeline.cooldownSize());
 		return timeline;
 	}
@@ -395,6 +404,12 @@ public final class PlaylistTimeline {
 	 *
 	 * <p>注意：它<b>只影响"从哪一轮开始"</b>，不影响每一轮的内部顺序，
 	 * 也不影响跨轮冷却逻辑（那段只看相邻轮次，与绝对轮号无关）。
+	 *
+	 * <h2>对外称呼</h2>
+	 * 带了这个偏移的轮次号<b>不会</b>展示给玩家：它每次重启都不同，
+	 * 玩家看到的会是一个又大又乱跳的数字（观感等同随机数）。
+	 * 对外一律显示为 <b>TrackID</b>（5 位小写 hex，见 {@link #trackId(int)}）：
+	 * 它<b>不是序号、不参与任何计算</b>，只是让玩家/日志能对齐「同一段播放」。
 	 */
 	private final int roundOffset;
 
@@ -407,6 +422,47 @@ public final class PlaylistTimeline {
 	/** 当前时刻在本轮内的位置（毫秒）。 */
 	public long positionInRound(long elapsedMillis) {
 		return Math.floorMod(Math.max(0L, elapsedMillis), this.roundTotalMillis);
+	}
+
+	/**
+	 * <b>TrackID</b>：一段播放（即「一轮」）的标识符，5 位小写十六进制（例如 {@code "9af2c"}）。
+	 *
+	 * <h2>为什么需要它</h2>
+	 * 轮次号是内部机制：它含 {@link #roundOffset}，绝对值又大又会随重启乱跳，
+	 * 直接展示给玩家就像一串随机数，既看不懂也无法在两次日志之间对上。
+	 * TrackID 把「<b>是哪一段播放</b>」这个唯一有用的信息<b>压缩成一个短串</b>——
+	 * 两行日志的 TrackID 相同，就说明它们属于同一轮播放。
+	 *
+	 * <h2>为什么名字叫 TrackID，值却是每轮一个</h2>
+	 * 对玩家而言「当前在放的那一首」就是一段播放的全部体感，因此对外用这个名字：
+	 * 看到 {@code TrackID 9af2c} 就等于在看「刚才那首」。
+	 * 但<b>粒度仍是一轮</b>：一轮里的每一首<b>共用同一个 TrackID</b>
+	 * （玩家想知道是轮内第几首，看同一行的「第 3/5 首」即可）。
+	 * 这样做的好处是 TrackID 与轮次严格一一对应，跨日志比对时不会出现
+	 * 「同一轮里出现 5 个不同号、反而更难对齐」的问题。
+	 *
+	 * <h2>为什么它是纯函数</h2>
+	 * 由 {@code (种子, 轮次)} 经 {@link #mixSeed} 混出、只取低 20 bit，
+	 * 因此：<b>同种子同轮次在任何客户端、任何重启后都是同一个串</b>。
+	 * 反过来也说明它<b>不是序号</b>：TrackID 的大小/顺序没有任何含义，
+	 * 也不参与任何计算（播哪首仍由轮次决定）。
+	 *
+	 * @param roundIndex 轮次（可含 {@link #roundOffset}）
+	 * @return 定长 5 位小写十六进制
+	 */
+	public String trackId(int roundIndex) {
+		return String.format(java.util.Locale.ROOT, "%05x", (int) (mixSeed(this.seed, roundIndex) & 0xFFFFFL));
+	}
+
+	/**
+	 * 当前时刻所在那一轮（即正在播放的那一段）的 TrackID，
+	 * 是 {@link #trackId(int)} 的便捷包装。
+	 *
+	 * @param elapsedMillis 会话内已播放的毫秒数
+	 * @return 定长 5 位小写十六进制
+	 */
+	public String currentTrackId(long elapsedMillis) {
+		return trackId(roundOf(elapsedMillis));
 	}
 
 	/** 某轮的顺序（纯函数，带小 LRU 缓存，不随轮数累积内存）。 */
