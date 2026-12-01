@@ -325,6 +325,8 @@ public final class HttpAudioClient {
 		private volatile int lastSequence;
 		private volatile boolean stopped;
 		private volatile Thread thread;
+		/** 当前正在读的长连接，{@link #stop()} 要靠它把阻塞的 read 踢醒。 */
+		private volatile HttpURLConnection activeConnection;
 		private final java.util.Set<Integer> seenSequences = ConcurrentHashMap.newKeySet();
 
 		StreamTask(BlockPos pos, String stationId) {
@@ -347,6 +349,21 @@ public final class HttpAudioClient {
 
 		void stop() {
 			stopped = true;
+			// <b>必须主动断开连接，不能只置标志 + interrupt</b>。
+			//
+			// {@code HttpURLConnection} 的 {@code read} 不响应线程中断：
+			// 线程会一直阻塞到服务端关掉这条流为止。迁移（切码率）时旧流被 stop，
+			// 服务端却因为 ACK 只清迁移记录、不关旧订阅，会继续往这条没人读的连接
+			// 推数据——高码率共享源因此迟迟关不掉，客户端的线程与连接也一起泄漏。
+			// disconnect 会让阻塞的 read 立刻抛 IOException，线程随即退出。
+			HttpURLConnection connection = this.activeConnection;
+			if (connection != null) {
+				try {
+					connection.disconnect();
+				} catch (Throwable ignored) {
+					// 断开失败不影响后续：线程仍会因 stopped 标志退出
+				}
+			}
 			Thread t = thread;
 			if (t != null) {
 				t.interrupt();
@@ -570,6 +587,8 @@ public final class HttpAudioClient {
 		private void stream(byte[] code, byte[] generation, String bitrate) throws IOException {
 			String url = baseUrl() + "/" + URLEncoder.encode(stationId, StandardCharsets.UTF_8);
 			HttpURLConnection connection = open(url, "GET");
+			// 登记为「正在读的长连接」：stop() 需要它来踢醒阻塞的 read（见 stop 的注释）。
+			this.activeConnection = connection;
 			byte[] subKey = HttpKeys.subscriptionKey(code, stationId);
 			connection.setRequestProperty("X-Radio-Station", stationId);
 			connection.setRequestProperty("X-Radio-Key", HttpKeys.hex(subKey));
@@ -595,6 +614,7 @@ public final class HttpAudioClient {
 				this.code = newCode;
 				this.generation = newGen;
 				connection = open(url, "GET");
+				this.activeConnection = connection;
 				connection.setRequestProperty("X-Radio-Station", stationId);
 				connection.setRequestProperty("X-Radio-Key",
 						HttpKeys.hex(HttpKeys.subscriptionKey(newCode, stationId)));
@@ -638,6 +658,9 @@ public final class HttpAudioClient {
 					}
 				}
 			} finally {
+				if (this.activeConnection == connection) {
+					this.activeConnection = null;
+				}
 				connection.disconnect();
 			}
 		}
@@ -726,8 +749,9 @@ public final class HttpAudioClient {
 	/**
 	 * 一次跨码率迁移的状态。
 	 *
-	 * <p>旧流在 ACK 前保持供数；新流先攒够 2 个节目帧或 500 ms，再把缓存帧按顺序
-	 * 灌进同一解码器会话，最后确认并停止旧流。两条流都不全速追赶，避免弱网被瞬时双压。
+	 * <p>旧流在 ACK 前保持供数；新流先攒够 2 个节目帧或 500 ms 作为「确实通了」的证据，
+	 * 然后<b>丢掉这些预热帧</b>、直接把后续帧接到旧流的时间线上（见 {@link #switchTo}）。
+	 * 两条流都不全速追赶，避免弱网被瞬时双压。
 	 */
 	private static final class Migration {
 		private final long key;
@@ -782,6 +806,22 @@ public final class HttpAudioClient {
 			}
 		}
 
+		/**
+		 * 预热帧里<b>最后一个节目帧</b>（跳过静音保活帧）。
+		 *
+		 * <p>只留这一帧：它离切换点最近，重复量最小；静音保活帧绝不能当衔接——
+		 * 那会在切档处插进一段真静音，听感是「咔」的一下断掉。
+		 */
+		private RadioFrameCodec.Frame lastProgramFrame() {
+			for (int i = primed.size() - 1; i >= 0; i--) {
+				RadioFrameCodec.Frame frame = primed.get(i);
+				if (frame.type() == RadioFrameCodec.TYPE_PROGRAM) {
+					return frame;
+				}
+			}
+			return null;
+		}
+
 		private synchronized void switchTo(String sessionId) {
 			if (switched || MIGRATIONS.get(key) != this) {
 				// 退订 / 配置关闭 / 回退都可能已经取消这次迁移。
@@ -789,10 +829,23 @@ public final class HttpAudioClient {
 				return;
 			}
 			switched = true;
-			for (RadioFrameCodec.Frame frame : primed) {
-				ClientAudioPlayer.enqueueHttp(pos, stationId, 0, sessionId, frame.payload());
-			}
+			// <b>不重放全部预热帧</b>（这是「切码率时跳一下」的直接来源）。
+			//
+			// 新流是按「建连那一刻的实时节目位置」开始推的，旧流也一直在推实时位置，
+			// 两条流承载的是<b>同一段音乐</b>。primed 里攒的这 2 帧（约 500 ms）
+			// 是建连之后、切换之前收到的，而这段时间旧流早已播过——
+			// 把它们全灌进同一个解码器，等于把这段音乐<b>再播一遍</b>，
+			// 听感就是「切档时卡一下 / 重复半秒」。
+			//
+			// 但也不能全丢：旧流停下时混音器里通常还压着几百毫秒已解码的 PCM，
+			// 而新流的下一帧是「建连 500 ms 之后」的内容。全丢 = 直接跳过这半秒，
+			// 听感是「音乐缺一小段」。保留<b>最后一个节目帧</b>作为衔接，
+			// 让重叠量与缓冲深度大致相当（一两帧以内），比缺口更容易被听漏。
+			RadioFrameCodec.Frame bridge = lastProgramFrame();
 			primed.clear();
+			if (bridge != null) {
+				ClientAudioPlayer.enqueueHttp(pos, stationId, 0, sessionId, bridge.payload());
+			}
 			ACTIVE.remove(key, oldTask);
 			if (targetTask != null) {
 				targetTask.migration = null;
@@ -800,7 +853,9 @@ public final class HttpAudioClient {
 			}
 			// 旧流在 ACK 前始终没有停；此刻才断开，避免切换瞬间无声。
 			oldTask.stop();
-			PcmSink.INSTANCE.beginTransitionSilence(100);
+			// <b>不要插过渡静音窗</b>：{@code beginTransitionSilence} 是给「换台」用的
+			// 拟音间隙（旧台已经断开、新台还没来）。迁移是同一条节目换编码档位，
+			// 玩家的预期是<b>连续</b>的；插 100 ms 静音在听感上就是一声断点。
 			StreamTask ackTask = targetTask == null ? oldTask : targetTask;
 			sendAck(ackTask, migrationId, sessionId, oldTask.lastSequence);
 			MIGRATIONS.remove(key, this);

@@ -24,10 +24,18 @@ public final class ChannelSourceRegistry {
 	private static final Map<String, ChannelSource> SOURCES = new ConcurrentHashMap<>();
 	private static final Map<String, Integer> COUNTS = new ConcurrentHashMap<>();
 	private static final AtomicInteger MIGRATION_IDS = new AtomicInteger();
-	/** 迁移确认登记表；只保留 5 秒，ACK 丢失时客户端可以重发。 */
+	/**
+	 * 迁移确认登记表；只保留 5 秒，ACK 丢失时客户端可以重发。
+	 *
+	 * <p>登记里带着<b>旧订阅本身</b>（源 + 订阅者）：ACK 到达时客户端已经切到新档，
+	 * 这条旧订阅必须由服务端主动摘掉。早期只记 {@code playerId}，ACK 来了只清表项，
+	 * 旧订阅会一直挂在旧共享源上——旧码率源因此永远等不到「订阅归零」，
+	 * 转码进程与高码率推流白跑，直到玩家退订为止。
+	 */
 	private static final Map<Integer, Migration> MIGRATIONS = new ConcurrentHashMap<>();
 
-	private record Migration(UUID playerId, long expiresAt) {
+	private record Migration(UUID playerId, ChannelSource source,
+			ChannelSource.Subscriber subscriber, long expiresAt) {
 	}
 
 	private ChannelSourceRegistry() {
@@ -81,7 +89,7 @@ public final class ChannelSourceRegistry {
 					continue;
 				}
 				int migrationId = MIGRATION_IDS.incrementAndGet();
-				MIGRATIONS.put(migrationId, new Migration(sub.playerId(),
+				MIGRATIONS.put(migrationId, new Migration(sub.playerId(), high, sub,
 						System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(5)));
 				high.sendMigrate(sub, migrationId, position, position, targetKbps);
 				SmileSRadio.LOGGER.info("HTTP 音频降档迁移：{} {}k -> {}k（migrationId={}）",
@@ -106,6 +114,15 @@ public final class ChannelSourceRegistry {
 			return false;
 		}
 		MIGRATIONS.remove(migrationId);
+		// ACK = 客户端已经在新档上出声了，旧订阅此刻才真正没人要。
+		// 由服务端摘掉它（而不是等客户端断开）：旧码率共享源要靠
+		// 「订阅归零」才会关掉转码进程，客户端这条连接不主动断，
+		// 高码率源就会一直空转。
+		try {
+			migration.source().unsubscribe(migration.subscriber());
+		} catch (Throwable t) {
+			SmileSRadio.LOGGER.debug("迁移 ACK 后关闭旧订阅失败：{}", t.getMessage());
+		}
 		return true;
 	}
 
