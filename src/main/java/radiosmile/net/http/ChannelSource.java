@@ -471,6 +471,16 @@ public final class ChannelSource {
 			enqueue(type, payload, false);
 		}
 
+		/**
+		 * 服务端主动收尾。
+		 *
+		 * <p>客户端收到 END 会重新握手重连，而不是把这段静音当成链路故障回退到 S2C。
+		 * 必须在 {@link #close()} 之前调用——close 会清空帧队列。
+		 */
+		synchronized void sendEnd() {
+			enqueue(RadioFrameCodec.TYPE_END, new byte[0], false);
+		}
+
 		synchronized void sendAudio(int type, byte[] payload) {
 			enqueue(type, payload, true);
 		}

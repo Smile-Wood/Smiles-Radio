@@ -109,11 +109,55 @@ public final class HttpAudioServer {
 		}
 	}
 
-	/** 配置重载时调用：不换端口，但让已建立的共享源按新配置重建。 */
+	/**
+	 * 配置重载时调用：不换端口，但让已建立的共享源按新配置重建。
+	 *
+	 * <p>重建意味着现有订阅必须断开（新源从头开、时间轴也换了基准）。
+	 * 断开前先发 END 告诉客户端「这是服务端主动收尾」，客户端会重新握手重连；
+	 * 不发的话客户端只能从 EOF 猜，而端口重启时连 EOF 都可能被 RST 顶掉，
+	 * 那样它就按链路故障处理、直接回退 S2C 再也不回来了。
+	 */
 	public static void invalidateSources() {
+		signalEndToAll();
 		ChannelSourceRegistry.closeAll();
 		for (ChannelSourceRegistry.TrackedSubscriber sub : LIVE.values()) {
 			sub.close();
+		}
+	}
+
+	/**
+	 * 只让某一个频道的共享源重建（{@code /radio reload <频道>}）。
+	 *
+	 * <p>共享源关掉时它下面的订阅者会一起关闭，HTTP 输出循环随之退出，
+	 * {@link #LIVE} 与活跃会话计数在处理线程的 finally 里自行清理。
+	 */
+	public static void invalidateStation(String stationId) {
+		if (stationId == null) {
+			return;
+		}
+		ChannelSourceRegistry.closeStation(stationId);
+	}
+
+	/**
+	 * 给所有活着的 HTTP 流发一条 END，并短暂等待它写出去。
+	 *
+	 * <p>{@code Subscriber#close()} 会清空帧队列，所以 END 必须赶在关闭之前落地。
+	 * 重载是低频操作，这几十毫秒的主线程停顿换的是「重载之后还有声音」。
+	 */
+	private static void signalEndToAll() {
+		if (LIVE.isEmpty()) {
+			return;
+		}
+		for (ChannelSourceRegistry.TrackedSubscriber sub : LIVE.values()) {
+			try {
+				sub.delegate().sendEnd();
+			} catch (Throwable ignored) {
+			}
+		}
+		try {
+			Thread.sleep(80L);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
 		}
 	}
 
@@ -123,6 +167,8 @@ public final class HttpAudioServer {
 		boundPort = 0;
 		HttpAudioRuntime.setEnabled(false);
 		HttpAudioRuntime.setPort(0);
+		// 换端口/关闭服务前同样先道个别：客户端会拿着新配置重连，而不是回退。
+		signalEndToAll();
 		for (ChannelSourceRegistry.TrackedSubscriber sub : LIVE.values()) {
 			sub.close();
 		}

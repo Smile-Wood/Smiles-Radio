@@ -258,7 +258,26 @@ public final class HttpAudioClient {
 		}
 	}
 
+	/** 服务端主动结束这条流（重载配置、换源、重启）时的标记，与链路故障区分开。 */
+	private static final class ServerEnded extends IOException {
+		ServerEnded() {
+			super("服务端结束流");
+		}
+	}
+
 	private static final class StreamTask {
+		/** 服务端主动结束后的重连次数：每轮最多静音约 3 秒，累计不到 10 秒。 */
+		private static final int MAX_END_RECONNECTS = 5;
+		/**
+		 * 链路错误的重连次数。
+		 *
+		 * <p>不能是 1：服务端重载改了 {@code http_audio} 端口时，新端口要靠一次
+		 * S2C 频道列表重发才能到客户端，只给一次重连根本等不到它。
+		 */
+		private static final int MAX_ERROR_RECONNECTS = 4;
+		/** 连接维持超过这个时长就算「稳定过」，重连计数归零，避免长跑后被历史失败拖累。 */
+		private static final long STABLE_MS = 10_000L;
+
 		private final BlockPos pos;
 		private final String stationId;
 		/** >0 时不再测速，直接按迁移目标码率建流。 */
@@ -266,6 +285,10 @@ public final class HttpAudioClient {
 		private volatile Migration migration;
 		private volatile byte[] code;
 		private volatile byte[] generation;
+		/** 首次连接选定的档位；重连沿用，不重复测速。 */
+		private volatile String chosenBitrate;
+		/** 连续重连次数，收到数据并稳定一段时间后归零。 */
+		private int reconnects;
 		/** 测速成功时允许服务端降到最低档；测速失败则视为明确要求当前档。 */
 		private volatile int flexibleKbps;
 		private volatile boolean probeSucceeded;
@@ -301,21 +324,108 @@ public final class HttpAudioClient {
 		}
 
 		private void run() {
-			try {
-				JsonObject handshake = handshake();
-				if (handshake == null) {
-					throw new IOException("握手失败");
+			while (!stopped) {
+				long attemptStart = System.currentTimeMillis();
+				try {
+					openAndStream();
+					// 响应体正常收尾 = 这条流是服务端主动关掉的（重载配置、换源、重启），
+					// 不是链路故障。必须重连：早期版本直接结束线程，结果是
+					// /reload 之后 HTTP 通道彻底没声音，S2C 也没恢复——因为服务端那边
+					// 仍然以为这位听众在用 HTTP，一条音频都不推。
+					if (stopped) {
+						return;
+					}
+					if (System.currentTimeMillis() - attemptStart > STABLE_MS) {
+						reconnects = 0;
+					}
+					if (!scheduleReconnect(MAX_END_RECONNECTS, "服务端结束流")) {
+						SmileSRadio.LOGGER.info("HTTP 音频服务端连续结束，回退 S2C：{} @{}", stationId, pos);
+						fallbackToS2C(this);
+						return;
+					}
+				} catch (ServerEnded ended) {
+					if (stopped) {
+						return;
+					}
+					if (System.currentTimeMillis() - attemptStart > STABLE_MS) {
+						reconnects = 0;
+					}
+					if (!scheduleReconnect(MAX_END_RECONNECTS, "服务端发送 END")) {
+						SmileSRadio.LOGGER.info("HTTP 音频服务端连续结束，回退 S2C：{} @{}", stationId, pos);
+						fallbackToS2C(this);
+						return;
+					}
+				} catch (IOException e) {
+					if (stopped) {
+						return;
+					}
+					if (System.currentTimeMillis() - attemptStart > STABLE_MS) {
+						reconnects = 0;
+					}
+					if (!scheduleReconnect(MAX_ERROR_RECONNECTS, e.getMessage())) {
+						SmileSRadio.LOGGER.info("HTTP 音频失败，回退 S2C：{} @{}（{}）",
+								stationId, pos, e.getMessage());
+						fallbackToS2C(this);
+						return;
+					}
+				} catch (Throwable t) {
+					if (stopped) {
+						return;
+					}
+					SmileSRadio.LOGGER.warn("HTTP 音频异常，回退 S2C：{} @{}", stationId, pos, t);
+					fallbackToS2C(this);
+					return;
 				}
-				String codeHex = handshake.get("code").getAsString();
-				String generationHex = handshake.get("key_generation").getAsString();
-				byte[] handshakeCode = HttpKeys.parseHex16(codeHex);
-				byte[] handshakeGeneration = HttpKeys.parseHex16(generationHex);
-				if (handshakeCode == null || handshakeGeneration == null) {
-					throw new IOException("握手响应格式错误");
+			}
+		}
+
+		/**
+		 * 退避后继续重连；返回 {@code false} 表示已到上限，调用方应当回退 S2C。
+		 *
+		 * <p>每次重连都重新握手：服务端重载后旧代际可能已被撤销，
+		 * 拿着旧订阅密钥去连只会 403。第二次起再要一份频道列表，
+		 * 把可能变过的端口与握手密钥刷新掉（改端口时配置重发是唯一的信息来源）。
+		 */
+		private boolean scheduleReconnect(int max, String reason) {
+			if (stopped || reconnects >= max) {
+				return false;
+			}
+			reconnects++;
+			if (reconnects >= 2) {
+				Minecraft.getInstance().execute(ClientRadioNetwork::requestStations);
+			}
+			long delay = Math.min(3000L, 300L << Math.min(3, reconnects - 1));
+			SmileSRadio.LOGGER.info("HTTP 音频重连 {}/{}（{}）：{} @{}",
+					reconnects, max, reason == null ? "流中断" : reason, stationId, pos);
+			long deadline = System.currentTimeMillis() + delay;
+			while (!stopped && System.currentTimeMillis() < deadline) {
+				try {
+					Thread.sleep(20L);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					return false;
 				}
-				this.code = handshakeCode;
-				this.generation = handshakeGeneration;
-				String bitrate;
+			}
+			return !stopped;
+		}
+
+		private void openAndStream() throws IOException {
+			JsonObject handshake = handshake();
+			if (handshake == null) {
+				throw new IOException("握手失败");
+			}
+			String codeHex = handshake.get("code").getAsString();
+			String generationHex = handshake.get("key_generation").getAsString();
+			byte[] handshakeCode = HttpKeys.parseHex16(codeHex);
+			byte[] handshakeGeneration = HttpKeys.parseHex16(generationHex);
+			if (handshakeCode == null || handshakeGeneration == null) {
+				throw new IOException("握手响应格式错误");
+			}
+			this.code = handshakeCode;
+			this.generation = handshakeGeneration;
+			// 档位已经定过就直接沿用：重连再测速一次等于白白多静音一秒。
+			String bitrate = chosenBitrate;
+			if (bitrate == null) {
 				if (forcedBitrate > 0) {
 					bitrate = bitrateText(forcedBitrate);
 				} else {
@@ -325,18 +435,9 @@ public final class HttpAudioClient {
 								.filter(v -> v > 0).min().orElse(0);
 					}
 				}
-				stream(handshakeCode, handshakeGeneration, bitrate);
-			} catch (IOException e) {
-				if (!stopped) {
-					SmileSRadio.LOGGER.info("HTTP 音频失败，回退 S2C：{} @{}", stationId, pos, e.getMessage());
-					fallbackToS2C(this);
-				}
-			} catch (Throwable t) {
-				if (!stopped) {
-					SmileSRadio.LOGGER.warn("HTTP 音频异常，回退 S2C：{} @{}", stationId, pos, t);
-					fallbackToS2C(this);
-				}
+				chosenBitrate = bitrate;
 			}
+			stream(handshakeCode, handshakeGeneration, bitrate);
 		}
 
 		private JsonObject handshake() throws IOException {
@@ -473,6 +574,11 @@ public final class HttpAudioClient {
 			}
 			if (status != 200) {
 				connection.disconnect();
+				if (status == 409) {
+					// 服务端不认这个档位了（重载改过 bitrates / default_bitrate）：
+					// 丢掉已选档位，下次重连重新测速。
+					chosenBitrate = null;
+				}
 				throw new IOException("音频响应 " + status);
 			}
 			String sessionHeader = connection.getHeaderField("X-Radio-Session");
@@ -499,7 +605,8 @@ public final class HttpAudioClient {
 			}
 		}
 
-		private void handle(RadioFrameCodec.Frame frame, String[] session, String bitrate) {
+		private void handle(RadioFrameCodec.Frame frame, String[] session, String bitrate)
+				throws IOException {
 			lastSequence = frame.sequence();
 			byte[] payload = frame.payload();
 			switch (frame.type()) {
@@ -555,7 +662,7 @@ public final class HttpAudioClient {
 						}
 					}
 				}
-				case RadioFrameCodec.TYPE_END -> throw new IllegalStateException("服务端结束流");
+				case RadioFrameCodec.TYPE_END -> throw new ServerEnded();
 				default -> SmileSRadio.LOGGER.debug("忽略未知 HTTP 音频帧：{}", frame.type());
 			}
 		}

@@ -122,6 +122,10 @@ public final class RadioCommand {
 			return 0;
 		}
 		int listeners = radiosmile.net.AudioStreamManager.rebuildStation(station.id());
+		// 只重建 S2C 那边的订阅不够：走 HTTP 的听众拿到的是共享源里那条 ffmpeg 管道，
+		// 不关掉的话它还会按旧时间轴继续推，这个台的重载等于没生效。
+		// 关掉后客户端读到 EOF 会自己重连，拿到的就是按新配置建的源。
+		radiosmile.net.http.HttpAudioServer.invalidateStation(station.id());
 		source.sendSuccess(() -> Component.translatable(
 				"command.radio-smile.reloaded_station", station.id(), listeners), true);
 		return Math.max(1, listeners);

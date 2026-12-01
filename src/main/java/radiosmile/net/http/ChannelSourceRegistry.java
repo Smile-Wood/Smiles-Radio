@@ -124,6 +124,24 @@ public final class ChannelSourceRegistry {
 	}
 
 	/**
+	 * 只释放某个频道的共享源（{@code /radio reload <频道>} 用）。
+	 *
+	 * <p>共享源一关，它下面的订阅者全部断开、HTTP 输出循环退出；
+	 * 客户端的流读取线程读到 EOF 后会自己重新握手重连，拿到的就是按新配置建的源。
+	 */
+	public static void closeStation(String stationId) {
+		String prefix = stationId + "\0";
+		for (Map.Entry<String, ChannelSource> entry : new ArrayList<>(SOURCES.entrySet())) {
+			if (!entry.getKey().startsWith(prefix)) {
+				continue;
+			}
+			SOURCES.remove(entry.getKey());
+			COUNTS.remove(entry.getKey());
+			entry.getValue().close();
+		}
+	}
+
+	/**
 	 * 选共享组锚点：优先命中已有组；否则按默认档位做 1.35 分组，
 	 * 取该组最低档作为锚点。
 	 */
