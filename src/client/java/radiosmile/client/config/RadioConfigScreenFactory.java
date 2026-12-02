@@ -46,13 +46,6 @@ public final class RadioConfigScreenFactory {
 				defaults.enableStreaming,
 				value -> config.enableStreaming = value);
 
-		stream.toggle("useHttpAudio",
-				Ui.tr("config.radio-smile.useHttpAudio"),
-				Ui.tr("config.radio-smile.useHttpAudio.tip"),
-				config.useHttpAudio,
-				defaults.useHttpAudio,
-				value -> config.useHttpAudio = value);
-
 		stream.number("maxBandwidthKbps",
 				Ui.tr("config.radio-smile.maxBandwidth"),
 				Ui.tr("config.radio-smile.maxBandwidth.tip"),
@@ -74,15 +67,27 @@ public final class RadioConfigScreenFactory {
 				defaults.bufferMillis,
 				value -> config.bufferMillis = value);
 
-		// ---- 调试 ----
-		ConfigSpec.Page debug = spec.page(Ui.tr("config.radio-smile.tab.debug"));
-		debug.toggle("showNetworkStats",
-				Ui.tr("config.radio-smile.showStats"),
-				Ui.tr("config.radio-smile.showStats.tip"),
-				config.showNetworkStats,
-				defaults.showNetworkStats,
-				value -> config.showNetworkStats = value);
-		debug.text(Ui.tr("config.radio-smile.hint.bandwidth"));
+		// ---- Beta ----
+		// 实验性/非常规路径集中放这里：默认全关，出问题只要「关掉这一页」。
+		ConfigSpec.Page beta = spec.page(Ui.tr("config.radio-smile.tab.beta"));
+
+		beta.toggle("useHttpAudio",
+				Ui.tr("config.radio-smile.useHttpAudio"),
+				Ui.tr("config.radio-smile.useHttpAudio.tip"),
+				config.useHttpAudio,
+				defaults.useHttpAudio,
+				value -> config.useHttpAudio = value);
+
+		beta.toggle("fastIcon",
+				Ui.tr("config.radio-smile.fastIcon"),
+				Ui.tr("config.radio-smile.fastIcon.tip"),
+				config.fastIcon,
+				defaults.fastIcon,
+				value -> {
+					config.fastIcon = value;
+					// 从「直接请求整张」切到渐进式（或反过来）时不必作废已上屏的档位：
+					// 下次渲染会按新策略补齐剩余档位。
+				});
 
 		SmileSRadio.LOGGER.debug("配置界面已构建");
 		return Ui.config(parent, spec);

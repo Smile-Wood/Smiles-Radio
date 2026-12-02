@@ -12,7 +12,7 @@
 
 	"config.radio-smile.title": "收音机设置",
 	"config.radio-smile.tab.stream": "音频流",
-	"config.radio-smile.tab.debug": "调试",
+	"config.radio-smile.tab.beta": "Beta",
 
 	"config.radio-smile.enableStreaming": "接收音频流",
 	"config.radio-smile.enableStreaming.tip": "关闭后收音机不会出声，仅保留界面操作",
@@ -29,10 +29,8 @@
 	"config.radio-smile.buffer": "缓冲时长",
 	"config.radio-smile.buffer.tip": "音频缓冲区目标时长。调大更抗网络抖动，但延迟更高",
 
-	"config.radio-smile.showStats": "显示网络状态",
-	"config.radio-smile.showStats.tip": "在收音机界面显示分块大小、缓冲量等调试信息",
-
-	"config.radio-smile.hint.bandwidth": "提示：带宽上限是期望值，实际分块会随网络状况自动调整；块大小不会超过上面的「单块上限」。",
+	"config.radio-smile.fastIcon": "快速图标（BETA）",
+	"config.radio-smile.fastIcon.tip": "使用 beta 版技术获取更加快速的图标",
 
 	"command.radio-smile.reloaded": "电台配置已重新加载：%s 个频道，播放进度已重置（计时基准 %s）",
 	"command.radio-smile.status": "当前 %s 个频道，计时基准 %s",

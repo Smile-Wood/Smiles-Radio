@@ -45,8 +45,13 @@ public final class RadioClientConfig {
 	/** 使用服务端 HTTP 高质量音频通道（BETA）；关闭时与现有 S2C 行为完全一致。 */
 	public boolean useHttpAudio = false;
 
-	/** 在界面上显示网络状态（分块大小、缓冲量等调试信息）。 */
-	public boolean showNetworkStats = false;
+	/**
+	 * 渐进式图标（BETA）：先取目标尺寸 1/16 的像素立刻上屏，再逐级补齐到全尺寸。
+	 *
+	 * <p>默认关闭——BETA 项一律 opt-in。关闭时直接请求当前界面需要的档位：
+	 * 一次请求、一次上屏，代价是网络慢的时候要空着等整张图到齐。
+	 */
+	public boolean fastIcon = false;
 
 	/** 音频缓冲区目标时长（毫秒）。越大越抗抖动，但延迟越高。 */
 	public int bufferMillis = 1000;

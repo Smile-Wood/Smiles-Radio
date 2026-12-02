@@ -12,7 +12,7 @@
 
 	"config.radio-smile.title": "Radio Settings",
 	"config.radio-smile.tab.stream": "Audio Stream",
-	"config.radio-smile.tab.debug": "Debug",
+	"config.radio-smile.tab.beta": "Beta",
 
 	"config.radio-smile.enableStreaming": "Receive audio stream",
 	"config.radio-smile.enableStreaming.tip": "When off, radios stay silent but the UI still works",
@@ -29,11 +29,8 @@
 	"config.radio-smile.buffer": "Buffer (ms)",
 	"config.radio-smile.buffer.tip": "Target audio buffer duration. Larger tolerates more jitter but adds delay",
 
-	"config.radio-smile.showStats": "Show network stats",
-	"config.radio-smile.showStats.tip": "Display chunk sizes and buffer levels in the radio screen",
-
-	"config.radio-smile.hint.bandwidth": "Note: the bandwidth limit is a target; chunk sizes adapt to network conditions and never exceed Max chunk size."
-,
+	"config.radio-smile.fastIcon": "Fast icons (BETA)",
+	"config.radio-smile.fastIcon.tip": "Uses a beta technique to fetch icons faster",
 
 	"command.radio-smile.reloaded": "Radio config reloaded: %s station(s), playback progress reset (epoch %s)",
 	"command.radio-smile.status": "Current: %s station(s), epoch %s",

@@ -13,6 +13,7 @@ import javax.imageio.ImageIO;
 import net.minecraft.client.Minecraft;
 
 import radiosmile.client.audio.HttpAudioClient;
+import radiosmile.client.config.RadioClientConfig;
 import radiosmile.radio.IconLibrary;
 
 /**
@@ -27,11 +28,18 @@ import radiosmile.radio.IconLibrary;
  * </ul>
  * 两条路都只回<b>请求的那一档</b>，客户端不猜服务端会给什么。
  *
+ * <h2>渐进式（{@code fastIcon}，BETA，默认关）</h2>
+ * 一次要 64px 的图，肉眼要等整张到齐才看得到东西。开启后改成爬楼梯：
+ * 先要 1/16 的像素（边长 1/4，{@code 64 -> 16}）立刻上屏，再要 1/4
+ * （{@code 32}），最后要满档。每一档到达都重新注册纹理，绘制侧因为
+ * 一直按「纹理实际尺寸」传参，会自动把新图缩放铺满同一个 16×16 方框——
+ * 观感就是同一张图先糊后清，而不是先空一块再突然出现。
+ *
  * <h2>为什么用「已显示档位」驱动，而不是给每个请求配回调</h2>
  * 请求与响应的对应关系在这里很难保持：HTTP 有同步返回值，S2C 没有；
  * 玩家中途改 GUI 缩放会让目标档变化；切换频道还会让旧响应晚到。
  * 这里只维护一个「这个频道已经显示到第几档」（{@link #SHOWN}），
- * 每帧渲染时算「还差哪一档」并请求。响应晚到或错位最多让某一次
+ * 每帧渲染时算「下一个该爬的档位」并请求。响应晚到或错位最多让某一次
  * 判断偏旧，下一帧就会自己纠正——不需要取消、不需要令牌、不会卡死。
  *
  * <h2>为什么按「可见行」懒加载</h2>
@@ -45,7 +53,7 @@ public final class ClientIconLoader {
 	 *
 	 * <p>存「档位」而不只是一个占位集合：响应回来时靠它知道
 	 * 「刚才那一次要的是多少像素」，从而正确推进 {@link #SHOWN}。
-	 * 每个频道同一时刻最多一个请求在飞，所以不会打架。
+	 * 每个频道同一时刻最多一个请求在飞（阶梯是串行的），所以不会打架。
 	 */
 	private static final java.util.Map<String, Integer> IN_FLIGHT = new ConcurrentHashMap<>();
 
@@ -103,8 +111,8 @@ public final class ClientIconLoader {
 	/**
 	 * 按需拉取某个频道的图标（幂等，可从渲染循环每帧调用）。
 	 *
-	 * <p>已经有足够大的图就直接返回；否则请求目标档位。
-	 * 目标档位随 GUI 缩放变化，每次进来都重新算，不需要额外通知。
+	 * <p>已经有足够大的图就直接返回；否则发起<b>下一个该爬的档位</b>。
+	 * 目标档位随 GUI 缩放与配置变化，每次进来都重新算，不需要额外通知。
 	 */
 	public static void request(String stationId) {
 		if (stationId == null || stationId.isBlank() || MISSING.contains(stationId)) {
@@ -116,11 +124,12 @@ public final class ClientIconLoader {
 			return;
 		}
 		if (IN_FLIGHT.containsKey(stationId)) {
-			// 上一次请求还在路上：等它回来再说，否则同时开一堆连接抢带宽
+			// 上一档还在路上：等它回来再爬下一档，否则同时开一堆连接抢带宽
 			return;
 		}
 
-		int px = target;
+		// BETA 关闭时一步到位；开启时先要 1/16 像素数（边长 1/4）再逐级补齐
+		int px = RadioClientConfig.get().fastIcon ? nextStep(shown, target) : target;
 		IN_FLIGHT.put(stationId, px);
 
 		String base = HttpAudioClient.iconBase();
@@ -187,7 +196,7 @@ public final class ClientIconLoader {
 	}
 
 	// ------------------------------------------------------------------
-	// 档位
+	// 阶梯
 	// ------------------------------------------------------------------
 
 	/**
@@ -206,6 +215,53 @@ public final class ClientIconLoader {
 		return IconLibrary.SIZES[IconLibrary.SIZES.length - 1];
 	}
 
+	/**
+	 * 首档的像素上限：32px。
+	 *
+	 * <p>32×32 PNG 只有几百字节，随便哪档目标的「第一眼」都该快到几乎无感；
+	 * 再往上（64）就已经进入用户能明显等到的量级了。所有阶梯的首档都压在这条线以下。
+	 */
+	private static final int FIRST_STAGE_PX = 32;
+
+	/**
+	 * 渐进阶梯：按<b>面积</b>分档，因为要等的时间与字节数成正比。
+	 *
+	 * <p>起点是目标面积的 1/16（边长 1/4），边长逐级翻倍直到目标：
+	 * {@code 64 -> [16, 32, 64]}、{@code 128 -> [32, 64, 128]}。
+	 *
+	 * <p>但起点一律压到 {@link #FIRST_STAGE_PX} 以下——目标是 256 时 1/16 的
+	 * 面积已经是 64px，第一眼要等太久，索性从 32px（面积 1/64）起：
+	 * {@code 256 -> [32, 64, 128, 256]}。
+	 *
+	 * @return 升序、无重复的档位数组，最后一项恒等于 {@code target}
+	 */
+	private static int[] ladder(int target) {
+		int[] out = new int[5];
+		int n = 0;
+		int px = snapUp(Math.min(target / 4, FIRST_STAGE_PX));
+		out[n++] = px;
+		while (px * 2 < target) {
+			px *= 2;
+			if (px > out[n - 1]) {
+				out[n++] = px;
+			}
+		}
+		if (target > out[n - 1]) {
+			out[n++] = target;
+		}
+		return java.util.Arrays.copyOf(out, n);
+	}
+
+	/** 阶梯里第一个比 {@code already} 大的档位；没有更细的就直接给终档。 */
+	private static int nextStep(int already, int target) {
+		for (int px : ladder(target)) {
+			if (px > already) {
+				return px;
+			}
+		}
+		return target;
+	}
+
 	// ------------------------------------------------------------------
 	// 状态回调
 	// ------------------------------------------------------------------
@@ -213,6 +269,8 @@ public final class ClientIconLoader {
 	/**
 	 * 收到图标后调用：放开该频道的重试占位，并把「已显示档位」推进到
 	 * 本次请求的那一档。
+	 *
+	 * <p>不推进到目标档——中间档只证明中间档到了，还差最后一步。
 	 */
 	public static void onIconReceived(String stationId) {
 		if (stationId == null) {
