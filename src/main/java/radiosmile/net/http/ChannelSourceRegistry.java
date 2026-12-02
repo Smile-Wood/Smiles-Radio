@@ -47,7 +47,7 @@ public final class ChannelSourceRegistry {
 	 * <p>S2C 订阅者由 {@code AudioStreamManager} 逐个发包；走 HTTP 的听众
 	 * 挂在 {@link #SOURCES} 的各共享源上，服务端没有第二条实时通道可达他们，
 	 * 所以把事件按玩家落进 {@link HttpAudioServer} 的待取队列，
-	 * 客户端轮询 {@code GET /events} 领走、播换碟音。
+	 * 客户端轮询 {@code GET /events} 领走、起调台噪掩盖。
 	 *
 	 * <p>匹配规则与 S2C 侧一致（{@code AudioStreamManager#isSameDownloadedTrack}）：
 	 * 只有「共享源此刻正在播的文件就是被中止的那首」的频道才算命中。

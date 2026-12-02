@@ -19,7 +19,6 @@
 	"config.radio-smile.buffer": "缓冲时长",
 	"config.radio-smile.fastIcon": "快速图标（BETA）",
 	"config.radio-smile.fastIcon.tip": "使用 beta 版技术以加快图标的加载，可能导致更多的磁盘 IO 和流量消耗",
-	"config.radio-smile.discChange": "换碟音",
 	"command.radio-smile.reloaded": "电台配置已重新加载：%s 个频道，播放进度已重置（计时基准 %s）",
 	"command.radio-smile.reloading": "正在后台扫描配置变化（hash 对比 + 网络校验预热）…",
 	"command.radio-smile.reloaded_unchanged": "配置无变化，播放进度已重置（%s 个频道，计时基准 %s）",

@@ -44,7 +44,7 @@ public final class HttpAudioClient {
 	 *
 	 * <p>S2C 通道有实时的 {@code S2C_TRACK_ABORT} 包；HTTP 通道的音频是连续字节流，
 	 * 服务端无法往里插事件，只能客户端低频轮询 {@code GET /events} 领走——
-	 * 每条流一个 3 秒周期的轻量 GET（几十字节 JSON），命中自己频道就播换碟音。
+	 * 每条流一个 3 秒周期的轻量 GET（几十字节 JSON），命中自己频道就起调台噪掩盖。
 	 */
 	private static final java.util.concurrent.ScheduledExecutorService EVENT_POLLER =
 			java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
@@ -632,9 +632,9 @@ public final class HttpAudioClient {
 		/**
 		 * 领一次「曲目下载中止」事件（低21 的 HTTP 适配）。
 		 *
-		 * <p>命中本任务的频道就播一声合成的换碟音——与 S2C 通道收到
+		 * <p>命中本任务的频道就在对应收音机方位起一段调台噪——与 S2C 通道收到
 		 * {@code S2C_TRACK_ABORT} 的行为保持一致。轮询本身失败完全静默：
-		 * 这只是提示音的数据源，绝不能反过来影响音频流。
+		 * 这只是掩盖音的数据源，绝不能反过来影响音频流。
 		 */
 		private void pollAbortEvents() {
 			if (stopped || !canUse() || handshakeKey == null) {
@@ -661,9 +661,9 @@ public final class HttpAudioClient {
 							continue;
 						}
 						if (this.stationId.equals(item.get("station").getAsString())) {
-							SmileSRadio.LOGGER.info("{} 的曲目下载中断，播放已跳下一首（换碟音已提示）",
-									this.stationId);
-							PcmSink.INSTANCE.playDiscChange(this.pos);
+						SmileSRadio.LOGGER.info("{} 的曲目下载中断，播放已跳下一首（调台噪已掩盖）",
+								this.stationId);
+						PcmSink.INSTANCE.playTuningNoise(this.pos);
 							break;
 						}
 					}

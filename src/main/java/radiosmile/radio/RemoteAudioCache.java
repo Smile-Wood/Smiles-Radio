@@ -121,7 +121,7 @@ public final class RemoteAudioCache {
 	 * <p>下载失败且已经发布过（正在渐进式播放的那一首），旧的处置是把文件删掉；
 	 * 现在改成保留有效部分、通知播放端跳下一首。监听者（{@code AudioStreamManager}）
 	 * 收到文件路径后，找出正在播这一首的订阅者下发 {@code S2C_TRACK_ABORT}，
-	 * 客户端据此播一声合成换碟音。
+	 * 客户端据此起一段调台噪掩盖跳曲突变。
 	 */
 	private static final java.util.concurrent.CopyOnWriteArrayList<java.util.function.Consumer<Path>>
 			ABORT_LISTENERS = new java.util.concurrent.CopyOnWriteArrayList<>();

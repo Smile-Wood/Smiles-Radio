@@ -241,16 +241,16 @@ public final class ClientRadioNetwork {
 				});
 
 		// 曲目下载中断（低21）：服务端播放进程已释放文件并跳到下一首。
-		// 客户端在对应收音机的方位播一声合成的「换碟音」——提示这次是非预期跳曲。
+		// 客户端在对应收音机的方位起一段调台噪——盖住跳曲瞬间的音频突变。
 		ClientPlayNetworking.registerGlobalReceiver(RadioNetworking.S2C_TRACK_ABORT,
 				(Minecraft client, ClientPacketListener handler, FriendlyByteBuf buf, PacketSender sender) -> {
 					net.minecraft.core.BlockPos pos = buf.readBlockPos();
 					String stationId = buf.readUtf();
 					client.execute(() -> {
-						radiosmile.client.audio.PcmSink.INSTANCE.playDiscChange(
+						radiosmile.client.audio.PcmSink.INSTANCE.playTuningNoise(
 								pos == null || pos.equals(net.minecraft.core.BlockPos.ZERO) ? null : pos);
 						radiosmile.SmileSRadio.LOGGER.info(
-								"{} 的曲目下载中断，播放已跳到下一首（换碟音已提示）", stationId);
+								"{} 的曲目下载中断，播放已跳到下一首（调台噪已掩盖）", stationId);
 					});
 				});
 

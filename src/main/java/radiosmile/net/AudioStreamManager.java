@@ -41,7 +41,7 @@ public final class AudioStreamManager {
 	 *
 	 * <p>一首正在渐进式播放的网络音频下载失败时，{@code RemoteAudioCache}
 	 * 会保留有效字节并通知到这里。找出<b>正在播这个文件</b>的订阅者，
-	 * 给对应玩家发 {@code S2C_TRACK_ABORT}——客户端据此播一声换碟音，
+	 * 给对应玩家发 {@code S2C_TRACK_ABORT}——客户端据此起调台噪掩盖，
 	 * 告诉玩家「刚才那首没放完，跳碟了」。
 	 */
 	static {
@@ -68,7 +68,7 @@ public final class AudioStreamManager {
 			sendTrackAbort(sub.player(), sub.pos(), sub.station().id());
 		}
 		// HTTP 听众没有 S2C 通道可推：把事件按玩家落进 HttpAudioServer 的待取队列，
-		// 客户端轮询 GET /events 领走后播换碟音（低21 的 HTTP 适配）。
+		// 客户端轮询 GET /events 领走后起调台噪掩盖（低21 的 HTTP 适配）。
 		radiosmile.net.http.ChannelSourceRegistry.notifyTrackAborted(target);
 	}
 
