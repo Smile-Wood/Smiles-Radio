@@ -18,6 +18,7 @@
 	"config.radio-smile.maxChunk": "单块上限",
 	"config.radio-smile.buffer": "缓冲时长",
 	"config.radio-smile.fastIcon": "快速图标（BETA）",
+	"config.radio-smile.fastIcon.tip": "使用 beta 版技术以加快图标的加载，可能导致更多的磁盘 IO 和流量消耗",
 	"command.radio-smile.reloaded": "电台配置已重新加载：%s 个频道，播放进度已重置（计时基准 %s）",
 	"command.radio-smile.status": "当前 %s 个频道，计时基准 %s",
 	"command.radio-smile.status.http_on": "HTTP 高质量音频服务：已启用，端口 %s",

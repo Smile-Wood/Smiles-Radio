@@ -18,6 +18,7 @@
 	"config.radio-smile.maxChunk": "Max chunk (bytes)",
 	"config.radio-smile.buffer": "Buffer (ms)",
 	"config.radio-smile.fastIcon": "Fast icons (BETA)",
+	"config.radio-smile.fastIcon.tip": "Uses BETA tech to make icons appear sooner; may cause extra disk I/O and traffic",
 	"command.radio-smile.reloaded": "Radio config reloaded: %s station(s), playback progress reset (epoch %s)",
 	"command.radio-smile.status": "Current: %s station(s), epoch %s",
 	"command.radio-smile.status.http_on": "HTTP high-quality audio service: enabled, port %s",

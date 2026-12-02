@@ -80,7 +80,7 @@ public final class RadioConfigScreenFactory {
 
 		beta.toggle("fastIcon",
 				Ui.tr("config.radio-smile.fastIcon"),
-				"",
+				Ui.tr("config.radio-smile.fastIcon.tip"),
 				config.fastIcon,
 				defaults.fastIcon,
 				value -> config.fastIcon = value);
