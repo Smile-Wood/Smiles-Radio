@@ -123,7 +123,13 @@ public final class ClientRadioData {
 					new com.mojang.blaze3d.platform.NativeImage(width, height, false);
 			for (int y = 0; y < height; y++) {
 				for (int x = 0; x < width; x++) {
-					nativeImage.setPixelRGBA(x, y, picked.getRGB(x, y));
+					// ImageIO 给的是 ARGB，NativeImage 的像素是 <b>ABGR</b>（小端 RGBA）。
+					// 直接塞过去等于把红蓝对调：紫色图标会发青、暖色图标会发蓝。
+					// 绿色通道不受影响，所以「绿底黑字」的图标看起来是正常的，
+					// 只有品红/紫/橙这类颜色会明显不对。
+					int argb = picked.getRGB(x, y);
+					int abgr = (argb & 0xFF00FF00) | ((argb & 0xFF) << 16) | ((argb >>> 16) & 0xFF);
+					nativeImage.setPixelRGBA(x, y, abgr);
 				}
 			}
 
