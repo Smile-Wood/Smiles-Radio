@@ -25,6 +25,15 @@ public final class ClientRadioData {
 	private static final Map<String, ResourceLocation> ICONS = new HashMap<>();
 	/** 已注册图标的实际像素尺寸：绘制时要按它传纹理宽高（图可能不是正方形）。 */
 	private static final Map<String, IconSize> ICON_SIZES = new HashMap<>();
+	/**
+	 * 纹理对象本身。
+	 *
+	 * <p>同一个频道换档（GUI 缩放变大、渐进式加载爬一档）会往<b>同一个</b>
+	 * {@link ResourceLocation} 上重复 register；1.20.1 的 TextureManager 只是把
+	 * map 里的旧值覆盖掉，不会关掉旧纹理，于是每换一档就漏一张图的显存。
+	 * 这里自己留一份引用，替换时主动 close。
+	 */
+	private static final Map<String, net.minecraft.client.renderer.texture.DynamicTexture> ICON_TEXTURES = new HashMap<>();
 
 	/** 图标纹理尺寸（像素）。 */
 	public record IconSize(int width, int height) {
@@ -119,6 +128,20 @@ public final class ClientRadioData {
 			}
 			int width = picked.getWidth();
 			int height = picked.getHeight();
+
+			// <b>只升不降</b>：GUI 缩放刚变大时，上一档（更小更糊）的请求可能还在路上，
+			// 回来得比新目标早，把它贴上去就是「先糊一下再清楚」。除非图标内容本身
+			// 换了（invalidate 会打强制替换标记），否则小于当前显示的档一律不用，
+			// 旧图继续拉伸显示，等更大的档到达再换。
+			boolean forced = ClientIconLoader.consumeForcedReplace(stationId);
+			IconSize displayed = ICON_SIZES.get(stationId);
+			if (!forced && displayed != null
+					&& (long) width * height < (long) displayed.width() * displayed.height()) {
+				// 仍要回调：放开 in-flight 占位并推进「已显示档位」，否则阶梯停在这一档。
+				ClientIconLoader.onIconReceived(stationId);
+				return;
+			}
+
 			com.mojang.blaze3d.platform.NativeImage nativeImage =
 					new com.mojang.blaze3d.platform.NativeImage(width, height, false);
 			for (int y = 0; y < height; y++) {
@@ -142,6 +165,12 @@ public final class ClientRadioData {
 			// 反而会在反复注册时留下额外显存。
 			dynamic.setFilter(true, false);
 			Minecraft.getInstance().getTextureManager().register(id, dynamic);
+			// 同一 id 重复注册：管理器只覆盖 map 值，旧纹理不会被关掉，这里自己收尾。
+			net.minecraft.client.renderer.texture.DynamicTexture previous =
+					ICON_TEXTURES.put(stationId, dynamic);
+			if (previous != null && previous != dynamic) {
+				previous.close();
+			}
 			ICONS.put(stationId, id);
 			ICON_SIZES.put(stationId, new IconSize(width, height));
 			ClientIconLoader.onIconReceived(stationId);
@@ -169,6 +198,10 @@ public final class ClientRadioData {
 		loaded = false;
 		ICONS.clear();
 		ICON_SIZES.clear();
+		for (net.minecraft.client.renderer.texture.DynamicTexture texture : ICON_TEXTURES.values()) {
+			texture.close();
+		}
+		ICON_TEXTURES.clear();
 		ClientIconLoader.resetAll();
 	}
 }

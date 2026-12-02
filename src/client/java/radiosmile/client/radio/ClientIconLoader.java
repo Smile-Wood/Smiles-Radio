@@ -46,6 +46,17 @@ import radiosmile.radio.IconLibrary;
  * 一屏十几行、频道多的时候有几十上百个。打开界面就把所有图标拉一遍，
  * 是几十个请求、几百 KB；而玩家通常只看前几行。这里在渲染循环里对
  * <b>即将画出来的行</b>调用 {@link #request(String)}，滚动到哪就拉到哪。
+ *
+ * <h2>中途改 GUI 缩放</h2>
+ * 目标档每帧按 {@code 16 × getGuiScale()} 重算（{@link #wantedPixels()}），
+ * 缩放调大后下一帧就自动去要更大的一档，不需要任何通知。新图到达之前
+ * 旧纹理照常绘制：绘制侧固定画 16×16 个 GUI 单位、按纹理实际尺寸传源矩形，
+ * 所以低清图只是被拉伸，不会缺一块也不会错位。
+ *
+ * <p>响应按<b>面积只升不降</b>使用：缩放刚变大时，上一档的小图可能还在路上，
+ * 它回来得比新目标早，贴上去就是「清楚一下又变糊」；这种小图只推进档位、
+ * 不动纹理。真正换了图标（{@code invalidate}）是例外，那时允许小图直接顶掉，
+ * 否则换了地址后会一直显示上一张。
  */
 public final class ClientIconLoader {
 	/**
@@ -74,6 +85,16 @@ public final class ClientIconLoader {
 	 * 所以这里记「曾经请求并成功上屏的档位」。
 	 */
 	private static final java.util.Map<String, Integer> SHOWN = new ConcurrentHashMap<>();
+
+	/**
+	 * 「下次到货无条件替换纹理」的频道。
+	 *
+	 * <p>正常换档只会往上爬，所以比当前更小的图没有价值（见
+	 * {@code ClientRadioData.acceptIcon} 的只升不降）。但 {@link #invalidate}
+	 * 是<b>图标内容变了</b>：新图的第一档可能就比旧图小，严格只升不降会一直
+	 * 显示旧图标。这类频道打一次标记，下一张（哪怕 16px）直接顶掉。
+	 */
+	private static final Set<String> FORCE_REPLACE = ConcurrentHashMap.newKeySet();
 
 	/**
 	 * 拉取线程。
@@ -294,7 +315,18 @@ public final class ClientIconLoader {
 			MISSING.add(stationId);
 			IN_FLIGHT.remove(stationId);
 			SHOWN.remove(stationId);
+			FORCE_REPLACE.remove(stationId);
 		}
+	}
+
+	/**
+	 * 取走「下一张必须替换」的标记（取即清）。
+	 *
+	 * <p>由 {@code ClientRadioData.acceptIcon} 在判断尺寸之前调用一次，
+	 * 保证标记一定被消费掉，不会挂到下一张更晚到的图上。
+	 */
+	public static boolean consumeForcedReplace(String stationId) {
+		return stationId != null && FORCE_REPLACE.remove(stationId);
 	}
 
 	/** 重新打开界面时调用：给上次没拿到图标的频道一次重试机会。 */
@@ -305,13 +337,16 @@ public final class ClientIconLoader {
 	/**
 	 * 某个频道的图标地址变了：作废已有结果，下次渲染会重新拉。
 	 *
-	 * <p>旧纹理保留到新图到达为止——中间不显示比显示一张旧图更糟。
+	 * <p>旧纹理保留到新图到达为止——中间不显示比显示一张旧图更糟。但这是
+	 * <b>换了内容</b>而不是换档，新图第一档可能更小，得允许它直接顶掉旧图，
+	 * 否则会一直显示上一张图标。
 	 */
 	public static void invalidate(String stationId) {
 		if (stationId != null) {
 			MISSING.remove(stationId);
 			SHOWN.remove(stationId);
 			IN_FLIGHT.remove(stationId);
+			FORCE_REPLACE.add(stationId);
 		}
 	}
 
@@ -320,6 +355,7 @@ public final class ClientIconLoader {
 		MISSING.clear();
 		SHOWN.clear();
 		IN_FLIGHT.clear();
+		FORCE_REPLACE.clear();
 	}
 
 	/** 解码服务端下发的 PNG（也兼容直接给单张 JPEG/PNG 的情况）。 */
