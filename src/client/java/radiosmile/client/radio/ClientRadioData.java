@@ -132,6 +132,12 @@ public final class ClientRadioData {
 			int width = picked.getWidth();
 			int height = picked.getHeight();
 
+			// 服务端不会放大：要的档比回来的图大，说明这张原图没有更大的贴图。
+			// 记下来后本会话不再对它发起更大档的请求（换了图标内容时解除）。
+			if (Math.max(width, height) < px) {
+				ClientIconLoader.markNoBigger(stationId);
+			}
+
 			// <b>只升不降</b>：GUI 缩放刚变大时，上一档（更小更糊）的请求可能还在路上，
 			// 回来得比新目标早，把它贴上去就是「先糊一下再清楚」。除非图标内容本身
 			// 换了（invalidate 会打强制替换标记，内容版本变了也算），否则小于当前显示的

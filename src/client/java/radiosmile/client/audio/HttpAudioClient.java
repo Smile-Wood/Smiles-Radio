@@ -153,6 +153,9 @@ public final class HttpAudioClient {
 		if (enabled) {
 			// 打开（或本来就开着）：清掉回退记录，允许重新尝试 HTTP，
 			// 但正在跑的流一条都不动。
+			//
+			// <b>「关→开不自动升级在用的方块」是刻意行为</b>：正在用 S2C 的方块
+			// 要等换台/重进世界才走 HTTP——不做静默升级，避免听感突变。
 			FALLBACK.clear();
 			return;
 		}

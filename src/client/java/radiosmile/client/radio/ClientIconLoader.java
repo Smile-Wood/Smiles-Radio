@@ -17,7 +17,6 @@ import javax.imageio.ImageIO;
 import net.minecraft.client.Minecraft;
 
 import radiosmile.client.audio.HttpAudioClient;
-import radiosmile.client.config.RadioClientConfig;
 import radiosmile.radio.IconLibrary;
 
 /**
@@ -35,45 +34,28 @@ import radiosmile.radio.IconLibrary;
  * <p>HTTP 一旦在<b>连接层</b>失败（端口没映射、服务端没开），本次会话就不再试它，
  * 后面的图标全部直接走 S2C——否则每张图都要先等一次 4 秒连接超时，
  * 一屏十行就是四十秒的空白。重进服务器（{@link #resetAll()}）才重新给 HTTP 机会。
+ * 这条回退是图标自己的状态，与音频通道（{@code HttpAudioClient.FALLBACK}，按方块记）
+ * 完全独立，互不污染。
  *
  * <p>同一时刻只允许<b>一个</b>图标请求在飞（{@link #HTTP_PERMIT}）：
  * 服务端那边对每个客户端也只放一个连接，客户端自己先排好队比撞回去再重试划算。
  *
- * <h2>渐进式（{@code fastIcon}，BETA，默认关）</h2>
- * 一次要 64px 的图，肉眼要等整张到齐才看得到东西。开启后改成爬楼梯：
- * 先要 1/16 的像素（边长 1/4，{@code 64 -> 16}）立刻上屏，再要 1/4
- * （{@code 32}），最后要满档。每一档到达都重新注册纹理，绘制侧因为
- * 一直按「纹理实际尺寸」传参，会自动把新图缩放铺满同一个 16×16 方框——
- * 观感就是同一张图先糊后清，而不是先空一块再突然出现。
+ * <h2>加载策略：填充档 + 目标档（不做逐级细分传输）</h2>
+ * 打开界面先要<b>最小档</b>（16px，几百字节，几乎立即到）当填充，
+ * 紧接着要<b>当前界面尺寸的那一档</b>；目标档到达后替换掉填充图（旧纹理随之释放）。
+ * 中间档位不做渐进爬梯——那是 BETA 时代的方案，实测收益小、请求多，已移除。
+ * 玩家中途改 GUI 缩放时，下一帧直接按新目标档请求；新图到达前旧图继续拉伸显示，
+ * 到达后替换（新档位进服务端缓存，旧纹理删掉）。
  *
- * <h2>内容版本（5 位哈希）</h2>
- * 光按「有没有图」缓存会漏掉一种情况：服主换了图，但地址没变、档位也没变，
- * 客户端因为「已显示档位够大」再也不请求了。所以每次响应都带一个原图内容的
- * 五字符版本（{@link #HASH}），界面重新打开时先问一次只有 5 字节的
- * {@code hashonly}：一致就什么都不做，不一致才重新拉整张图。
+ * <h2>原图不够大时不再请求更大档</h2>
+ * 服务端不会把小图放大：原图只有 24×24 时，要 32px 回来的还是 24px。
+ * 检测到「要的档比回来的图大」就说明<b>没有更大的贴图存在</b>，
+ * 该频道本次会话不再发起更大档的请求（换了图标内容时解除）。
  *
- * <h2>为什么用「已显示档位」驱动，而不是给每个请求配回调</h2>
- * 请求与响应的对应关系在这里很难保持：HTTP 有同步返回值，S2C 没有；
- * 玩家中途改 GUI 缩放会让目标档变化；切换频道还会让旧响应晚到。
- * 这里只维护一个「这个频道已经显示到第几档」（{@link #SHOWN}），
- * 每帧渲染时算「还差哪一档」并请求。响应晚到或错位最多让某一次
- * 判断偏旧，下一帧就会自己纠正——不需要取消、不需要令牌、不会卡死。
- *
- * <h2>为什么按「可见行」懒加载</h2>
- * 一屏十几行、频道多的时候有几十上百个。打开界面就把所有图标拉一遍，
- * 是几十个请求、几百 KB；而玩家通常只看前几行。这里在渲染循环里对
- * <b>即将画出来的行</b>调用 {@link #request(String)}，滚动到哪就拉到哪。
- *
- * <h2>中途改 GUI 缩放</h2>
- * 目标档每帧按 {@code 16 × getGuiScale()} 重算（{@link #wantedPixels()}），
- * 缩放调大后下一帧就自动去要更大的一档，不需要任何通知。新图到达之前
- * 旧纹理照常绘制：绘制侧固定画 16×16 个 GUI 单位、按纹理实际尺寸传源矩形，
- * 所以低清图只是被拉伸，不会缺一块也不会错位。
- *
- * <p>响应按<b>面积只升不降</b>使用：缩放刚变大时，上一档的小图可能还在路上，
- * 它回来得比新目标早，贴上去就是「清楚一下又变糊」；这种小图只推进档位、
- * 不动纹理。真正换了图标（{@code invalidate}、或内容版本变了）是例外，
- * 那时允许小图直接顶掉，否则换了地址后会一直显示上一张。
+ * <h2>内容版本（5 位哈希）与 304</h2>
+ * 每次响应都带一个原图内容的五字符版本（{@link #HASH}）。界面重新打开时先问一次
+ * 只有 5 字节的 {@code hashonly}：一致就什么都不做，不一致才重新拉整张图。
+ * 重拉整张时会把已知版本放在请求头里，服务端图没换就回 304——一个字节都不用下。
  */
 public final class ClientIconLoader {
 	/** 「正在做内容版本校验」的占位：真实档位都大于 0。 */
@@ -130,8 +112,18 @@ public final class ClientIconLoader {
 	 */
 	private static final Set<String> NEED_CHECK = ConcurrentHashMap.newKeySet();
 
-	/** 被服务端 429 挡回来后的重试时刻：不要每帧都去撞同一个闸门。 */
+	/** 被服务端 429/406 挡回来后的重试时刻：不要每帧都去撞同一个闸门。 */
 	private static final Map<String, Long> RETRY_AT = new ConcurrentHashMap<>();
+
+	/**
+	 * 「确认没有更大贴图」的频道。
+	 *
+	 * <p>服务端不会把小图放大：原图 24×24 时要 32px 回来的还是 24px。
+	 * 出现这种情况说明这张图<b>不可能有更大的档</b>，继续请求只是白费流量
+	 * （服务端还得把同一张图再渲染一遍）。换了图标内容（{@link #invalidate}、
+	 * hash 校验发现变化）或重连服务器时解除。
+	 */
+	private static final Set<String> NO_BIGGER = ConcurrentHashMap.newKeySet();
 
 	/**
 	 * HTTP 图标通道是否已判定不可用（连接层失败）。
@@ -188,7 +180,7 @@ public final class ClientIconLoader {
 			return;
 		}
 		if (IN_FLIGHT.containsKey(stationId)) {
-			// 上一档还在路上：等它回来再爬下一档，否则同时开一堆连接抢带宽
+			// 上一档还在路上：等它回来再要下一档，否则同时开一堆连接抢带宽
 			return;
 		}
 		Long retryAt = RETRY_AT.get(stationId);
@@ -198,7 +190,7 @@ public final class ClientIconLoader {
 		int target = wantedPixels();
 		int shown = SHOWN.getOrDefault(stationId, 0);
 		boolean check = shown > 0 && NEED_CHECK.contains(stationId);
-		if (!check && shown >= target) {
+		if (!check && (shown >= target || NO_BIGGER.contains(stationId))) {
 			return;
 		}
 		String base = httpDisabled ? null : HttpAudioClient.iconBase();
@@ -228,9 +220,10 @@ public final class ClientIconLoader {
 					return;
 				}
 				if (remote != null) {
-					// 变了（或本地还没有版本记录）：允许更小的图顶掉旧图，并从头爬
+					// 变了（或本地还没有版本记录）：允许更小的图顶掉旧图，并从头拉
 					FORCE_REPLACE.add(stationId);
 					SHOWN.remove(stationId);
+					NO_BIGGER.remove(stationId);
 					want = step(0, target);
 					IN_FLIGHT.put(stationId, want);
 				}
@@ -245,11 +238,25 @@ public final class ClientIconLoader {
 				requestOverS2C(stationId, want);
 				return;
 			}
-			if (result == Fetch.BUSY) {
-				// 服务端闸门满了：半秒后再来，别退回 S2C（那只会让服务端更忙）
+			if (result == Fetch.BUSY || result == Fetch.UNAVAILABLE) {
+				// BUSY：服务端闸门满了；UNAVAILABLE：图标暂时取不到（406）。
+				// 都不退回 S2C（那只会让服务端更忙/把同一次失败放大成两份请求），
+				// 按服务端给的节奏稍后再来。
 				IN_FLIGHT.remove(stationId, want);
 				IN_FLIGHT.remove(stationId, CHECK);
-				RETRY_AT.put(stationId, System.currentTimeMillis() + 500L);
+				long delay = result == Fetch.UNAVAILABLE ? 30_000L : 500L;
+				RETRY_AT.put(stationId, System.currentTimeMillis() + delay);
+				return;
+			}
+			if (result == Fetch.UNCHANGED) {
+				// 304：服务端的图和本地已是同一版本。没有新字节，
+				// 只推进档位让状态机继续走（新目标档同样命中 304）。
+				String known = HASH.get(stationId);
+				int asked = want;
+				Minecraft.getInstance().execute(() -> {
+					IN_FLIGHT.remove(stationId, asked);
+					ClientIconLoader.onIconReceived(stationId, asked, known);
+				});
 				return;
 			}
 			if (result == Fetch.MISSING) {
@@ -293,16 +300,33 @@ public final class ClientIconLoader {
 	private record Reply(int code, byte[] body, String hash) {
 	}
 
-	/** 取图标的结果：正常 / 没有图 / 让路重试 / 退回 S2C。 */
+	/**
+	 * 取图标的结果。
+	 *
+	 * <ul>
+	 *   <li>{@code MISSING}：服务端明确没有图标（404）；</li>
+	 *   <li>{@code BUSY}：服务端限流（429），半秒后重试；</li>
+	 *   <li>{@code UNAVAILABLE}：图标暂时取不到（406），30 秒后再来；</li>
+	 *   <li>{@code UNCHANGED}：304，本地那张就是最新版，不用下字节；</li>
+	 *   <li>{@code FALLBACK}：HTTP 通道不可用，退回 S2C。</li>
+	 * </ul>
+	 */
 	private record Fetch(byte[] bytes, String hash) {
 		static final Fetch MISSING = new Fetch(null, "");
 		static final Fetch BUSY = new Fetch(null, "");
+		static final Fetch UNAVAILABLE = new Fetch(null, "");
+		static final Fetch UNCHANGED = new Fetch(null, "");
 		static final Fetch FALLBACK = new Fetch(null, "");
 	}
 
 	private static Fetch fetchIcon(String base, String stationId, int px) {
+		// 只有「这一档已经在屏上」时才带已知版本：304 的语义是「你手里那张就是
+		// 最新版」。若还没显示这一档却带上 hash，服务端回 304 会让档位空推进、
+		// 屏上永远等不到这张图——所以这里宁可不省这次流量。
+		boolean onScreen = SHOWN.getOrDefault(stationId, 0) >= px;
+		String known = onScreen ? HASH.getOrDefault(stationId, "") : "";
 		Reply reply = httpGet(base + "/icon/" + URLEncoder.encode(stationId, StandardCharsets.UTF_8)
-				+ "/" + px);
+				+ "/" + px, known.isEmpty() ? null : known);
 		if (reply == null) {
 			// 连接层失败（端口被挡 / 服务端没开）：本次会话不再试 HTTP
 			httpDisabled = true;
@@ -311,11 +335,18 @@ public final class ClientIconLoader {
 		if (reply.code() == 200 && reply.body() != null && reply.body().length > 0) {
 			return new Fetch(reply.body(), reply.hash() == null ? "" : reply.hash());
 		}
+		if (reply.code() == 304) {
+			return Fetch.UNCHANGED;
+		}
 		if (reply.code() == 404) {
 			return Fetch.MISSING;
 		}
 		if (reply.code() == 429) {
 			return Fetch.BUSY;
+		}
+		if (reply.code() == 406) {
+			// 「暂时取不到」：不是没有图标，别记 MISSING，稍后再来
+			return Fetch.UNAVAILABLE;
 		}
 		// 其它状态码（5xx 等）：这张图改用 S2C 再要一次
 		return Fetch.FALLBACK;
@@ -328,7 +359,7 @@ public final class ClientIconLoader {
 	 */
 	private static String fetchHash(String base, String stationId) {
 		Reply reply = httpGet(base + "/icon/" + URLEncoder.encode(stationId, StandardCharsets.UTF_8)
-				+ "/hashonly");
+				+ "/hashonly", null);
 		if (reply == null) {
 			httpDisabled = true;
 			return null;
@@ -342,8 +373,8 @@ public final class ClientIconLoader {
 		return new String(reply.body(), StandardCharsets.UTF_8).trim();
 	}
 
-	/** 发一次 GET；连接层失败返回 {@code null}，其余情况返回状态码（含非 200）。 */
-	private static Reply httpGet(String url) {
+	/** 发一次 GET；{@code knownHash} 非空时放在请求头里，服务端图没换会回 304。 */
+	private static Reply httpGet(String url, String knownHash) {
 		HTTP_PERMIT.acquireUninterruptibly();
 		try {
 			HttpURLConnection connection = null;
@@ -353,6 +384,9 @@ public final class ClientIconLoader {
 				connection.setConnectTimeout(4000);
 				connection.setReadTimeout(6000);
 				connection.setUseCaches(false);
+				if (knownHash != null) {
+					connection.setRequestProperty("X-Radio-Icon-Hash", knownHash);
+				}
 				int code = connection.getResponseCode();
 				String hash = connection.getHeaderField("X-Radio-Icon-Hash");
 				if (code != 200) {
@@ -417,55 +451,14 @@ public final class ClientIconLoader {
 	}
 
 	/**
-	 * 首档的像素上限：32px。
+	 * 这一轮该要哪一档：<b>填充档 → 目标档</b>，不做逐级细分传输。
 	 *
-	 * <p>32×32 PNG 只有几百字节，随便哪档目标的「第一眼」都该快到几乎无感；
-	 * 再往上（64）就已经进入用户能明显等到的量级了。所有阶梯的首档都压在这条线以下。
+	 * <p>还没有图时先要最小档（16px，几百字节，几乎立即到）当填充，
+	 * 有图之后无论目标多远一步到位直接要目标档。玩家改 GUI 缩放后，
+	 * 下一帧就按新目标档请求；新图到达前旧图拉伸显示。
 	 */
-	private static final int FIRST_STAGE_PX = 32;
-
-	/**
-	 * 渐进阶梯：按<b>面积</b>分档，因为要等的时间与字节数成正比。
-	 *
-	 * <p>起点是目标面积的 1/16（边长 1/4），边长逐级翻倍直到目标：
-	 * {@code 64 -> [16, 32, 64]}、{@code 128 -> [32, 64, 128]}。
-	 *
-	 * <p>但起点一律压到 {@link #FIRST_STAGE_PX} 以下——目标是 256 时 1/16 的
-	 * 面积已经是 64px，第一眼要等太久，索性从 32px（面积 1/64）起：
-	 * {@code 256 -> [32, 64, 128, 256]}。
-	 *
-	 * @return 升序、无重复的档位数组，最后一项恒等于 {@code target}
-	 */
-	private static int[] ladder(int target) {
-		int[] out = new int[5];
-		int n = 0;
-		int px = snapUp(Math.min(target / 4, FIRST_STAGE_PX));
-		out[n++] = px;
-		while (px * 2 < target) {
-			px *= 2;
-			if (px > out[n - 1]) {
-				out[n++] = px;
-			}
-		}
-		if (target > out[n - 1]) {
-			out[n++] = target;
-		}
-		return java.util.Arrays.copyOf(out, n);
-	}
-
-	/** 阶梯里第一个比 {@code already} 大的档位；没有更细的就直接给终档。 */
-	private static int nextStep(int already, int target) {
-		for (int px : ladder(target)) {
-			if (px > already) {
-				return px;
-			}
-		}
-		return target;
-	}
-
-	/** 这一轮该要哪一档：BETA 关闭时一步到位，开启时按阶梯爬。 */
 	private static int step(int shown, int target) {
-		return RadioClientConfig.get().fastIcon ? nextStep(shown, target) : target;
+		return shown <= 0 ? IconLibrary.SIZES[0] : target;
 	}
 
 	// ------------------------------------------------------------------
@@ -497,7 +490,7 @@ public final class ClientIconLoader {
 	 * 服务端明确「这个频道没有图标」：本次会话不再重复请求。
 	 *
 	 * <p>只在收到空回复时调用；网络失败走的是超时重试，不进这里——
-	 * 偶发丢包与「真的没有图」必须区分开。
+	 * 偶发丢包与「真的没有图」必须区分开。406（暂时取不到）也不进这里。
 	 */
 	public static void onIconMissing(String stationId) {
 		if (stationId != null) {
@@ -505,6 +498,16 @@ public final class ClientIconLoader {
 			IN_FLIGHT.remove(stationId);
 			SHOWN.remove(stationId);
 			FORCE_REPLACE.remove(stationId);
+		}
+	}
+
+	/**
+	 * 检测到「没有更大的贴图」：服务端不放大，要的档比回来的图大说明这张图
+	 * 到头了。记下来后本会话不再对它发起更大档的请求；换了图标内容时解除。
+	 */
+	public static void markNoBigger(String stationId) {
+		if (stationId != null) {
+			NO_BIGGER.add(stationId);
 		}
 	}
 
@@ -542,6 +545,7 @@ public final class ClientIconLoader {
 			SHOWN.remove(stationId);
 			IN_FLIGHT.remove(stationId);
 			HASH.remove(stationId);
+			NO_BIGGER.remove(stationId);
 			FORCE_REPLACE.add(stationId);
 		}
 	}
@@ -557,6 +561,7 @@ public final class ClientIconLoader {
 		SHOWN.clear();
 		IN_FLIGHT.clear();
 		FORCE_REPLACE.clear();
+		NO_BIGGER.clear();
 		HASH.clear();
 		NEED_CHECK.clear();
 		RETRY_AT.clear();
