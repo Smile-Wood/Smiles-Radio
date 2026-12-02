@@ -473,12 +473,12 @@ public final class RadioStationRegistry {
 	}
 
 	/**
-	 * 当前配置目录的指纹：相对路径 -> quickHash。
+	 * 当前配置目录的指纹：相对路径 -> {@link #fingerprintHash}。
 	 *
 	 * <p>排除 {@code cache/}（下载/转码缓存是派生数据，时刻在变，
-	 * 它的变化不该触发 reload）与 {@code .json} 元信息；其余文件全部参与。
-	 * 用 {@link #quickHash}（头部 + 大小）而不是整文件摘要——扫描的目的只是
-	 * 「变了没有」，几百个文件的 64KB 头部读取在一秒内。
+	 * 它的变化不该触发 reload）；其余文件全部参与——电台列表与全局设置
+	 * 都在 {@code stations.json} 里，各频道的 txt、audio/、icons/ 也一并覆盖。
+	 * 小文件全量哈希、大文件头部采样，见 {@link #fingerprintHash}。
 	 */
 	private static java.util.Map<String, String> computeFingerprint() {
 		Path root = baseDir;
@@ -494,12 +494,62 @@ public final class RadioStationRegistry {
 					return;
 				}
 				String rel = root.toAbsolutePath().relativize(abs).toString();
-				out.put(rel, quickHash(file));
+				out.put(rel, fingerprintHash(file));
 			});
 		} catch (IOException e) {
 			SmileSRadio.LOGGER.warn("扫描配置目录失败：{}", root, e);
 		}
 		return java.util.Map.copyOf(out);
+	}
+
+	/** 小文件全量哈希的大小上限：之上（音频）才退回头部采样。 */
+	private static final long FINGERPRINT_FULL_HASH_MAX_BYTES = 8L * 1024 * 1024;
+
+	/**
+	 * 重载指纹用的文件哈希：与 {@link #quickHash} 不同，按文件大小分两档。
+	 *
+	 * <ul>
+	 *   <li><b>≤ 8MB（stations.json、txt、图标等）→ 全量哈希</b>。电台列表、
+	 *       全局设置这类改动常常是<b>同长度</b>的（换个数值、改个名字），
+	 *       只采样头部 64KB 会把 64KB 之后的改动整个漏掉——以偏概全；</li>
+	 *   <li><b>&gt; 8MB（音频）→ 头部 64KB + 大小 + 修改时间</b>。曲库动辄
+	 *       几个 GB，全量读会把后台扫描拖慢到秒级以上；大小变化 +
+	 *       头部变化 + mtime 变化三者都命中不了的情形实际不存在。</li>
+	 * </ul>
+	 *
+	 * <p>不复用 {@link #quickHash} 的原因：它还被转码产物命名、响度归一缓存键
+	 * 复用，改哈希口径会让现有缓存键集体失效（全部重转一遍）。
+	 */
+	private static String fingerprintHash(Path file) {
+		try {
+			long size = Files.size(file);
+			java.security.MessageDigest digest =
+					java.security.MessageDigest.getInstance("SHA-256");
+			digest.update(java.nio.ByteBuffer.allocate(Long.BYTES).putLong(size).array());
+			if (size <= FINGERPRINT_FULL_HASH_MAX_BYTES) {
+				try (var in = Files.newInputStream(file)) {
+					byte[] buf = new byte[8192];
+					int read;
+					while ((read = in.read(buf)) > 0) {
+						digest.update(buf, 0, read);
+					}
+				}
+			} else {
+				digest.update(java.nio.ByteBuffer.allocate(Long.BYTES)
+						.putLong(Files.getLastModifiedTime(file).toMillis()).array());
+				try (var in = Files.newInputStream(file)) {
+					byte[] buf = new byte[HASH_HEAD_BYTES];
+					int read = in.readNBytes(buf, 0, buf.length);
+					if (read > 0) {
+						digest.update(buf, 0, read);
+					}
+				}
+			}
+			return HexFormat.of().formatHex(digest.digest());
+		} catch (IOException | NoSuchAlgorithmException e) {
+			SmileSRadio.LOGGER.error("计算重载指纹失败 {}", file, e);
+			return "";
+		}
 	}
 
 	/**
