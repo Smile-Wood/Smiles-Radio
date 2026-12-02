@@ -18,10 +18,10 @@ import radiosmile.client.gui.WalkmanScreen;
 /** 客户端侧把实现注册进桥接点。 */
 public final class RadioClientHooks {
 
-	/** 打开随身听界面的按键（默认 J）。原版仅在无界面打开时计按键，无需额外冲突上下文。 */
+	/** 打开随身听界面的按键（默认 Insert）。原版仅在无界面打开时计按键，无需额外冲突上下文。 */
 	private static final KeyMapping WALKMAN_KEY = KeyBindingHelper.registerKeyBinding(
 			new KeyMapping("key.radiosmile.walkman",
-					InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_J,
+					InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_INSERT,
 					"key.categories.radiosmile"));
 
 	private RadioClientHooks() {
@@ -34,7 +34,7 @@ public final class RadioClientHooks {
 		};
 		RadioClientBridge.onSelectAck = radiosmile.client.radio.ClientRadioPlayback::onAck;
 
-		// J：打开随身听界面（无方块，选台/音量走随身听登记）
+		// Insert：打开随身听界面（无方块，选台/音量走随身听登记）
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			while (WALKMAN_KEY.consumeClick()) {
 				if (client.player != null && client.screen == null) {
