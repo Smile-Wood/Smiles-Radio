@@ -1,11 +1,15 @@
 package radiosmile.client.radio;
 
 import java.io.ByteArrayInputStream;
+import java.net.HttpURLConnection;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 import javax.imageio.ImageIO;
@@ -28,6 +32,13 @@ import radiosmile.radio.IconLibrary;
  * </ul>
  * 两条路都只回<b>请求的那一档</b>，客户端不猜服务端会给什么。
  *
+ * <p>HTTP 一旦在<b>连接层</b>失败（端口没映射、服务端没开），本次会话就不再试它，
+ * 后面的图标全部直接走 S2C——否则每张图都要先等一次 4 秒连接超时，
+ * 一屏十行就是四十秒的空白。重进服务器（{@link #resetAll()}）才重新给 HTTP 机会。
+ *
+ * <p>同一时刻只允许<b>一个</b>图标请求在飞（{@link #HTTP_PERMIT}）：
+ * 服务端那边对每个客户端也只放一个连接，客户端自己先排好队比撞回去再重试划算。
+ *
  * <h2>渐进式（{@code fastIcon}，BETA，默认关）</h2>
  * 一次要 64px 的图，肉眼要等整张到齐才看得到东西。开启后改成爬楼梯：
  * 先要 1/16 的像素（边长 1/4，{@code 64 -> 16}）立刻上屏，再要 1/4
@@ -35,11 +46,17 @@ import radiosmile.radio.IconLibrary;
  * 一直按「纹理实际尺寸」传参，会自动把新图缩放铺满同一个 16×16 方框——
  * 观感就是同一张图先糊后清，而不是先空一块再突然出现。
  *
+ * <h2>内容版本（5 位哈希）</h2>
+ * 光按「有没有图」缓存会漏掉一种情况：服主换了图，但地址没变、档位也没变，
+ * 客户端因为「已显示档位够大」再也不请求了。所以每次响应都带一个原图内容的
+ * 五字符版本（{@link #HASH}），界面重新打开时先问一次只有 5 字节的
+ * {@code hashonly}：一致就什么都不做，不一致才重新拉整张图。
+ *
  * <h2>为什么用「已显示档位」驱动，而不是给每个请求配回调</h2>
  * 请求与响应的对应关系在这里很难保持：HTTP 有同步返回值，S2C 没有；
  * 玩家中途改 GUI 缩放会让目标档变化；切换频道还会让旧响应晚到。
  * 这里只维护一个「这个频道已经显示到第几档」（{@link #SHOWN}），
- * 每帧渲染时算「下一个该爬的档位」并请求。响应晚到或错位最多让某一次
+ * 每帧渲染时算「还差哪一档」并请求。响应晚到或错位最多让某一次
  * 判断偏旧，下一帧就会自己纠正——不需要取消、不需要令牌、不会卡死。
  *
  * <h2>为什么按「可见行」懒加载</h2>
@@ -55,25 +72,31 @@ import radiosmile.radio.IconLibrary;
  *
  * <p>响应按<b>面积只升不降</b>使用：缩放刚变大时，上一档的小图可能还在路上，
  * 它回来得比新目标早，贴上去就是「清楚一下又变糊」；这种小图只推进档位、
- * 不动纹理。真正换了图标（{@code invalidate}）是例外，那时允许小图直接顶掉，
- * 否则换了地址后会一直显示上一张。
+ * 不动纹理。真正换了图标（{@code invalidate}、或内容版本变了）是例外，
+ * 那时允许小图直接顶掉，否则换了地址后会一直显示上一张。
  */
 public final class ClientIconLoader {
+	/** 「正在做内容版本校验」的占位：真实档位都大于 0。 */
+	private static final int CHECK = 0;
+
+	/** 图标的体积上限（一档 256px 的 PNG 也就几十 KB，留足余量）。 */
+	private static final int MAX_ICON_BYTES = 1 << 20;
+
 	/**
-	 * 正在请求中的档位：频道 -> 像素。
+	 * 正在请求中的档位：频道 -> 像素（{@link #CHECK} 表示正在校验内容版本）。
 	 *
-	 * <p>存「档位」而不只是一个占位集合：响应回来时靠它知道
+	 * <p>存「档位」而不只是一个占位集合：HTTP 响应回来时靠它知道
 	 * 「刚才那一次要的是多少像素」，从而正确推进 {@link #SHOWN}。
 	 * 每个频道同一时刻最多一个请求在飞（阶梯是串行的），所以不会打架。
 	 */
-	private static final java.util.Map<String, Integer> IN_FLIGHT = new ConcurrentHashMap<>();
+	private static final Map<String, Integer> IN_FLIGHT = new ConcurrentHashMap<>();
 
 	/**
 	 * 本次会话里确认「没有图标」的频道。
 	 *
 	 * <p>服务端对没有图标的频道回空字节；如果不记住这一点，渲染循环每帧
 	 * 都会再请求一次，等于把「一个不存在的图标」变成持续的网络风暴。
-	 * 重新打开界面时 {@link #resetMissing()} 会清掉，留一次重试机会。
+	 * 重新打开界面时 {@link #onScreenOpened()} 会清掉，留一次重试机会。
 	 */
 	private static final Set<String> MISSING = ConcurrentHashMap.newKeySet();
 
@@ -84,7 +107,7 @@ public final class ClientIconLoader {
 	 * 但它已经满足了 32 这一档的需求。用实际边长判断会导致「每帧都重请求」，
 	 * 所以这里记「曾经请求并成功上屏的档位」。
 	 */
-	private static final java.util.Map<String, Integer> SHOWN = new ConcurrentHashMap<>();
+	private static final Map<String, Integer> SHOWN = new ConcurrentHashMap<>();
 
 	/**
 	 * 「下次到货无条件替换纹理」的频道。
@@ -95,6 +118,31 @@ public final class ClientIconLoader {
 	 * 显示旧图标。这类频道打一次标记，下一张（哪怕 16px）直接顶掉。
 	 */
 	private static final Set<String> FORCE_REPLACE = ConcurrentHashMap.newKeySet();
+
+	/** 已经上屏的那张图的内容版本（服务端原图字节哈希的前 5 位）。 */
+	private static final Map<String, String> HASH = new ConcurrentHashMap<>();
+
+	/**
+	 * 待校验内容版本的频道。
+	 *
+	 * <p>界面每次打开时全量登记一次：只要问 5 个字节就能知道服务端的图
+	 * 有没有被换掉，比「重新下一整张」便宜两个数量级。
+	 */
+	private static final Set<String> NEED_CHECK = ConcurrentHashMap.newKeySet();
+
+	/** 被服务端 429 挡回来后的重试时刻：不要每帧都去撞同一个闸门。 */
+	private static final Map<String, Long> RETRY_AT = new ConcurrentHashMap<>();
+
+	/**
+	 * HTTP 图标通道是否已判定不可用（连接层失败）。
+	 *
+	 * <p>一旦为真，本次会话不再尝试 HTTP，全部直接走 S2C；只有
+	 * {@link #resetAll()}（断开/重连服务器）才允许重新试。
+	 */
+	private static volatile boolean httpDisabled;
+
+	/** 同一时刻只放一个图标请求在飞，与服务端「每客户端 1 个连接」对齐。 */
+	private static final Semaphore HTTP_PERMIT = new Semaphore(1, true);
 
 	/**
 	 * 拉取线程。
@@ -139,81 +187,213 @@ public final class ClientIconLoader {
 		if (stationId == null || stationId.isBlank() || MISSING.contains(stationId)) {
 			return;
 		}
-		int target = wantedPixels();
-		int shown = SHOWN.getOrDefault(stationId, 0);
-		if (shown >= target) {
-			return;
-		}
 		if (IN_FLIGHT.containsKey(stationId)) {
 			// 上一档还在路上：等它回来再爬下一档，否则同时开一堆连接抢带宽
 			return;
 		}
-
-		// BETA 关闭时一步到位；开启时先要 1/16 像素数（边长 1/4）再逐级补齐
-		int px = RadioClientConfig.get().fastIcon ? nextStep(shown, target) : target;
-		IN_FLIGHT.put(stationId, px);
-
-		String base = HttpAudioClient.iconBase();
+		Long retryAt = RETRY_AT.get(stationId);
+		if (retryAt != null && System.currentTimeMillis() < retryAt) {
+			return;
+		}
+		int target = wantedPixels();
+		int shown = SHOWN.getOrDefault(stationId, 0);
+		boolean check = shown > 0 && NEED_CHECK.contains(stationId);
+		if (!check && shown >= target) {
+			return;
+		}
+		String base = httpDisabled ? null : HttpAudioClient.iconBase();
+		if (check && base == null) {
+			// 没有 HTTP 就做不了「只问 5 个字节」的便宜校验：放弃这次校验，按需取图。
+			NEED_CHECK.remove(stationId);
+			check = false;
+		}
+		int px = step(shown, target);
+		IN_FLIGHT.put(stationId, check ? CHECK : px);
 		if (base == null) {
 			requestOverS2C(stationId, px);
 			return;
 		}
+
+		final boolean verify = check;
+		final String api = base;
 		EXECUTOR.execute(() -> {
-			byte[] bytes = fetchHttp(base, stationId, px);
-			if (bytes == null) {
-				// HTTP 不通（服务端没开、端口被挡、或者服务端刚重启）：
-				// 退回原版通道，两条路至少能通一条。同一档，不丢进度。
-				requestOverS2C(stationId, px);
+			int want = px;
+			if (verify) {
+				NEED_CHECK.remove(stationId);
+				String remote = fetchHash(api, stationId);
+				String current = HASH.get(stationId);
+				if (remote != null && !remote.isEmpty() && remote.equals(current)) {
+					// 内容没变：屏幕上那张就是最新的，一个字节都不用下
+					IN_FLIGHT.remove(stationId, CHECK);
+					return;
+				}
+				if (remote != null) {
+					// 变了（或本地还没有版本记录）：允许更小的图顶掉旧图，并从头爬
+					FORCE_REPLACE.add(stationId);
+					SHOWN.remove(stationId);
+					want = step(0, target);
+					IN_FLIGHT.put(stationId, want);
+				}
+				// remote == null：校验没做成，按原计划取图
+			}
+
+			Fetch result = fetchIcon(api, stationId, want);
+			if (result == Fetch.FALLBACK) {
+				// HTTP 这条通道不通：原地退回 S2C，不再等第二次超时
+				IN_FLIGHT.remove(stationId, want);
+				IN_FLIGHT.remove(stationId, CHECK);
+				requestOverS2C(stationId, want);
 				return;
 			}
-			// 空数组也在里面：acceptIcon 会当成「服务端确认没有图」处理
-			Minecraft.getInstance().execute(() -> ClientRadioData.acceptIcon(stationId, bytes));
+			if (result == Fetch.BUSY) {
+				// 服务端闸门满了：半秒后再来，别退回 S2C（那只会让服务端更忙）
+				IN_FLIGHT.remove(stationId, want);
+				IN_FLIGHT.remove(stationId, CHECK);
+				RETRY_AT.put(stationId, System.currentTimeMillis() + 500L);
+				return;
+			}
+			if (result == Fetch.MISSING) {
+				int asked = want;
+				Minecraft.getInstance().execute(() -> {
+					IN_FLIGHT.remove(stationId, asked);
+					ClientRadioData.acceptIcon(stationId, null, asked, "");
+				});
+				return;
+			}
+			byte[] bytes = result.bytes();
+			String hash = result.hash();
+			int asked = want;
+			IN_FLIGHT.put(stationId, asked);
+			Minecraft.getInstance().execute(() -> ClientRadioData.acceptIcon(stationId, bytes, asked, hash));
 		});
 	}
 
+	/**
+	 * 走 S2C 要图。
+	 *
+	 * <p>占位在这里写：调用方只管「要这一档」，重试状态由本方法维护。
+	 */
 	private static void requestOverS2C(String stationId, int px) {
+		IN_FLIGHT.put(stationId, px);
 		Minecraft.getInstance().execute(() -> {
 			radiosmile.client.radio.ClientRadioNetwork.requestIcon(stationId, px);
-			// 服务端不保证回包（玩家可能在下载途中退出），超时后放开重试。
-			// 用 (key, value) 形式删：万一下一档已经发起，别把新占位一起删了。
-			EXECUTOR.schedule(() -> IN_FLIGHT.remove(stationId, px), 8L, TimeUnit.SECONDS);
+			// 兜底：万一服务端没回（玩家在准备途中退出等），30 秒后放开重试。
+			// 正常情况下响应自带 px，档位由 {@link #onIconReceived} 自己推进，
+			// 不需要这个定时器——以前是 8 秒，远程图还没下完就会误判，
+			// 每隔 8 秒重发一次整张图。
+			EXECUTOR.schedule(() -> IN_FLIGHT.remove(stationId, px), 30L, TimeUnit.SECONDS);
 		});
 	}
 
-	private static byte[] fetchHttp(String base, String stationId, int px) {
-		java.net.HttpURLConnection connection = null;
-		try {
-			// 端点写死尺寸：服务端只生成这一档，客户端不必下整张原图
-			String url = base + "/icon/"
-					+ java.net.URLEncoder.encode(stationId, StandardCharsets.UTF_8)
-					+ "/" + px;
-			connection = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-			connection.setRequestMethod("GET");
-			connection.setConnectTimeout(4000);
-			connection.setReadTimeout(6000);
-			connection.setUseCaches(false);
-			int code = connection.getResponseCode();
-			if (code == 404) {
-				// 服务端明确说「这个频道没有图标」：别再走 S2C 多问一遍
-				return new byte[0];
-			}
-			if (code != 200) {
-				return null;
-			}
-			try (java.io.InputStream in = connection.getInputStream()) {
-				byte[] data = in.readNBytes((1 << 20) + 1);
-				if (data.length == 0 || data.length > (1 << 20)) {
-					return null;
-				}
-				return data;
-			}
-		} catch (Throwable t) {
-			return null;
-		} finally {
-			if (connection != null) {
-				connection.disconnect();
-			}
+	// ------------------------------------------------------------------
+	// HTTP
+	// ------------------------------------------------------------------
+
+	/** 一次 HTTP 往返的结果。 */
+	private record Reply(int code, byte[] body, String hash) {
+	}
+
+	/** 取图标的结果：正常 / 没有图 / 让路重试 / 退回 S2C。 */
+	private record Fetch(byte[] bytes, String hash) {
+		static final Fetch MISSING = new Fetch(null, "");
+		static final Fetch BUSY = new Fetch(null, "");
+		static final Fetch FALLBACK = new Fetch(null, "");
+	}
+
+	private static Fetch fetchIcon(String base, String stationId, int px) {
+		Reply reply = httpGet(base + "/icon/" + URLEncoder.encode(stationId, StandardCharsets.UTF_8)
+				+ "/" + px);
+		if (reply == null) {
+			// 连接层失败（端口被挡 / 服务端没开）：本次会话不再试 HTTP
+			httpDisabled = true;
+			return Fetch.FALLBACK;
 		}
+		if (reply.code() == 200 && reply.body() != null && reply.body().length > 0) {
+			return new Fetch(reply.body(), reply.hash() == null ? "" : reply.hash());
+		}
+		if (reply.code() == 404) {
+			return Fetch.MISSING;
+		}
+		if (reply.code() == 429) {
+			return Fetch.BUSY;
+		}
+		// 其它状态码（5xx 等）：这张图改用 S2C 再要一次
+		return Fetch.FALLBACK;
+	}
+
+	/**
+	 * 只问内容版本（5 个字节）。
+	 *
+	 * @return 5 位版本；服务端明确没有图标返回空串；没做成返回 {@code null}
+	 */
+	private static String fetchHash(String base, String stationId) {
+		Reply reply = httpGet(base + "/icon/" + URLEncoder.encode(stationId, StandardCharsets.UTF_8)
+				+ "/hashonly");
+		if (reply == null) {
+			httpDisabled = true;
+			return null;
+		}
+		if (reply.code() == 404) {
+			return "";
+		}
+		if (reply.code() != 200 || reply.body() == null) {
+			return null;
+		}
+		return new String(reply.body(), StandardCharsets.UTF_8).trim();
+	}
+
+	/** 发一次 GET；连接层失败返回 {@code null}，其余情况返回状态码（含非 200）。 */
+	private static Reply httpGet(String url) {
+		HTTP_PERMIT.acquireUninterruptibly();
+		try {
+			HttpURLConnection connection = null;
+			try {
+				connection = (HttpURLConnection) new java.net.URL(url).openConnection();
+				connection.setRequestMethod("GET");
+				connection.setConnectTimeout(4000);
+				connection.setReadTimeout(6000);
+				connection.setUseCaches(false);
+				int code = connection.getResponseCode();
+				String hash = connection.getHeaderField("X-Radio-Icon-Hash");
+				if (code != 200) {
+					return new Reply(code, null, hash == null ? "" : hash.trim());
+				}
+				try (java.io.InputStream in = connection.getInputStream()) {
+					byte[] data = in.readNBytes(MAX_ICON_BYTES + 1);
+					if (data.length == 0 || data.length > MAX_ICON_BYTES) {
+						return new Reply(code, null, hash == null ? "" : hash.trim());
+					}
+					return new Reply(code, data, hash == null ? "" : hash.trim());
+				}
+			} catch (Throwable t) {
+				return null;
+			} finally {
+				if (connection != null) {
+					connection.disconnect();
+				}
+			}
+		} finally {
+			HTTP_PERMIT.release();
+		}
+	}
+
+	/** 该频道当前显示的是哪个内容版本；没有返回空串。 */
+	public static String hashOf(String stationId) {
+		return stationId == null ? "" : HASH.getOrDefault(stationId, "");
+	}
+
+	/**
+	 * 这一张的内容版本和上次上屏的不一样吗（= 服务端换了图，不是换档）。
+	 *
+	 * <p>只有「两边都有版本且不同」才算：本地没记录时无从判断，
+	 * 交给尺寸规则处理即可。
+	 */
+	public static boolean isNewContent(String stationId, String hash) {
+		if (stationId == null || hash == null || hash.isBlank()) {
+			return false;
+		}
+		String old = HASH.get(stationId);
+		return old != null && !old.isBlank() && !old.equals(hash);
 	}
 
 	// ------------------------------------------------------------------
@@ -283,24 +463,33 @@ public final class ClientIconLoader {
 		return target;
 	}
 
+	/** 这一轮该要哪一档：BETA 关闭时一步到位，开启时按阶梯爬。 */
+	private static int step(int shown, int target) {
+		return RadioClientConfig.get().fastIcon ? nextStep(shown, target) : target;
+	}
+
 	// ------------------------------------------------------------------
 	// 状态回调
 	// ------------------------------------------------------------------
 
 	/**
-	 * 收到图标后调用：放开该频道的重试占位，并把「已显示档位」推进到
-	 * 本次请求的那一档。
+	 * 收到图标后调用（S2C 与 HTTP 都走这里）：放开占位、推进档位、记下内容版本。
 	 *
-	 * <p>不推进到目标档——中间档只证明中间档到了，还差最后一步。
+	 * <p>{@code px} 由响应自己带回来（服务端回显），所以响应晚到也不会错位——
+	 * 以前靠「发出时的占位」推档位，超时清掉占位后晚到的响应就推进不了，
+	 * 于是同一档每 8 秒重发一次。
 	 */
-	public static void onIconReceived(String stationId) {
+	public static void onIconReceived(String stationId, int px, String hash) {
 		if (stationId == null) {
 			return;
 		}
 		MISSING.remove(stationId);
-		Integer px = IN_FLIGHT.remove(stationId);
-		if (px != null) {
-			SHOWN.merge(stationId, px, (a, b) -> Math.max(a, b));
+		IN_FLIGHT.remove(stationId);
+		if (px > 0) {
+			SHOWN.merge(stationId, px, Math::max);
+		}
+		if (hash != null && !hash.isBlank()) {
+			HASH.put(stationId, hash);
 		}
 	}
 
@@ -329,9 +518,15 @@ public final class ClientIconLoader {
 		return stationId != null && FORCE_REPLACE.remove(stationId);
 	}
 
-	/** 重新打开界面时调用：给上次没拿到图标的频道一次重试机会。 */
-	public static void resetMissing() {
+	/**
+	 * 界面打开时调用：给上次没拿到图标的频道一次重试机会，并登记一次版本校验。
+	 *
+	 * <p>校验只针对「已经显示过图」的频道：没显示过的本来就要整张拉，
+	 * 单独问一次版本反而多一个来回。
+	 */
+	public static void onScreenOpened() {
 		MISSING.clear();
+		NEED_CHECK.addAll(HASH.keySet());
 	}
 
 	/**
@@ -346,16 +541,26 @@ public final class ClientIconLoader {
 			MISSING.remove(stationId);
 			SHOWN.remove(stationId);
 			IN_FLIGHT.remove(stationId);
+			HASH.remove(stationId);
 			FORCE_REPLACE.add(stationId);
 		}
 	}
 
-	/** 断开/重连服务器时整体作废，避免把上一台服的同名频道当成本服的。 */
+	/**
+	 * 断开/重连服务器时整体作废，避免把上一台服的同名频道当成本服的。
+	 *
+	 * <p>顺带把 HTTP 通道的「不可用」判定重置掉：换一台服、或者同一台服重连，
+	 * 端口映射可能已经修好了，该重新给 HTTP 一次机会。
+	 */
 	public static void resetAll() {
 		MISSING.clear();
 		SHOWN.clear();
 		IN_FLIGHT.clear();
 		FORCE_REPLACE.clear();
+		HASH.clear();
+		NEED_CHECK.clear();
+		RETRY_AT.clear();
+		httpDisabled = false;
 	}
 
 	/** 解码服务端下发的 PNG（也兼容直接给单张 JPEG/PNG 的情况）。 */

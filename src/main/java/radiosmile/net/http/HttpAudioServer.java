@@ -232,16 +232,56 @@ public final class HttpAudioServer {
 				sendJson(exchange, 400, "{\"error\":\"bad_station\"}");
 				return;
 			}
-			String stationId = request.stationId();
-			int px = request.px();
-			RadioStation station = findStation(stationId);
+			// 这种请求很小、且是「每开一次界面一次」，同样要计入限流：
+			// 否则一个刷子可以用它绕开「每客户端一个连接」的限制。
+			String client = clientKey(exchange);
+			if (!IconGate.enter(client)) {
+				exchange.getResponseHeaders().set("Retry-After", "1");
+				sendJson(exchange, 429, "{\"error\":\"busy\"}");
+				return;
+			}
+			try {
+				serveIcon(exchange, request, method);
+			} finally {
+				IconGate.leave(client);
+			}
+		}
+
+		private void serveIcon(HttpExchange exchange, IconRequest request, String method)
+				throws IOException {
+			RadioStation station = findStation(request.stationId());
 			if (station == null) {
 				sendJson(exchange, 404, "{\"error\":\"station_not_found\"}");
 				return;
 			}
-
+			boolean hashOnly = request.hashOnly()
+					|| hasHashOnlyQuery(exchange.getRequestURI().getRawQuery());
 			// 图标不是敏感数据，也不依赖握手密钥：界面还没连上音频时也要能显示。
-			int size = radiosmile.radio.IconLibrary.snap(px);
+			// 内容版本同时是渲染缓存的键，所以这里先取它——顺带把「换了图」这件事定下来。
+			String hash = radiosmile.radio.IconLibrary.hash(station);
+			if (hashOnly) {
+				// 只要 5 个字符：客户端用它判断「要不要重新拉整张图」
+				if (hash.isEmpty()) {
+					sendJson(exchange, 404, "{\"error\":\"icon_not_found\"}");
+					return;
+				}
+				byte[] body = hash.getBytes(StandardCharsets.UTF_8);
+				exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
+				exchange.getResponseHeaders().set("Cache-Control", "no-store");
+				exchange.getResponseHeaders().set("X-Radio-Icon-Hash", hash);
+				if ("HEAD".equals(method)) {
+					exchange.sendResponseHeaders(200, -1);
+					exchange.close();
+					return;
+				}
+				exchange.sendResponseHeaders(200, body.length);
+				try (OutputStream out = exchange.getResponseBody()) {
+					out.write(body);
+				}
+				return;
+			}
+
+			int size = radiosmile.radio.IconLibrary.snap(request.px());
 			String etag = radiosmile.radio.IconLibrary.etag(station, size);
 			String quoted = "\"" + etag + "\"";
 			if (matchesEtag(header(exchange, "If-None-Match"), quoted)) {
@@ -259,6 +299,10 @@ public final class HttpAudioServer {
 			exchange.getResponseHeaders().set("Content-Type", "image/png");
 			exchange.getResponseHeaders().set("ETag", quoted);
 			exchange.getResponseHeaders().set("X-Radio-Icon-Size", Integer.toString(size));
+			if (!hash.isEmpty()) {
+				// 客户端存着它，下次只问 hashonly 就能知道图换没换
+				exchange.getResponseHeaders().set("X-Radio-Icon-Hash", hash);
+			}
 			// 远程图标的地址不变、内容却可能变：给一个短 max-age，
 			// 客户端重启后靠 ETag 重新校验一次就够。
 			exchange.getResponseHeaders().set("Cache-Control", "public, max-age=300");
@@ -271,6 +315,43 @@ public final class HttpAudioServer {
 			exchange.sendResponseHeaders(200, bytes.length);
 			try (OutputStream out = exchange.getResponseBody()) {
 				out.write(bytes);
+			}
+		}
+	}
+
+	/**
+	 * 图标连接的闸门：<b>每个客户端 1 个、整服 5 个</b>。
+	 *
+	 * <p>图标端点是公开的（不校验握手密钥），所以不能只靠客户端自觉；
+	 * 而它与音频流共用同一个线程池，一旦被灌满，正在推的音频也会跟着排队——
+	 * 表现就是「有人打开界面，所有人卡一下」。
+	 *
+	 * <p>超限直接回 429 + {@code Retry-After}，让客户端下一帧再试，
+	 * 而不是让它挂在服务端的等待队列里。
+	 */
+	private static final class IconGate {
+		private static final int MAX_TOTAL = 5;
+		private static final AtomicInteger TOTAL = new AtomicInteger();
+		private static final Map<String, AtomicInteger> PER_CLIENT = new ConcurrentHashMap<>();
+
+		static boolean enter(String client) {
+			AtomicInteger mine = PER_CLIENT.computeIfAbsent(client, key -> new AtomicInteger());
+			if (!mine.compareAndSet(0, 1)) {
+				return false;
+			}
+			if (TOTAL.incrementAndGet() > MAX_TOTAL) {
+				TOTAL.decrementAndGet();
+				mine.set(0);
+				return false;
+			}
+			return true;
+		}
+
+		static void leave(String client) {
+			TOTAL.updateAndGet(value -> Math.max(0, value - 1));
+			AtomicInteger mine = PER_CLIENT.get(client);
+			if (mine != null) {
+				mine.set(0);
 			}
 		}
 	}
@@ -493,15 +574,17 @@ public final class HttpAudioServer {
 		}
 	}
 
-	/** 图标端点解析结果：频道 id + 期望像素（0 = 默认档）。 */
-	record IconRequest(String stationId, int px) {
+	/** 图标端点解析结果：频道 id + 期望像素（0 = 默认档）+ 是不是只问内容版本。 */
+	record IconRequest(String stationId, int px, boolean hashOnly) {
 	}
 
 	/**
-	 * 解析 {@code /icon/<频道 id>[/<像素>]}。
+	 * 解析 {@code /icon/<频道 id>[/<像素>][/hashonly]}。
 	 *
 	 * <p>频道 id 里允许出现斜杠，所以尺寸只能从<b>最后一段</b>认：
 	 * 只有它是纯数字时才当成尺寸，否则整段都是 id。
+	 * 尾部还可以再跟一段 {@code hashonly}（只回 5 位内容版本，不回图）；
+	 * 也可以写成查询串 {@code ?hashonly}，两种都支持。
 	 *
 	 * @return 解析失败（空 id、编码异常）返回 {@code null}
 	 */
@@ -510,12 +593,15 @@ public final class HttpAudioServer {
 		if (rawPath == null || (!rawPath.equals("/icon") && !rawPath.startsWith("/icon/"))) {
 			return null;
 		}
-		String rest = rawPath.length() > 5 ? rawPath.substring(6) : "";
-		while (rest.endsWith("/")) {
-			rest = rest.substring(0, rest.length() - 1);
+		String rest = stripTrailingSlashes(rawPath.length() > 5 ? rawPath.substring(6) : "");
+		boolean hashOnly = false;
+		int slash = rest.lastIndexOf('/');
+		if (slash >= 0 && rest.substring(slash + 1).equalsIgnoreCase("hashonly")) {
+			hashOnly = true;
+			rest = stripTrailingSlashes(rest.substring(0, slash));
 		}
 		int px = 0;
-		int slash = rest.lastIndexOf('/');
+		slash = rest.lastIndexOf('/');
 		if (slash >= 0) {
 			String tail = rest.substring(slash + 1);
 			if (tail.matches("\\d{1,3}")) {
@@ -527,9 +613,44 @@ public final class HttpAudioServer {
 			return null;
 		}
 		try {
-			return new IconRequest(URLDecoder.decode(rest, StandardCharsets.UTF_8), px);
+			return new IconRequest(URLDecoder.decode(rest, StandardCharsets.UTF_8), px, hashOnly);
 		} catch (Exception e) {
 			return null;
+		}
+	}
+
+	private static String stripTrailingSlashes(String value) {
+		String out = value == null ? "" : value;
+		while (out.endsWith("/")) {
+			out = out.substring(0, out.length() - 1);
+		}
+		return out;
+	}
+
+	/** 查询串里有没有 {@code hashonly}（不管写没写值）。 */
+	private static boolean hasHashOnlyQuery(String rawQuery) {
+		if (rawQuery == null || rawQuery.isEmpty()) {
+			return false;
+		}
+		for (String part : rawQuery.split("&")) {
+			if (part.equals("hashonly") || part.startsWith("hashonly=")) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** 限流的「客户端」标识：同一个源地址算一个客户端。 */
+	private static String clientKey(HttpExchange exchange) {
+		try {
+			java.net.InetSocketAddress address = exchange.getRemoteAddress();
+			if (address == null) {
+				return "?";
+			}
+			return address.getAddress() != null
+					? address.getAddress().getHostAddress() : address.getHostString();
+		} catch (Throwable t) {
+			return "?";
 		}
 	}
 

@@ -117,7 +117,9 @@ public class RadioScreen extends Screen {
 
 		// 重新打开界面时给「上次没拿到图标」的频道一次重试机会：
 		// 服务端补了图标、或者刚才是网络抖动，这一次就能拿到。
-		radiosmile.client.radio.ClientIconLoader.resetMissing();
+		// 同时给已经显示过图的频道登记一次「内容版本校验」：服主换了图时，
+		// 客户端只需要问 5 个字节就知道，不必重下整张。
+		radiosmile.client.radio.ClientIconLoader.onScreenOpened();
 
 		this.searchBox = new EditBox(this.font, centerX - 110, 26, 220, 18,
 				Component.translatable("gui.radio-smile.search"));

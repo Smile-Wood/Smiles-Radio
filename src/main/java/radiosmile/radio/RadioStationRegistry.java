@@ -385,6 +385,9 @@ public final class RadioStationRegistry {
 		// 图标的磁盘缓存以「频道 + 地址」为归属：频道删了、或 icon 换了地址，
 		// 那份缓存就再也不会有人用，这里顺手回收掉，不留垃圾。
 		IconLibrary.retain(stations);
+		// 每次加载/重载都核对一遍远程图标的内容版本：地址没变、图却换了的情况
+		// 只有这样才被发现（客户端在档位够了之后就不再请求了）。
+		IconLibrary.verifyRemote(stations);
 		rebuildCacheIfChanged();
 
 		// 开局把上一次运行的缓存压回当前预算。

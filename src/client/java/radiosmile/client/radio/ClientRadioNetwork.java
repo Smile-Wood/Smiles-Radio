@@ -97,7 +97,12 @@ public final class ClientRadioNetwork {
 				(Minecraft client, ClientPacketListener handler, FriendlyByteBuf buf, PacketSender sender) -> {
 					String stationId = buf.readUtf();
 					byte[] bytes = buf.readByteArray(1 << 20);
-					client.execute(() -> ClientRadioData.acceptIcon(stationId, bytes));
+					// 追加字段：服务端回显请求的档位 + 这张原图的内容版本。
+					// 旧服务端不发这两个字段，读不到就按「默认档 + 无版本」处理，
+					// 客户端会退化成「靠发出时的占位推档位」的老行为。
+					int px = buf.isReadable() ? buf.readVarInt() : 0;
+					String hash = buf.isReadable() ? buf.readUtf(64) : "";
+					client.execute(() -> ClientRadioData.acceptIcon(stationId, bytes, px, hash));
 				});
 
 		// 音频数据块

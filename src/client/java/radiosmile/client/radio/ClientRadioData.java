@@ -113,8 +113,11 @@ public final class ClientRadioData {
 	 *
 	 * <p>服务端已按客户端报的尺寸缩好、并统一转成 PNG；
 	 * 这里只负责解码上屏，不再做缩放。
+	 *
+	 * @param px   服务端回显的档位（客户端据此推进「已显示档位」）
+	 * @param hash 这张原图的内容版本（5 位）；旧服务端不给时是空串
 	 */
-	public static void acceptIcon(String stationId, byte[] bytes) {
+	public static void acceptIcon(String stationId, byte[] bytes, int px, String hash) {
 		if (bytes == null || bytes.length == 0) {
 			// 服务端明确说「没有」：本次会话别再问了（否则每帧一次请求）
 			ClientIconLoader.onIconMissing(stationId);
@@ -131,14 +134,15 @@ public final class ClientRadioData {
 
 			// <b>只升不降</b>：GUI 缩放刚变大时，上一档（更小更糊）的请求可能还在路上，
 			// 回来得比新目标早，把它贴上去就是「先糊一下再清楚」。除非图标内容本身
-			// 换了（invalidate 会打强制替换标记），否则小于当前显示的档一律不用，
-			// 旧图继续拉伸显示，等更大的档到达再换。
-			boolean forced = ClientIconLoader.consumeForcedReplace(stationId);
+			// 换了（invalidate 会打强制替换标记，内容版本变了也算），否则小于当前显示的
+			// 档一律不用，旧图继续拉伸显示，等更大的档到达再换。
+			boolean forced = ClientIconLoader.consumeForcedReplace(stationId)
+					|| ClientIconLoader.isNewContent(stationId, hash);
 			IconSize displayed = ICON_SIZES.get(stationId);
 			if (!forced && displayed != null
 					&& (long) width * height < (long) displayed.width() * displayed.height()) {
 				// 仍要回调：放开 in-flight 占位并推进「已显示档位」，否则阶梯停在这一档。
-				ClientIconLoader.onIconReceived(stationId);
+				ClientIconLoader.onIconReceived(stationId, px, hash);
 				return;
 			}
 
@@ -173,7 +177,7 @@ public final class ClientRadioData {
 			}
 			ICONS.put(stationId, id);
 			ICON_SIZES.put(stationId, new IconSize(width, height));
-			ClientIconLoader.onIconReceived(stationId);
+			ClientIconLoader.onIconReceived(stationId, px, hash);
 		} catch (Exception e) {
 			radiosmile.SmileSRadio.LOGGER.warn("载入频道图标失败 {}", stationId, e);
 			ClientIconLoader.onIconMissing(stationId);

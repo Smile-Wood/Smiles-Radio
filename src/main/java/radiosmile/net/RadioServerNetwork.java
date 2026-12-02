@@ -48,9 +48,11 @@ public final class RadioServerNetwork {
 					// 网络下载最长要等 8 秒，绝不能放在服务端主线程里做
 					// （主线程一停，所有玩家的音频与逻辑都跟着停）。
 					ICON_EXECUTOR.execute(() -> {
-						byte[] bytes = RadioStationRegistry.readIconBytes(findStation(stationId), px);
+						RadioStation station = findStation(stationId);
+						byte[] bytes = RadioStationRegistry.readIconBytes(station, px);
+						String hash = radiosmile.radio.IconLibrary.hash(station);
 						// 发包必须回主线程：Fabric 的网络发送要在服务端线程执行。
-						server.execute(() -> sendIcon(player, stationId, bytes));
+						server.execute(() -> sendIcon(player, stationId, px, hash, bytes));
 					});
 				});
 
@@ -253,13 +255,30 @@ public final class RadioServerNetwork {
 		return null;
 	}
 
-	private static void sendIcon(ServerPlayer player, String stationId, byte[] bytes) {
+	/**
+	 * 回图标。
+	 *
+	 * <p>布局：{@code stationId}、{@code byteArray(bytes)}，之后追加
+	 * {@code varInt(px)} 与 {@code utf(hash)}。
+	 *
+	 * <p><b>为什么追加而不是插在前面</b>：旧客户端只读前两个字段，尾随字节不影响解析；
+	 * 新客户端靠「还有没有可读字节」判断对方给没给。这样 1.0.1 的客户端连新服务端、
+	 * 或新客户端连旧服务端都能正常工作。
+	 *
+	 * <p>{@code px} 回显是必须的：客户端靠它推进「已显示档位」。以前没有这个字段，
+	 * 只能靠发出请求时的占位 + 8 秒超时，超时后响应晚到就找不到档位，
+	 * 于是同一档每隔 8 秒重发一次——高延迟玩家会看到图标反复闪、流量还高。
+	 * {@code hash} 是原图内容版本，客户端据此判断「图换没换」。
+	 */
+	private static void sendIcon(ServerPlayer player, String stationId, int px, String hash, byte[] bytes) {
 		if (player.hasDisconnected() || !ServerPlayNetworking.canSend(player, RadioNetworking.S2C_ICON)) {
 			return;
 		}
 		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
 		buf.writeUtf(stationId);
 		buf.writeByteArray(bytes);
+		buf.writeVarInt(Math.max(0, px));
+		buf.writeUtf(hash == null ? "" : hash);
 		ServerPlayNetworking.send(player, RadioNetworking.S2C_ICON, buf);
 	}
 }
