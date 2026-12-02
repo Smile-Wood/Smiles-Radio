@@ -86,6 +86,17 @@ public final class RemoteAudioCache {
 			java.util.concurrent.ConcurrentHashMap.newKeySet();
 
 	/**
+	 * 「刚给播放端让过路」的 URL。
+	 *
+	 * <p>重新排队不能写在下载线程里：那时 {@link #QUEUED} 里还留着这个地址，
+	 * {@link #requestDownload} 会把它当成「已经排过队」直接忽略，而紧接着
+	 * {@link #downloadOne} 的 finally 又把它移出 QUEUED——这一首就凭空消失了。
+	 * 所以只在这里记一笔，由 finally 移除 QUEUED 之后再重新排队。
+	 */
+	private static final java.util.Set<String> YIELDED =
+			java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+	/**
 	 * 待下载队列：{@code URL -> 播放顺序}（小的先下）。
 	 *
 	 * <h2>为什么按「播放顺序」而不是「入队先后」</h2>
@@ -217,11 +228,11 @@ public final class RemoteAudioCache {
 						return;
 					}
 				}
-				String url = takeNextUrl();
-				if (url == null) {
+				Queued next = takeNextUrl();
+				if (next == null) {
 					return;
 				}
-				downloadOne(url);
+				downloadOne(next);
 			}
 		} finally {
 			synchronized (WORKERS_LOCK) {
@@ -231,10 +242,15 @@ public final class RemoteAudioCache {
 		}
 	}
 
+	/** 队列里取出来的一项：地址 + 它在播放顺序里的位置（让路重排时要用）。 */
+	private record Queued(String url, int order) {
+	}
+
 	/** 下载一首（带校验：若期间已被其它路径下好就直接复用），并在结束后转码。 */
-	private static void downloadOne(String url) {
+	private static void downloadOne(Queued task) {
+		String url = task.url();
 		try {
-			Path local = localFileFor(url);
+			Path local = fetchForQueue(url, task.order());
 			if (local != null) {
 				SmileSRadio.LOGGER.info("网络音频后台下载完成：{}", local.getFileName());
 				// <b>下载完必须立刻转码</b>，这是修复"时序完全乱"的关键一步。
@@ -254,11 +270,21 @@ public final class RemoteAudioCache {
 			SmileSRadio.LOGGER.warn("网络音频后台下载失败：{}", url, error);
 		} finally {
 			QUEUED.remove(url);
+			// 让过路的一首按原播放顺序重新排队：不这么做它就真的从队列里消失了，
+			// 等下次解析 txt 才回来——而那可能是几分钟以后。
+			if (YIELDED.remove(url)) {
+				requestDownload(url, task.order());
+			}
 		}
 	}
 
+	/** 后台队列取一首：带上播放顺序，让路后能按原位重排。 */
+	private static Path fetchForQueue(String url, int order) {
+		return fetch(url, true, order);
+	}
+
 	/** 取出播放顺序最靠前的待下载 URL；队列为空时阻塞等待。 */
-	private static String takeNextUrl() {
+	private static Queued takeNextUrl() {
 		synchronized (PENDING) {
 			while (PENDING.isEmpty()) {
 				try {
@@ -276,7 +302,7 @@ public final class RemoteAudioCache {
 				}
 			}
 			PENDING.remove(best);
-			return best;
+			return new Queued(best, bestOrder);
 		}
 	}
 
@@ -308,12 +334,23 @@ public final class RemoteAudioCache {
 	 * 后者用 {@link #tryAcquire(int)} 非阻塞地能做几个做几个：拿不到足够分片时
 	 * 少切几片照样能下，绝不因此死等（多个任务互相占着一部分额度时，
 	 * 谁都不肯放，硬等就是死锁）。
+	 *
+	 * <h2>「让路」是一条真规则，不只是排队顺序</h2>
+	 * 排队顺序只解决「还没开始的」：如果额度已经被 5 首后台预热占满，
+	 * 播放端仍要等某一首<b>整首</b>下完（几分钟）。所以播放端进入等待时会挂一个
+	 * 「让路票」（{@link #wantYield()}），正在传字节的后台任务在下一个检查点
+	 * 领到票就自己中断、把额度退回来——退回来的那一份正好给播放端。
+	 * 票只会被领走一次，不会出现「五路同时撤退」的浪费。
 	 */
 	private static final class Slots {
 		private int limit = Math.max(1, DownloadConfig.maxConcurrent());
 		private int active;
 		/** 等待中的调用方，按到达顺序（用于「立即要播的排在后台前面」）。 */
 		private final java.util.ArrayDeque<Waiter> waiters = new java.util.ArrayDeque<>();
+		/** 「有人在等额度」的无锁快查：下载循环每个检查点只看这个布尔。 */
+		private volatile boolean demandHint;
+		/** 让路票的时刻：0 表示没有票。 */
+		private long yieldTicket;
 
 		synchronized int limit() {
 			return this.limit;
@@ -325,14 +362,27 @@ public final class RemoteAudioCache {
 		}
 
 		/** 取一个额度；调用方必须在 finally 里 {@link #release(int)}。 */
-		synchronized void acquire(boolean interactive) throws InterruptedException {
-			Waiter me = new Waiter(interactive);
+		synchronized void acquire(GrowingDownload job) throws InterruptedException {
+			Waiter me = new Waiter(job);
 			this.waiters.addLast(me);
+			if (job.isInteractive()) {
+				// 新来的播放请求要抢在后面的后台等待者之前
+				notifyAll();
+			}
 			try {
 				while (!canEnter(me)) {
-					wait();
+					if (job.isInteractive()) {
+						wantYield();
+					}
+					// 500ms 兜底：任务可能在等待期间被提权（后台预热 -> 正在播放）
+					wait(500L);
 				}
 				this.active++;
+				if (job.isInteractive()) {
+					// 目的已经达到，票作废
+					this.demandHint = false;
+					this.yieldTicket = 0L;
+				}
 			} finally {
 				this.waiters.remove(me);
 				// 自己走了也可能给别人腾出了「前面没有高优先级」的条件
@@ -342,6 +392,10 @@ public final class RemoteAudioCache {
 
 		/** 非阻塞地再取最多 {@code max} 个额度，返回真正拿到的数量。 */
 		synchronized int tryAcquire(int max) {
+			if (interactiveWaiting()) {
+				// 播放端正等着额度：分片不许把剩下的全吃掉
+				return 0;
+			}
 			int got = 0;
 			while (got < max && this.active < this.limit) {
 				this.active++;
@@ -358,6 +412,55 @@ public final class RemoteAudioCache {
 			notifyAll();
 		}
 
+		/** 有任务被提权：唤醒等待者按新优先级重判。 */
+		synchronized void wake() {
+			notifyAll();
+		}
+
+		/** 下载循环的快查：值不值得去领让路票。 */
+		boolean demandHint() {
+			return this.demandHint;
+		}
+
+		synchronized void wantYield() {
+			this.demandHint = true;
+			this.yieldTicket = System.currentTimeMillis();
+		}
+
+		/**
+		 * 领一张让路票：领到的那一路应当立刻收摊、退回额度。
+		 *
+		 * <p>票只发一次；而且必须确认「确实还有播放端在等」——否则刚响应完就会
+		 * 被后台任务白白浪费一次已经下了一半的传输。
+		 */
+		boolean claimYield() {
+			if (!this.demandHint) {
+				return false;
+			}
+			synchronized (this) {
+				if (!this.demandHint) {
+					return false;
+				}
+				this.demandHint = false;
+				if (!interactiveWaiting() || System.currentTimeMillis() - this.yieldTicket > 15_000L) {
+					this.yieldTicket = 0L;
+					return false;
+				}
+				this.yieldTicket = 0L;
+				return true;
+			}
+		}
+
+		/** 还有没有「马上要播」的调用方在等额度。 */
+		private boolean interactiveWaiting() {
+			for (Waiter other : this.waiters) {
+				if (other.job != null && other.job.isInteractive()) {
+					return true;
+				}
+			}
+			return false;
+		}
+
 		/**
 		 * 能不能进：额度没满，且<b>排在我前面的等待者里没有「马上要播」的</b>。
 		 *
@@ -369,26 +472,26 @@ public final class RemoteAudioCache {
 			if (this.active >= this.limit) {
 				return false;
 			}
-			if (me.interactive) {
+			if (me.job != null && me.job.isInteractive()) {
 				return true;
 			}
 			for (Waiter other : this.waiters) {
 				if (other == me) {
 					return true;
 				}
-				if (other.interactive) {
+				if (other.job != null && other.job.isInteractive()) {
 					return false;
 				}
 			}
 			return true;
 		}
 
-		/** 等待者：只需要记住「是不是马上要播」。 */
+		/** 等待者：只需要拿到任务本身，优先级可能被中途改掉（见 {@link GrowingDownload#promote()}）。 */
 		private static final class Waiter {
-			private final boolean interactive;
+			private final GrowingDownload job;
 
-			Waiter(boolean interactive) {
-				this.interactive = interactive;
+			Waiter(GrowingDownload job) {
+				this.job = job;
 			}
 		}
 	}
@@ -562,6 +665,13 @@ public final class RemoteAudioCache {
 	 * @param waitComplete {@code true} 等整个文件下完；{@code false} 等「够开播」即可
 	 */
 	private static Path fetch(String url, boolean waitComplete) {
+		return fetch(url, waitComplete, Integer.MAX_VALUE);
+	}
+
+	/**
+	 * @param playOrder 播放顺序；让路后按它重新排队（{@link Integer#MAX_VALUE} 表示不关心）
+	 */
+	private static Path fetch(String url, boolean waitComplete, int playOrder) {
 		Path dir = remoteDir();
 		if (dir == null || url == null || url.isBlank()) {
 			return null;
@@ -598,9 +708,14 @@ public final class RemoteAudioCache {
 		boolean interactive = !waitComplete;
 		GrowingDownload job = ACTIVE.compute(url, (key, existing) -> {
 			if (existing != null && !existing.isDone()) {
+				if (interactive) {
+					// 后台预热已经建好了任务，玩家现在切到了这一首：
+					// 就地提权，让它插到后台队的前面（否则还要等一整首下完）。
+					existing.promote();
+				}
 				return existing;
 			}
-			GrowingDownload created = new GrowingDownload(url, dir, id, ext, interactive);
+			GrowingDownload created = new GrowingDownload(url, dir, id, ext, interactive, playOrder);
 			created.start();
 			return created;
 		});
@@ -622,6 +737,47 @@ public final class RemoteAudioCache {
 	 */
 	public static boolean isGrowing(Path file) {
 		return file != null && GROWING.containsKey(absolute(file));
+	}
+
+	/**
+	 * <b>「已排进下载队列、但还没轮到开下」的跳过标识</b>。
+	 *
+	 * <p>语义对应播放编排的规则：列表 12345 里若第 1 首正在下载（渐进式已发布）、
+	 * 第 4 首还在队列里等额度，则这一轮的播放顺序就是 1、2、3、5——
+	 * 第 4 首<b>本轮直接跳过</b>，等它哪轮真正下好了自然回到轮里。
+	 *
+	 * <p>判据（三个条件同时成立才算「排队未开下」）：
+	 * <ol>
+	 *   <li>文件在远程缓存目录里——本地音频永远返回 {@code false}；</li>
+	 *   <li>没有校验包（.proof）——有校验包就是完整缓存，随时可播；</li>
+	 *   <li>不在 {@link #GROWING} 里——在长说明已有任务在为它补字节，
+	 *       属于「正在下载」，应当走渐进式播放而不是跳过。</li>
+	 * </ol>
+	 *
+	 * <p>剩余的状态正是「在队列里等」：任务还卡在下载额度上没连上游、
+	 * 或上次崩溃留下的半截文件在等重下——这轮播它只会打开半截文件立刻读到头，
+	 * 既没有声音又打乱轮内时序，不如干脆跳过。
+	 */
+	public static boolean isQueuedUnstarted(Path file) {
+		if (file == null) {
+			return false;
+		}
+		Path dir = remoteDir();
+		if (dir == null) {
+			return false;
+		}
+		Path a = absolute(file);
+		if (!a.startsWith(absolute(dir))) {
+			return false;
+		}
+		if (GROWING.containsKey(a)) {
+			return false;
+		}
+		String name = a.getFileName().toString();
+		int dot = name.lastIndexOf('.');
+		String stem = dot > 0 ? name.substring(0, dot) : name;
+		return !Files.isRegularFile(a.resolveSibling(stem + ".proof"))
+				&& Files.isRegularFile(a);
 	}
 
 	/** 该文件所属下载任务声明的<b>整首时长</b>（毫秒）；没有任务或算不出时返回 {@code -1}。 */
@@ -751,6 +907,14 @@ public final class RemoteAudioCache {
 	private static final long FAST_MIN_TOTAL_BYTES = 1024L * 1024;
 
 	/**
+	 * 后台下载「让路检查」的颗粒度：每传这么多字节看一眼有没有播放端在等额度。
+	 *
+	 * <p>取 256&nbsp;KB：太小会让每个分块都进一次锁，太大则让路慢半拍。
+	 * 检查本身是无锁的布尔读，只有真的要让路时才去领票。
+	 */
+	private static final long YIELD_CHECK_BYTES = 256L * 1024;
+
+	/**
 	 * 在 txt 播放列表里把某个"流式传输"的地址<b>注释掉</b>。
 	 *
 	 * <p>等价于 {@code commentOutInTxt(url, "流式传输，无法缓存")}，见后者。
@@ -866,8 +1030,16 @@ public final class RemoteAudioCache {
 		private final Path dir;
 		private final String id;
 		private final String urlExt;
-		/** 「马上要播」的任务优先拿下载额度（见 {@link Slots}）。 */
-		private final boolean interactive;
+		/** 它在播放顺序里的位置：让路之后要按原位置重新排队，不能掉到队尾。 */
+		private final int playOrder;
+		/**
+		 * 「马上要播」的任务优先拿下载额度（见 {@link Slots}）。
+		 *
+		 * <p>不是 final：后台预热可能先把任务建起来，玩家随后切到那一首——
+		 * 这时必须能把已经存在的任务<b>提权</b>，否则它仍然排在后台队里等，
+		 * 表现就是「切到一首正在排队的歌还要卡十几秒」。
+		 */
+		private volatile boolean interactive;
 
 		private volatile boolean done;
 		private volatile boolean failed = true;
@@ -875,6 +1047,8 @@ public final class RemoteAudioCache {
 		private volatile Path proof;
 		private volatile Path published;
 		private volatile Path finished;
+		/** 本次任务是不是「给播放端腾额度」主动中断的：要按原顺序重新排队。 */
+		private volatile boolean yielded;
 		/** 服务器声明的总字节数；未知为 -1。 */
 		private volatile long totalBytes = -1L;
 		/** 由头部算出的整首时长；算不出为 -1（此时不提前发布）。 */
@@ -884,12 +1058,31 @@ public final class RemoteAudioCache {
 		/** 本任务当前持有的下载额度数（基础 1 个 + 快速下载额外要到的分片数）。 */
 		private int slots;
 
-		GrowingDownload(String url, Path dir, String id, String urlExt, boolean interactive) {
+		GrowingDownload(String url, Path dir, String id, String urlExt, boolean interactive, int playOrder) {
 			this.url = url;
 			this.dir = dir;
 			this.id = id;
 			this.urlExt = urlExt;
 			this.interactive = interactive;
+			this.playOrder = playOrder;
+		}
+
+		boolean isInteractive() {
+			return this.interactive;
+		}
+
+		/**
+		 * 提权成「马上要播」并唤醒等待者。
+		 *
+		 * <p>后台预热已经把任务建起来（此时它可能正卡在 {@link Slots#acquire} 里），
+		 * 玩家切到这一首时走的就是这里：优先级当场生效，不需要取消重建。
+		 */
+		void promote() {
+			if (this.interactive) {
+				return;
+			}
+			this.interactive = true;
+			SLOTS.wake();
 		}
 
 		void start() {
@@ -936,7 +1129,7 @@ public final class RemoteAudioCache {
 			// <b>真正的并发上限在这里</b>：调度线程只管排队，连上游之前必须拿到额度。
 			// 拿不到就等着——队列可以很长，但同时连出去的连接数必须受控。
 			try {
-				SLOTS.acquire(this.interactive);
+				SLOTS.acquire(this);
 				this.slots = 1;
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
@@ -1115,6 +1308,18 @@ public final class RemoteAudioCache {
 				// 新文件落盘后立即按预算压缩，保证「一边下一边删旧的」，
 				// 而不是攒到下次启动才发现超了（那时磁盘可能早就满了）。
 				CacheBudget.enforceRemote(this.dir, RemoteAudioCache::isProtected);
+			} catch (Yielded e) {
+				// <b>让路</b>：播放端在等额度，这次不算失败，也不留半截文件。
+				// 删除后由 {@link #downloadOne} 按原来的播放顺序重新排队，
+				// 等播放端那首开了头再继续。
+				try {
+					Files.deleteIfExists(temp);
+				} catch (IOException ignored) {
+					// 删不掉就留给下次覆盖
+				}
+				this.yielded = true;
+				YIELDED.add(this.url);
+				SmileSRadio.LOGGER.debug("后台下载先让路给正在播放的曲目：{}", this.url);
 			} catch (IOException e) {
 				SmileSRadio.LOGGER.warn("下载网络音频失败：{}", this.url, e);
 				for (Path path : new Path[] {temp, this.target}) {
@@ -1155,6 +1360,7 @@ public final class RemoteAudioCache {
 		private Progress downloadSequential(HttpURLConnection conn, Path temp, long declared,
 				RemoteMedia.Info info) throws IOException {
 			long written = 0;
+			long nextYieldCheck = YIELD_CHECK_BYTES;
 			boolean released = false;
 			OutputStream out = Files.newOutputStream(temp);
 			try {
@@ -1174,6 +1380,14 @@ public final class RemoteAudioCache {
 						}
 						out.write(buf, 0, n);
 						written += n;
+						// 播放端在等额度就收摊：已经发布出去的（released）不让，
+						// 那说明这一首已经在播了，让路只会把自己掐断。
+						if (!released && !this.interactive && written >= nextYieldCheck) {
+							nextYieldCheck = written + YIELD_CHECK_BYTES;
+							if (SLOTS.demandHint() && SLOTS.claimYield()) {
+								throw new Yielded();
+							}
+						}
 						if (written > MAX_CACHE_BYTES) {
 							throw new IOException("超过缓存上限 " + MAX_CACHE_BYTES + " 字节");
 						}
@@ -1250,6 +1464,9 @@ public final class RemoteAudioCache {
 						if (cause instanceof RangeUnsupported unsupported) {
 							throw unsupported;
 						}
+						if (cause instanceof Yielded given) {
+							throw given;
+						}
 						throw cause instanceof IOException io ? io
 								: new IOException("分片下载失败：" + cause, cause);
 					}
@@ -1274,6 +1491,7 @@ public final class RemoteAudioCache {
 				}
 				long expected = end - start + 1;
 				long pos = start;
+				long nextYieldCheck = start + YIELD_CHECK_BYTES;
 				byte[] buf = new byte[64 * 1024];
 				try (InputStream in = conn.getInputStream();
 						java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(
@@ -1286,6 +1504,12 @@ public final class RemoteAudioCache {
 						}
 						channel.write(java.nio.ByteBuffer.wrap(buf, 0, n), pos);
 						pos += n;
+						if (!this.interactive && pos >= nextYieldCheck) {
+							nextYieldCheck = pos + YIELD_CHECK_BYTES;
+							if (SLOTS.demandHint() && SLOTS.claimYield()) {
+								throw new Yielded();
+							}
+						}
 					}
 				}
 				if (pos - start != expected) {
@@ -1322,6 +1546,18 @@ public final class RemoteAudioCache {
 		private static final class RangeUnsupported extends IOException {
 			RangeUnsupported() {
 				super("源站不支持 Range 请求");
+			}
+		}
+
+		/**
+		 * 主动让路：播放端在等下载额度，后台任务从这里中断。
+		 *
+		 * <p>不是错误：调用方会删掉半截文件、按原播放顺序重新排队，
+		 * 等播放端那首拿到额度之后自己会再轮上。
+		 */
+		private static final class Yielded extends IOException {
+			Yielded() {
+				super("让出下载额度给正在播放的曲目");
 			}
 		}
 

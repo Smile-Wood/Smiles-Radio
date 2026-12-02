@@ -155,25 +155,40 @@ public final class PlaylistAudioSource implements AudioSource {
 		if (file == null) {
 			return false;
 		}
-		AudioSource opened = openTrack(file, nextIndex);
-		if (opened == null) {
-			// 这一首打不开（文件被删/尚在转码）：跳过它继续找，最多绕一整轮
-			int probeRound = nextRound;
-			int probe = nextIndex;
-			for (int i = 0; i < size - 1; i++) {
-				probe++;
-				if (probe >= size) {
-					probe = 0;
-					probeRound++;
-				}
-				AudioSource retry = openTrack(this.timeline.fileAt(probeRound, probe), probe);
-				if (retry != null) {
-					return this.swapTo(probeRound, probe, retry);
-				}
+		// 高优先级修复：还在下载队列里排队、没轮到开下的歌<b>本轮直接跳过</b>。
+		// 列表 12345、1 正在下载、4 还在队列：这一轮播的就是 1、2、3、5。
+		// 打开半截文件只会立刻读到头（没有声音还打乱轮内时序），不如干脆跳过；
+		// 等它哪轮真正下好了，自然回到轮里。
+		if (RemoteAudioCache.isQueuedUnstarted(file)) {
+			SmileSRadio.LOGGER.info("播放列表跳过仍在下载队列中的曲目：第 {}/{} 首（{}）",
+					nextIndex + 1, this.timeline.size(), file.getFileName());
+		} else {
+			AudioSource opened = openTrack(file, nextIndex);
+			if (opened != null) {
+				return this.swapTo(nextRound, nextIndex, opened);
 			}
-			return false;
 		}
-		return this.swapTo(nextRound, nextIndex, opened);
+		// 这一首打不开（文件被删/尚在转码/仍在排队）：跳过它继续找，最多绕一整轮
+		int probeRound = nextRound;
+		int probe = nextIndex;
+		for (int i = 0; i < size - 1; i++) {
+			probe++;
+			if (probe >= size) {
+				probe = 0;
+				probeRound++;
+			}
+			Path probeFile = this.timeline.fileAt(probeRound, probe);
+			if (RemoteAudioCache.isQueuedUnstarted(probeFile)) {
+				SmileSRadio.LOGGER.info("播放列表跳过仍在下载队列中的曲目：第 {}/{} 首（{}）",
+						probe + 1, this.timeline.size(), probeFile.getFileName());
+				continue;
+			}
+			AudioSource retry = openTrack(probeFile, probe);
+			if (retry != null) {
+				return this.swapTo(probeRound, probe, retry);
+			}
+		}
+		return false;
 	}
 
 	private boolean swapTo(int newRound, int newIndex, AudioSource opened) {
