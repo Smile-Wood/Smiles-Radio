@@ -384,7 +384,19 @@ public final class FileAudioSource implements AudioSource {
 		if (maxBytes <= 0) {
 			return new byte[0];
 		}
-		byte[] buffer = new byte[maxBytes];
+		// <b>数据末尾 ≠ 文件末尾</b>：下载缓存按整首大小预分配磁盘空间（见
+		// RemoteAudioCache 的中12改动），文件长度恒等于整首大小，
+		// 后面那一段是零填充而不是音频。EOF 必须按「连续有效字节数」判断，
+		// 否则会把预分配的零当音频推给客户端（表现为一阵刺耳的杂音）。
+		long limit = this.raf.length();
+		if (RemoteAudioCache.isGrowing(this.file)) {
+			limit = Math.min(limit, RemoteAudioCache.validBytes(this.file));
+		}
+		long pos = this.raf.getFilePointer();
+		if (pos >= limit) {
+			return null;
+		}
+		byte[] buffer = new byte[(int) Math.min(maxBytes, limit - pos)];
 		int read = this.raf.read(buffer);
 		if (read <= 0) {
 			return null;

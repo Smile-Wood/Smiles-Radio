@@ -71,6 +71,8 @@ public final class RemoteStationFiles {
 		if (stations == null || stations.isEmpty()) {
 			return;
 		}
+		// 排队前先清一次崩溃残留（预分配但没下完的文件），见 RemoteAudioCache#sweepIncomplete
+		RemoteAudioCache.sweepIncomplete();
 		boolean queued = false;
 		for (RadioStation station : stations) {
 			if (station == null || !station.isStreaming()) {

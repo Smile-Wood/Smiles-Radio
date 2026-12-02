@@ -249,6 +249,8 @@ public final class RemoteAudioCache {
 	/** 下载一首（带校验：若期间已被其它路径下好就直接复用），并在结束后转码。 */
 	private static void downloadOne(Queued task) {
 		String url = task.url();
+		boolean failed = false;
+		boolean permanent = false;
 		try {
 			Path local = fetchForQueue(url, task.order());
 			if (local != null) {
@@ -265,46 +267,213 @@ public final class RemoteAudioCache {
 				AudioTranscoder.preheat(List.of(local));
 				// 完成后清 txt 解析缓存，让下次解析把它并入可播列表
 				radiosmile.radio.TxtPlaylist.clearCache();
+			} else {
+				failed = true;
+				permanent = isPermanentGiveUp(url);
 			}
 		} catch (Throwable error) {
 			SmileSRadio.LOGGER.warn("网络音频后台下载失败：{}", url, error);
+			failed = true;
 		} finally {
 			QUEUED.remove(url);
 			// 让过路的一首按原播放顺序重新排队：不这么做它就真的从队列里消失了，
 			// 等下次解析 txt 才回来——而那可能是几分钟以后。
 			if (YIELDED.remove(url)) {
 				requestDownload(url, task.order());
+			} else if (failed && !permanent) {
+				// <b>失败自动重排队</b>：以前失败后要等下一次 txt 解析才回来，
+				// 而解析只在订阅/换台/重载时触发——上游抖一下，这首就可能
+				// 整个会话都下不回来。这里带退避自动补几轮；判定为「永久失败」
+				// 的（4xx 已注释、超限、磁盘放不下）不重试，别对死地址空转。
+				scheduleRetry(url, task.order());
 			}
 		}
 	}
+
+	/** 失败重试：最多 {@value #MAX_RETRY_ATTEMPTS} 次，间隔按次数翻倍（30s 起）。 */
+	private static final int MAX_RETRY_ATTEMPTS = 3;
+	private static final long RETRY_BASE_DELAY_MS = 30_000L;
+	/** 失败次数的记仇窗口：超过这么久没再失败就清零（上游可能已经修好了）。 */
+	private static final long RETRY_WINDOW_MS = 10 * 60_000L;
+	/** URL -> 重试时刻（到点前 takeNextUrl 不碰它）。 */
+	private static final java.util.Map<String, Long> RETRY_AT =
+			new java.util.concurrent.ConcurrentHashMap<>();
+	/** URL -> [失败次数, 上次失败时刻]。 */
+	private static final java.util.Map<String, long[]> FAIL_COUNT =
+			new java.util.concurrent.ConcurrentHashMap<>();
+
+	private static void scheduleRetry(String url, int order) {
+		long[] record = FAIL_COUNT.compute(url, (key, old) -> {
+			long now = System.currentTimeMillis();
+			if (old == null || now - old[1] > RETRY_WINDOW_MS) {
+				return new long[] {1, now};
+			}
+			old[0]++;
+			old[1] = now;
+			return old;
+		});
+		if (record[0] > MAX_RETRY_ATTEMPTS) {
+			SmileSRadio.LOGGER.warn("网络音频连续 {} 次下载失败，本轮放弃（下次解析列表时会再试）：{}",
+					record[0], url);
+			FAIL_COUNT.remove(url);
+			return;
+		}
+		long delay = RETRY_BASE_DELAY_MS << (record[0] - 1);
+		RETRY_AT.put(url, System.currentTimeMillis() + delay);
+		requestDownload(url, order);
+	}
+
+	/**
+	 * 该 URL 刚才那次失败是不是「不值得再试」的永久性失败。
+	 *
+	 * <p>下载线程在确定失败原因时会把它记进 {@link #PERMANENT_FAILED}：
+	 * 4xx 已自动注释、被判定为直播流、超过体积上限、磁盘放不下——
+	 * 这些重试一万次也是同样结果；5xx/超时/断流这类暂时性故障才会重试。
+	 */
+	private static boolean isPermanentGiveUp(String url) {
+		return PERMANENT_FAILED.remove(url);
+	}
+
+	/** 本次进程里被判定为「永久失败」的 URL（只影响紧接着的一次重试判断）。 */
+	private static final java.util.Set<String> PERMANENT_FAILED =
+			java.util.concurrent.ConcurrentHashMap.newKeySet();
 
 	/** 后台队列取一首：带上播放顺序，让路后能按原位重排。 */
 	private static Path fetchForQueue(String url, int order) {
 		return fetch(url, true, order);
 	}
 
-	/** 取出播放顺序最靠前的待下载 URL；队列为空时阻塞等待。 */
+	/**
+	 * 取出播放顺序最靠前的待下载 URL；队列为空时阻塞等待。
+	 *
+	 * <p><b>每次取任务前都重新轮询一遍当前的播放列表</b>，把队列顺序刷新成
+	 * 「现在的列表里谁排最前」：txt 会在播放期间被服主增删曲目，解析时记下的
+	 * 行序很快就会过时——马上要播的那首必须永远最先下载。
+	 */
 	private static Queued takeNextUrl() {
-		synchronized (PENDING) {
-			while (PENDING.isEmpty()) {
-				try {
-					PENDING.wait(1000L);
-				} catch (InterruptedException e) {
-					return null;
+		while (true) {
+			synchronized (PENDING) {
+				while (PENDING.isEmpty()) {
+					try {
+						PENDING.wait(1000L);
+					} catch (InterruptedException e) {
+						return null;
+					}
 				}
 			}
-			String best = null;
-			int bestOrder = Integer.MAX_VALUE;
-			for (java.util.Map.Entry<String, Integer> entry : PENDING.entrySet()) {
-				if (entry.getValue() < bestOrder) {
-					bestOrder = entry.getValue();
-					best = entry.getKey();
+			refreshOrdering();
+			synchronized (PENDING) {
+				String best = null;
+				int bestOrder = Integer.MAX_VALUE;
+				long now = System.currentTimeMillis();
+				for (java.util.Map.Entry<String, Integer> entry : PENDING.entrySet()) {
+					// 到不了重试时刻的先放一边；全都在等就回外层再等一秒
+					Long retryAt = RETRY_AT.get(entry.getKey());
+					if (retryAt != null && retryAt > now) {
+						continue;
+					}
+					if (entry.getValue() < bestOrder) {
+						bestOrder = entry.getValue();
+						best = entry.getKey();
+					}
 				}
+				if (best == null) {
+					// 全都在等重试时刻：等一秒再轮询，不要空转
+					try {
+						PENDING.wait(1000L);
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+						return null;
+					}
+					continue;
+				}
+				RETRY_AT.remove(best);
+				PENDING.remove(best);
+				return new Queued(best, bestOrder);
 			}
-			PENDING.remove(best);
-			return new Queued(best, bestOrder);
 		}
 	}
+
+	/**
+	 * 按当前播放列表刷新下载排序。
+	 *
+	 * <p>对每个 txt 频道现取一次「网络条目的行序」（不下载、只读文本），
+	 * 同一 URL 取各列表里最靠前的行序；已经不在任何列表里的挪到最后。
+	 * 队列空转一次的成本只有几次小文件读取，换来的是「下一首要播的永远最先下」。
+	 */
+	private static void refreshOrdering() {
+		java.util.Map<String, Integer> fresh = new java.util.HashMap<>();
+		try {
+			for (RadioStation station : RadioStationRegistry.stations()) {
+				if (station == null || station.isStreaming()) {
+					continue;
+				}
+				Path txt = RadioStationRegistry.playlistTxtOf(station);
+				if (txt == null) {
+					continue;
+				}
+				for (java.util.Map.Entry<String, Integer> entry
+						: TxtPlaylist.networkOrder(txt).entrySet()) {
+					fresh.merge(entry.getKey(), entry.getValue(), Math::min);
+				}
+			}
+		} catch (Throwable t) {
+			SmileSRadio.debug("刷新下载排序失败（沿用原顺序）：{}", t.toString());
+			return;
+		}
+		if (fresh.isEmpty()) {
+			return;
+		}
+		synchronized (PENDING) {
+			for (String url : PENDING.keySet()) {
+				Integer order = fresh.get(url);
+				PENDING.put(url, order != null ? order : Integer.MAX_VALUE);
+			}
+		}
+	}
+
+	/**
+	 * 启动清扫：删掉上次进程崩溃留下的<b>预分配但没下完</b>的缓存文件。
+	 *
+	 * <p>预分配让「文件存在」不再等于「数据完整」：半截文件没有校验包（.proof），
+	 * 后面整段是零填充，一旦被当成缓存播出去就是一片噪声。完整文件必定有
+	 * .proof（下载收尾必然写），所以「没有 .proof 的都是垃圾」，开服时清一次
+	 * 最安全——那时还没有任何下载任务在跑。
+	 */
+	public static void sweepIncomplete() {
+		if (!SWEEP_DONE.compareAndSet(false, true)) {
+			return;
+		}
+		Path dir = remoteDir();
+		if (dir == null) {
+			// 目录还不可用（比如配置还没加载）：允许下次再试
+			SWEEP_DONE.set(false);
+			return;
+		}
+		try (java.util.stream.Stream<Path> files = Files.list(dir)) {
+			for (Path path : (Iterable<Path>) files::iterator) {
+				if (!Files.isRegularFile(path) || GROWING.containsKey(absolute(path))) {
+					continue;
+				}
+				String name = path.getFileName().toString();
+				// 校验包自己与元信息永远保留：它们是「完整」的判据来源
+				if (name.endsWith(".proof") || name.endsWith(".json")) {
+					continue;
+				}
+				int dot = name.lastIndexOf('.');
+				String stem = dot > 0 ? name.substring(0, dot) : name;
+				boolean hasProof = Files.isRegularFile(dir.resolve(stem + ".proof"));
+				if (name.endsWith(".tmp") || !hasProof) {
+					Files.deleteIfExists(path);
+				}
+			}
+		} catch (Throwable t) {
+			SmileSRadio.LOGGER.debug("清扫未完成的下载缓存失败：{}", t.toString());
+		}
+	}
+
+	private static final java.util.concurrent.atomic.AtomicBoolean SWEEP_DONE =
+			new java.util.concurrent.atomic.AtomicBoolean();
 
 	/**
 	 * 下载额度：<b>全进程</b>同时进行的下载数上限（配置项 {@code max_concurrent_downloads}）。
@@ -503,7 +672,7 @@ public final class RemoteAudioCache {
 					.filter(p -> {
 						String n = p.getFileName().toString();
 						return n.startsWith(id + ".") && !n.endsWith(".proof")
-								&& !n.endsWith(".downloading");
+								&& !n.endsWith(".tmp");
 					})
 					.findFirst().orElse(null);
 		} catch (IOException e) {
@@ -740,23 +909,20 @@ public final class RemoteAudioCache {
 	}
 
 	/**
-	 * <b>「已排进下载队列、但还没轮到开下」的跳过标识</b>。
+	 * <b>「已排进下载队列、但还没下完」的跳过标识</b>。
 	 *
 	 * <p>语义对应播放编排的规则：列表 12345 里若第 1 首正在下载（渐进式已发布）、
 	 * 第 4 首还在队列里等额度，则这一轮的播放顺序就是 1、2、3、5——
 	 * 第 4 首<b>本轮直接跳过</b>，等它哪轮真正下好了自然回到轮里。
 	 *
-	 * <p>判据（三个条件同时成立才算「排队未开下」）：
+	 * <p>判据直接用 {@link #QUEUED}（队列本身就是标识，不再另造一套状态）：
 	 * <ol>
 	 *   <li>文件在远程缓存目录里——本地音频永远返回 {@code false}；</li>
-	 *   <li>没有校验包（.proof）——有校验包就是完整缓存，随时可播；</li>
 	 *   <li>不在 {@link #GROWING} 里——在长说明已有任务在为它补字节，
-	 *       属于「正在下载」，应当走渐进式播放而不是跳过。</li>
+	 *       属于「正在下载」，应当走渐进式播放而不是跳过；</li>
+	 *   <li>QUEUED 里有某个 URL 的缓存 id 与该文件同名——它已排进队列还没下完
+	 *       （可能卡在额度上、也可能是崩溃残留等重下），本轮跳过。</li>
 	 * </ol>
-	 *
-	 * <p>剩余的状态正是「在队列里等」：任务还卡在下载额度上没连上游、
-	 * 或上次崩溃留下的半截文件在等重下——这轮播它只会打开半截文件立刻读到头，
-	 * 既没有声音又打乱轮内时序，不如干脆跳过。
 	 */
 	public static boolean isQueuedUnstarted(Path file) {
 		if (file == null) {
@@ -767,17 +933,18 @@ public final class RemoteAudioCache {
 			return false;
 		}
 		Path a = absolute(file);
-		if (!a.startsWith(absolute(dir))) {
-			return false;
-		}
-		if (GROWING.containsKey(a)) {
+		if (!a.startsWith(absolute(dir)) || GROWING.containsKey(a)) {
 			return false;
 		}
 		String name = a.getFileName().toString();
 		int dot = name.lastIndexOf('.');
 		String stem = dot > 0 ? name.substring(0, dot) : name;
-		return !Files.isRegularFile(a.resolveSibling(stem + ".proof"))
-				&& Files.isRegularFile(a);
+		for (String url : QUEUED) {
+			if (cacheIdFor(url).equals(stem)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/** 该文件所属下载任务声明的<b>整首时长</b>（毫秒）；没有任务或算不出时返回 {@code -1}。 */
@@ -790,6 +957,25 @@ public final class RemoteAudioCache {
 	public static long declaredSize(Path file) {
 		GrowingDownload job = jobOf(file);
 		return job == null || job.totalBytes <= 0 ? -1L : job.totalBytes;
+	}
+
+	/**
+	 * 该文件从开头起<b>连续有效</b>的字节数（真正的数据末尾）。
+	 *
+	 * <p>预分配让文件长度恒等于整首大小，但后面的字节是零填充；
+	 * 读端（{@code FileAudioSource}）必须以本方法的结果为 EOF 判据，
+	 * 否则会把预分配的零当音频推给客户端。
+	 */
+	public static long validBytes(Path file) {
+		GrowingDownload job = jobOf(file);
+		if (job != null) {
+			return job.validBytes;
+		}
+		try {
+			return Files.isRegularFile(file) ? Files.size(file) : 0L;
+		} catch (IOException e) {
+			return 0L;
+		}
 	}
 
 	private static GrowingDownload jobOf(Path file) {
@@ -1021,7 +1207,7 @@ public final class RemoteAudioCache {
 	 * </ul>
 	 *
 	 * <h2>发布（publish）是什么</h2>
-	 * 下载先写 {@code <id>.downloading}；写满 {@link #PUBLISH_BYTES} 且能算出整首时长时，
+	 * 下载先按整首大小预分配 {@code <id>.tmp}（Steam 式预留磁盘空间）；写满 {@link #PUBLISH_BYTES} 且能算出整首时长时，
 	 * 原子改名成正式文件名，并把任务登记进 {@link #GROWING}——读端据此知道
 	 * 「读到末尾只是暂时没有，等下还会有」。剩下没下完的字节继续往同一个文件追加。
 	 */
@@ -1047,6 +1233,15 @@ public final class RemoteAudioCache {
 		private volatile Path proof;
 		private volatile Path published;
 		private volatile Path finished;
+		/**
+		 * 文件开头起<b>连续有效</b>的字节数。
+		 *
+		 * <p>预分配之后文件长度恒等于整首大小，读端不能再拿「文件长度」当数据末尾——
+		 * 那后面是预分配的零填充，不是音频。读端据此判断真正的 EOF（见
+		 * {@code FileAudioSource} 的读循环）。只有顺序下载会渐进发布，
+		 * 因此这里只在顺序路径上推进；分片下载在全部到齐前不发布。
+		 */
+		private volatile long validBytes;
 		/** 本次任务是不是「给播放端腾额度」主动中断的：要按原顺序重新排队。 */
 		private volatile boolean yielded;
 		/** 服务器声明的总字节数；未知为 -1。 */
@@ -1137,7 +1332,7 @@ public final class RemoteAudioCache {
 				return;
 			}
 			HttpURLConnection conn = null;
-			Path temp = this.dir.resolve(this.id + ".downloading");
+			Path temp = this.dir.resolve(this.id + ".tmp");
 			try {
 				// 1) 先判定性质：直播流永远下不完，绝不能进缓存。
 				//    判据看响应头（icy-metaint / Content-Length / Content-Range），
@@ -1148,6 +1343,7 @@ public final class RemoteAudioCache {
 							"网络地址是流式传输（{}），已在 txt 中自动注释并跳过：{}",
 							info.reason(), this.url);
 					markStreamingInTxt(this.url);
+					PERMANENT_FAILED.add(this.url);
 					return;
 				}
 
@@ -1175,6 +1371,7 @@ public final class RemoteAudioCache {
 						SmileSRadio.LOGGER.warn(
 								"网络音频源已失效（HTTP {}），已在 txt 中自动注释并跳过：{}", code, this.url);
 						commentOutInTxt(this.url, "HTTP " + code + "，源文件已失效");
+						PERMANENT_FAILED.add(this.url);
 					} else {
 						// 5xx / 408 / 429：上游故障或限流，属于暂时性问题，
 						// <b>绝不能</b>因为一次失败就去改配置文件。
@@ -1195,12 +1392,14 @@ public final class RemoteAudioCache {
 					SmileSRadio.LOGGER.warn(
 							"网络地址是流式传输（无文件长度），已在 txt 中自动注释并跳过：{}", this.url);
 					markStreamingInTxt(this.url);
+					PERMANENT_FAILED.add(this.url);
 					return;
 				}
 				if (declared > MAX_CACHE_BYTES) {
 					SmileSRadio.LOGGER.warn("网络音频过大（{} MB > 上限 {} MB），拒绝缓存：{}",
 							declared / 1024 / 1024, MAX_CACHE_BYTES / 1024 / 1024, this.url);
 					markStreamingInTxt(this.url);
+					PERMANENT_FAILED.add(this.url);
 					return;
 				}
 				// 光看「现在能不能写」不够：余量 900MB 时写一个 300MB 的文件，
@@ -1209,9 +1408,15 @@ public final class RemoteAudioCache {
 					SmileSRadio.LOGGER.warn(
 							"磁盘余量不足以再放这个文件（需要 {} MB，{}），跳过下载：{}",
 							declared / 1024 / 1024, CacheBudget.describe(), this.url);
+					PERMANENT_FAILED.add(this.url);
 					return;
 				}
 				this.totalBytes = declared;
+
+				// <b>预分配磁盘空间</b>（Steam 式）：先把临时文件占到整首大小，
+				// 之后顺序/分片下载都往相应位置填数据。好处是下到一半磁盘满了
+				// 会立刻报错，而不是像「边下边长」那样最后才发现放不下。
+				preallocate(temp, declared);
 
 				// 快速下载：先把<b>能要到的</b>额度要来，再按额度切片。
 				// 要不到足够的片也没关系——少切几片照样下（见 Slots#tryAcquire 的说明）。
@@ -1362,7 +1567,12 @@ public final class RemoteAudioCache {
 			long written = 0;
 			long nextYieldCheck = YIELD_CHECK_BYTES;
 			boolean released = false;
-			OutputStream out = Files.newOutputStream(temp);
+			// 文件已按整首大小预分配好：<b>绝不能</b>用默认的 TRUNCATE_EXISTING 打开，
+			// 否则预分配就被截回 0，「预留磁盘空间」的意义全无。显式给 CREATE+WRITE，
+			// 写指针从 0 开始顺序前进，文件长度恒等于 declared。
+			OutputStream out = Files.newOutputStream(temp,
+					java.nio.file.StandardOpenOption.CREATE,
+					java.nio.file.StandardOpenOption.WRITE);
 			try {
 				try (InputStream in = conn.getInputStream()) {
 					byte[] buf = new byte[8192];
@@ -1380,6 +1590,7 @@ public final class RemoteAudioCache {
 						}
 						out.write(buf, 0, n);
 						written += n;
+						this.validBytes = written;
 						// 播放端在等额度就收摊：已经发布出去的（released）不让，
 						// 那说明这一首已经在播了，让路只会把自己掐断。
 						if (!released && !this.interactive && written >= nextYieldCheck) {
@@ -1398,7 +1609,7 @@ public final class RemoteAudioCache {
 							// 后面边播边补就永远追得上。
 							this.canPublish = this.durationMillis > 0L && declared > PUBLISH_BYTES;
 							if (this.canPublish && written >= PUBLISH_BYTES) {
-								out = release(out, temp);
+								out = release(out, temp, written);
 								released = true;
 							}
 						}
@@ -1406,7 +1617,7 @@ public final class RemoteAudioCache {
 				}
 			} catch (IOException e) {
 				// 中途失败也要把句柄关干净：Windows 上没关的文件删不掉，
-				// 会在 cache/remote 里留下一个永远清不掉的 .downloading。
+				// 会在 cache/remote 里留下一个永远清不掉的 .tmp。
 				try {
 					out.close();
 				} catch (IOException ignored) {
@@ -1563,8 +1774,12 @@ public final class RemoteAudioCache {
 
 		/**
 		 * 发布：把已写好的部分原子改名为正式文件，登记「还在长」，返回可以继续追加的输出流。
+		 *
+		 * <p>文件已按整首大小预分配，所以续写<b>不能</b>用 APPEND（会写到文件末尾之外，
+		 * 长度校验随之失效），必须定位到「已写到的位置」继续填充。
 		 */
-		private OutputStream release(OutputStream out, Path temp) throws IOException {
+		private OutputStream release(OutputStream out, Path temp, long writtenSoFar)
+				throws IOException {
 			out.close();
 			Files.move(temp, this.target, StandardCopyOption.REPLACE_EXISTING);
 			GROWING.put(absolute(this.target), this);
@@ -1577,7 +1792,34 @@ public final class RemoteAudioCache {
 			// 这一条刚刚从「未缓存」变成「可播」：让 txt 解析结果重算一次，
 			// 否则含本地曲目的列表会因为结果被缓存而一直把它排除在外（表现为「跳过」）。
 			TxtPlaylist.clearCache();
-			return Files.newOutputStream(this.target, java.nio.file.StandardOpenOption.APPEND);
+			java.io.RandomAccessFile raf =
+					new java.io.RandomAccessFile(this.target.toFile(), "rw");
+			raf.seek(writtenSoFar);
+			return new OutputStream() {
+				@Override
+				public void write(int b) throws IOException {
+					raf.write(b);
+				}
+
+				@Override
+				public void write(byte[] b, int off, int len) throws IOException {
+					raf.write(b, off, len);
+				}
+
+				@Override
+				public void close() throws IOException {
+					raf.close();
+				}
+			};
+		}
+
+		/** 按声明的总大小把临时文件占到位（预分配磁盘空间）；失败即放弃本次下载。 */
+		private void preallocate(Path temp, long declared) {
+			try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(temp.toFile(), "rw")) {
+				raf.setLength(declared);
+			} catch (IOException e) {
+				throw new IllegalStateException("预分配 " + declared + " 字节失败：" + temp, e);
+			}
 		}
 
 		/**

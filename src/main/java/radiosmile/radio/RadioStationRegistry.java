@@ -1525,6 +1525,17 @@ public final class RadioStationRegistry {
 	}
 
 	/**
+	 * 该频道的 txt 播放列表文件；不是列表频道或文件不存在返回 {@code null}。
+	 *
+	 * <p>供下载调度实时轮询（{@code RemoteAudioCache#refreshOrdering}）使用。
+	 */
+	public static Path playlistTxtOf(RadioStation station) {
+		Path path = resolveAudioPath(station);
+		return path != null && Files.isRegularFile(path) && TxtPlaylist.isTxtPlaylist(path)
+				? path : null;
+	}
+
+	/**
 	 * 解析 {@code file} 字段指向的路径。
 	 *
 	 * <p>既可能是单个音频文件，也可能是一个目录（播放列表模式）。

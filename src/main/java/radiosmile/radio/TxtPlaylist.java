@@ -97,6 +97,9 @@ public final class TxtPlaylist {
 		if (txt == null || !Files.isRegularFile(txt)) {
 			return null;
 		}
+		// 开服后第一次碰到列表前先清一次崩溃残留（预分配但没下完的文件），
+		// 必须发生在任何下载排队之前——见 RemoteAudioCache#sweepIncomplete。
+		RemoteAudioCache.sweepIncomplete();
 		String key = txt.toAbsolutePath() + "|"
 				+ RadioStationRegistry.quickHash(txt);
 		Parsed hit = CACHE.get(key);
@@ -108,6 +111,49 @@ public final class TxtPlaylist {
 			CACHE.put(key, parsed);
 		}
 		return parsed;
+	}
+
+	/**
+	 * 只读文本、<b>不下载</b>：列出该 txt 里全部网络条目的播放行序。
+	 *
+	 * <p>专供下载调度实时轮询用（{@code RemoteAudioCache#refreshOrdering}）：
+	 * 每次下载线程取下一个任务前都按它刷新排序，保证「马上要播的永远最先下载」。
+	 * 行序语义与 {@link #parse} 完全一致（打乱开关行不占位、注释与空行跳过）。
+	 */
+	public static java.util.LinkedHashMap<String, Integer> networkOrder(Path txt) {
+		java.util.LinkedHashMap<String, Integer> order = new java.util.LinkedHashMap<>();
+		if (txt == null || !Files.isRegularFile(txt)) {
+			return order;
+		}
+		List<String> lines;
+		try {
+			lines = stripBom(Files.readAllLines(txt, StandardCharsets.UTF_8));
+		} catch (IOException e) {
+			return order;
+		}
+		boolean firstContentLine = true;
+		int playOrder = 0;
+		for (String raw : lines) {
+			String line = raw == null ? "" : raw.trim();
+			int hash = indexOfLineComment(line);
+			if (hash >= 0) {
+				line = line.substring(0, hash).trim();
+			}
+			if (line.isEmpty()) {
+				continue;
+			}
+			if (firstContentLine) {
+				firstContentLine = false;
+				if (parseShuffleFlag(line) != null) {
+					continue;
+				}
+			}
+			if (line.startsWith("http://") || line.startsWith("https://")) {
+				order.putIfAbsent(line, playOrder);
+			}
+			playOrder++;
+		}
+		return order;
 	}
 
 	/** 清空解析缓存（配置重载时调用，确保 txt 内容变更能立即生效）。 */
