@@ -96,9 +96,9 @@ public final class RadioCommand {
 		CommandSourceStack source = context.getSource();
 		MinecraftServer server = source.getServer();
 
-		// <b>扫描异步、reload 延后</b>：先在后台做 hash 对比（无变化直接跳过）
-		// 与网络校验预热，扫完才回主线程执行正式 reload——
-		// 命令线程不再被「每条网络地址一次 Range 请求」卡住好几秒。
+		// <b>扫描异步、reload 延后</b>：先在后台做 hash 对比与网络校验预热，
+		// 扫完才回主线程执行正式 reload——命令线程不再被
+		// 「每条网络地址一次 Range 请求」卡住好几秒。
 		source.sendSuccess(() -> Component.translatable("command.radio-smile.reloading"), false);
 		RadioStationRegistry.beginReloadScan(
 				server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT),
@@ -106,15 +106,16 @@ public final class RadioCommand {
 		return 0;
 	}
 
-	/** 异步扫描完成后的正式 reload（主线程执行；{@code changed}=配置相对上次加载有变化）。 */
+	/**
+	 * 异步扫描完成后的正式 reload（主线程执行；{@code changed}=配置相对上次加载有变化）。
+	 *
+	 * <p><b>无论有无变化都执行完整 reload</b>：计时基准一重置，正在听的订阅就必须
+	 * 重建才能对齐新基准——只重置基准不重建，老听众停在原地、新加入的听众从头开始，
+	 * 同一频道直接失步。扫描早已异步化，重建（重新打开文件）只是毫秒级操作，
+	 * 没有值得为它引入「半套 reload」的理由。
+	 * {@code changed} 只影响提示语：「无变化」时告诉服主这次纯粹是重置进度。
+	 */
 	private static void finishReload(CommandSourceStack source, boolean changed) {
-		if (!changed) {
-			// hash 对比完全一致：重建时间轴、重置订阅、重置计时基准全是白费——
-			// 如实告诉服主「没有东西可重载」，也让「想重置进度」的人知道该改配置。
-			source.sendSuccess(() -> Component.translatable(
-					"command.radio-smile.reloaded_skipped"), false);
-			return;
-		}
 		MinecraftServer server = source.getServer();
 
 		RadioStationRegistry.load(server.getWorldPath(
@@ -132,8 +133,10 @@ public final class RadioCommand {
 
 		int count = RadioStationRegistry.stations().size();
 		long epoch = RadioStationRegistry.startEpochMillis();
-		source.sendSuccess(() -> Component.translatable(
-				"command.radio-smile.reloaded", count, epoch), true);
+		String key = changed
+				? "command.radio-smile.reloaded"
+				: "command.radio-smile.reloaded_unchanged";
+		source.sendSuccess(() -> Component.translatable(key, count, epoch), true);
 	}
 
 	/**

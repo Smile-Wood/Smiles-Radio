@@ -406,7 +406,7 @@ public final class RadioStationRegistry {
 		// 每次加载 / 重载都重置播放计时基准
 		startEpochMillis = System.currentTimeMillis();
 		// 记下本次加载的配置指纹：下次 /radio reload 先做 hash 对比，
-		// 无变化就直接跳过整套重建（见 beginReloadScan）。
+		// 结果只用于提示语（「有变化的重载」还是「纯粹重置进度」）。
 		lastFingerprint = computeFingerprint();
 		SmileSRadio.LOGGER.info("电台配置已加载：{} 个频道（另有 {} 个配置无效已隐藏），计时基准 {}",
 				stations.size(), invalid.size(), startEpochMillis);
@@ -433,9 +433,9 @@ public final class RadioStationRegistry {
 	 *   <li><b>异步（本方法）</b>：
 	 *     <ul>
 	 *       <li><b>hash 对比</b>——遍历配置目录（排除派生缓存），对每个文件算
-	 *           {@link #quickHash}（文件头 + 大小，不读整文件），与上次加载的指纹比对；
-	 *           <b>完全一致就直接跳过正式 reload</b>——配置一个字节都没动，
-	 *           重建时间轴、重置订阅全是白费；</li>
+	 *           {@link #quickHash}（文件头 + 大小，不读整文件），与上次加载的指纹比对。
+	 *           结果<b>只用于提示语</b>（告诉服主这次是「有变化的重载」还是
+	 *           「纯粹重置进度」），不改变 reload 是否执行；</li>
 	 *       <li><b>网络校验预热</b>——把所有 txt 里的网络地址先在后台做一遍
 	 *           {@link RemoteAudioCache#cachedFileIfValid(String, boolean)}
 	 *           （结果进 VERIFIED 缓存，TTL 10 分钟），正式 reload 主线程上
@@ -445,9 +445,9 @@ public final class RadioStationRegistry {
 	 *       订阅重建 + 客户端通知——到这里都是快路径了。</li>
 	 * </ol>
 	 *
-	 * <p>指纹对比跳过有一个语义代价：重载会顺带重置播放计时基准，
-	 * 「无变化就跳过」意味着那次 reload 不会重置进度。这是刻意的——
-	 * 服主想强制重置时改一下任意配置文件（或用 {@code /radio reload <频道>}）即可。
+	 * <p>正式 reload <b>无论有无变化都执行</b>：计时基准一重置，正在听的订阅
+	 * 必须重建才能对齐（只重置基准不重建会让同频道新老听众失步）；
+	 * 重建只是重新打开文件，毫秒级，见 {@code RadioCommand#finishReload}。
 	 *
 	 * @param worldRoot 世界存档根目录（透传给正式 reload）
 	 * @param onScanDone 扫描完成回调；参数 {@code changed} = 配置自上次加载后是否有变化。
@@ -459,17 +459,14 @@ public final class RadioStationRegistry {
 			try {
 				changed = !computeFingerprint().equals(lastFingerprint);
 			} catch (Throwable t) {
-				// 扫描自身出错时宁可多做一次 reload，也不能卡住不回调
 				SmileSRadio.LOGGER.warn("重载前扫描失败，按有变化处理", t);
 				changed = true;
 			}
-			if (changed) {
-				try {
-					prewarmNetworkVerification();
-				} catch (Throwable t) {
-					// 预热失败不影响正确性：正式 reload 会自己再做一遍校验
-					SmileSRadio.LOGGER.debug("网络校验预热失败（reload 会自行重试）：{}", t.toString());
-				}
+			try {
+				prewarmNetworkVerification();
+			} catch (Throwable t) {
+				// 预热失败不影响正确性：正式 reload 会自己再做一遍校验
+				SmileSRadio.LOGGER.debug("网络校验预热失败（reload 会自行重试）：{}", t.toString());
 			}
 			onScanDone.accept(changed);
 		});

@@ -21,7 +21,7 @@
 	"config.radio-smile.fastIcon.tip": "Uses BETA tech to make icons appear sooner; may cause extra disk I/O and traffic",
 	"command.radio-smile.reloaded": "Radio config reloaded: %s station(s), playback progress reset (epoch %s)",
 	"command.radio-smile.reloading": "Scanning config changes in background (hash diff + network pre-verify)...",
-	"command.radio-smile.reloaded_skipped": "Config unchanged, reload skipped (playback progress not reset; touch any config file or use /radio reload <station> to force)",
+	"command.radio-smile.reloaded_unchanged": "Config unchanged, playback progress reset (%s station(s), epoch %s)",
 	"command.radio-smile.status": "Current: %s station(s), epoch %s",
 	"command.radio-smile.status.http_on": "HTTP high-quality audio service: enabled, port %s",
 	"command.radio-smile.status.http_failed": "HTTP high-quality audio service: enabled in config but not running (check the startup failure in the log)",
