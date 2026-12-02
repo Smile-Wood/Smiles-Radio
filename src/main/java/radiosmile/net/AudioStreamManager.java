@@ -37,6 +37,70 @@ public final class AudioStreamManager {
 	private static final Map<UUID, AudioSubscription> SUBSCRIPTIONS = new ConcurrentHashMap<>();
 
 	/**
+	 * 注册「下载中途放弃」监听（低21）。
+	 *
+	 * <p>一首正在渐进式播放的网络音频下载失败时，{@code RemoteAudioCache}
+	 * 会保留有效字节并通知到这里。找出<b>正在播这个文件</b>的订阅者，
+	 * 给对应玩家发 {@code S2C_TRACK_ABORT}——客户端据此播一声换碟音，
+	 * 告诉玩家「刚才那首没放完，跳碟了」。
+	 */
+	static {
+		radiosmile.radio.RemoteAudioCache.addAbortListener(AudioStreamManager::notifyTrackAborted);
+	}
+
+	/** 下载中止回调：定位受影响的订阅并发通知。 */
+	private static void notifyTrackAborted(java.nio.file.Path target) {
+		if (target == null) {
+			return;
+		}
+		for (AudioSubscription sub : SUBSCRIPTIONS.values()) {
+			if (sub.player().hasDisconnected()) {
+				continue;
+			}
+			AudioSource source = sub.source();
+			if (!(source instanceof radiosmile.radio.PlaylistAudioSource playlist)) {
+				continue;
+			}
+			Path playing = playlist.currentFile();
+			if (playing == null || !isSameDownloadedTrack(target, playing)) {
+				continue;
+			}
+			sendTrackAbort(sub.player(), sub.pos(), sub.station().id());
+		}
+	}
+
+	/**
+	 * 判断「正在播放的文件」是不是「下载中止的那首」。
+	 *
+	 * <p>播放端拿到的是时间轴选好的推流文件——可能是下载产物本身
+	 * （{@code <id>.mp3}），也可能是它的转码兄弟档（{@code <id>.192.mp3}）。
+	 * 两者共享同一个文件名主干（{@code <id>} = URL 缓存 id），按主干匹配；
+	 * 本地文件与其它频道命中不了这个规则，不会误报。
+	 */
+	private static boolean isSameDownloadedTrack(Path aborted, Path playing) {
+		String abortedName = aborted.getFileName().toString();
+		int dot = abortedName.lastIndexOf('.');
+		String stem = dot > 0 ? abortedName.substring(0, dot) : abortedName;
+		String playingName = playing.getFileName().toString();
+		return playingName.equals(abortedName)
+				|| playingName.startsWith(stem + ".")
+				&& playingName.endsWith(".mp3");
+	}
+
+	/** 下发「曲目下载中断、播放进程已跳下一首」通知。 */
+	private static void sendTrackAbort(ServerPlayer player, BlockPos pos, String stationId) {
+		if (player.hasDisconnected() || !ServerPlayNetworking.canSend(player, RadioNetworking.S2C_TRACK_ABORT)) {
+			return;
+		}
+		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+		buf.writeBlockPos(pos == null ? BlockPos.ZERO : pos);
+		buf.writeUtf(stationId == null ? "" : stationId);
+		ServerPlayNetworking.send(player, RadioNetworking.S2C_TRACK_ABORT, buf);
+		SmileSRadio.LOGGER.info("已通知 {}：{} 的曲目下载中断，已跳下一首",
+				player.getName().getString(), stationId);
+	}
+
+	/**
 	 * 网络电台订阅状态机。
 	 *
 	 * <p><b>架构约定（用户明确）</b>：网络电台的音频流由<b>客户端自己从上游拉取</b>，

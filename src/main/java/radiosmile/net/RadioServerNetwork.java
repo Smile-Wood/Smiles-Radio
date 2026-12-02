@@ -270,15 +270,55 @@ public final class RadioServerNetwork {
 	 * 于是同一档每隔 8 秒重发一次——高延迟玩家会看到图标反复闪、流量还高。
 	 * {@code hash} 是原图内容版本，客户端据此判断「图换没换」。
 	 */
+	/**
+	 * 回图标（低24：<b>大图分片</b>）。
+	 *
+	 * <p>分片规则（等分）：≤8KB 一包；8–32KB 分 4 片；更大分 8 片（末片可短）。
+	 * 8KB 是「16px 小图」的量级，一包发完没有意义拆；256 档约 42KB 的图
+	 * 一包塞进主线程序列化压力不小，多人同时要图标时会把推送线程卡出尖峰，
+	 * 分片后每包只有几 KB，与音频块同量级、可以穿插发送。
+	 *
+	 * <p>布局：<b>≤8KB 走老布局</b>（{@code stationId, byteArray, varInt(px), utf(hash)}），
+	 * 旧客户端照常解析；更大的图在老布局后面追加
+	 * {@code varInt(partIndex), varInt(partTotal), varInt(totalSize)}，
+	 * 当前包的字节数组只是<b>其中一片</b>。旧客户端拿到半张 PNG 会解码失败、
+	 * 当成没有图标——可接受：新旧版本同一 jar 发布，混合版本本就是边缘场景，
+	 * 而且新客户端连老服务端（单包小图）完全正常。
+	 */
 	private static void sendIcon(ServerPlayer player, String stationId, int px, String hash, byte[] bytes) {
 		if (player.hasDisconnected() || !ServerPlayNetworking.canSend(player, RadioNetworking.S2C_ICON)) {
 			return;
 		}
-		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
-		buf.writeUtf(stationId);
-		buf.writeByteArray(bytes);
-		buf.writeVarInt(Math.max(0, px));
-		buf.writeUtf(hash == null ? "" : hash);
-		ServerPlayNetworking.send(player, RadioNetworking.S2C_ICON, buf);
+		int total = bytes.length;
+		int pieces = total <= SINGLE_PACKET_MAX ? 1 : (total <= FOUR_PART_MAX ? 4 : 8);
+		if (pieces == 1) {
+			FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+			buf.writeUtf(stationId);
+			buf.writeByteArray(bytes);
+			buf.writeVarInt(Math.max(0, px));
+			buf.writeUtf(hash == null ? "" : hash);
+			ServerPlayNetworking.send(player, RadioNetworking.S2C_ICON, buf);
+			return;
+		}
+		int chunk = (total + pieces - 1) / pieces;
+		for (int index = 0; index < pieces; index++) {
+			int from = index * chunk;
+			int to = Math.min(total, from + chunk);
+			byte[] part = java.util.Arrays.copyOfRange(bytes, from, to);
+			FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+			buf.writeUtf(stationId);
+			buf.writeByteArray(part);
+			buf.writeVarInt(Math.max(0, px));
+			buf.writeUtf(hash == null ? "" : hash);
+			buf.writeVarInt(index);
+			buf.writeVarInt(pieces);
+			buf.writeVarInt(total);
+			ServerPlayNetworking.send(player, RadioNetworking.S2C_ICON, buf);
+		}
 	}
+
+	/** ≤ 8KB 的图标一包发完（老布局兼容线）。 */
+	private static final int SINGLE_PACKET_MAX = 8 * 1024;
+	/** 8–32KB 分 4 片，超过分 8 片。 */
+	private static final int FOUR_PART_MAX = 32 * 1024;
 }

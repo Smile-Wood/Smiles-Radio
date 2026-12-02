@@ -114,6 +114,36 @@ public final class RemoteAudioCache {
 	private static final java.util.LinkedHashMap<String, Integer> PENDING =
 			new java.util.LinkedHashMap<>();
 
+	/**
+	 * 「下载中途放弃已发布半截文件」的监听者（低21）。
+	 *
+	 * <p>下载失败且已经发布过（正在渐进式播放的那一首），旧的处置是把文件删掉；
+	 * 现在改成保留有效部分、通知播放端跳下一首。监听者（{@code AudioStreamManager}）
+	 * 收到文件路径后，找出正在播这一首的订阅者下发 {@code S2C_TRACK_ABORT}，
+	 * 客户端据此播一声合成换碟音。
+	 */
+	private static final java.util.concurrent.CopyOnWriteArrayList<java.util.function.Consumer<Path>>
+			ABORT_LISTENERS = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+	/** 注册下载中止监听者（调用方持强引用，随服务端生命周期常驻）。 */
+	public static void addAbortListener(java.util.function.Consumer<Path> listener) {
+		ABORT_LISTENERS.add(listener);
+	}
+
+	private static void fireAborted(Path target) {
+		if (target == null) {
+			return;
+		}
+		for (java.util.function.Consumer<Path> listener : ABORT_LISTENERS) {
+			try {
+				listener.accept(target);
+			} catch (Throwable t) {
+				SmileSRadio.LOGGER.debug("下载中止监听者处理失败：{}", t.toString());
+			}
+		}
+	}
+
+
 	/** 调度线程（只负责取任务、起工作线程，自己不下载）。 */
 	private static volatile Thread dispatcher;
 
@@ -1476,23 +1506,15 @@ public final class RemoteAudioCache {
 					written = progress.written();
 					released = progress.released();
 				}
-				// 长度校验：声明的和实际写到的不一致，说明下载被截断了。
-				// 已发布的部分此时必须删掉——它是一个不完整文件，留着会被当缓存播出去。
-				if (declared > 0 && written != declared) {
-					SmileSRadio.LOGGER.warn("网络音频下载不完整（{}/{} 字节），丢弃：{}",
-							written, declared, this.url);
-					Files.deleteIfExists(temp);
-					if (released) {
-						Files.deleteIfExists(this.target);
-						// 已经发布出去的那个路径此时已被删除：等待中的调用方
-						// 必须看到「失败」，而不是拿到一个不存在的文件。
-						synchronized (this) {
-							this.published = null;
-							notifyAll();
-						}
-					}
-					return;
-				}
+			// 长度校验：声明的和实际写到的不一致，说明下载被截断了。
+			// （低21）已发布的部分<b>不再删除</b>——播放端可能正持有这个文件读半截，
+			// Windows 上也删不掉。改成截到有效长度并通知播放端跳曲。
+			if (declared > 0 && written != declared) {
+				SmileSRadio.LOGGER.warn("网络音频下载不完整（{}/{} 字节）：{}", written, declared, this.url);
+				Files.deleteIfExists(temp);
+				abortPublished();
+				return;
+			}
 				if (!released) {
 					prepareTarget(null, 0, info);
 					Files.move(temp, this.target, StandardCopyOption.REPLACE_EXISTING);
@@ -1527,15 +1549,13 @@ public final class RemoteAudioCache {
 				SmileSRadio.LOGGER.debug("后台下载先让路给正在播放的曲目：{}", this.url);
 			} catch (IOException e) {
 				SmileSRadio.LOGGER.warn("下载网络音频失败：{}", this.url, e);
-				for (Path path : new Path[] {temp, this.target}) {
-					if (path == null) {
-						continue;
-					}
-					try {
-						Files.deleteIfExists(path);
-					} catch (IOException ignored) {
-						// 清理失败无妨，下次会覆盖
-					}
+				// （低21）已发布出去的半截文件<b>不再删除</b>：播放端可能正持有它。
+				// 截到有效长度、通知播放端跳曲，文件本体留给启动清扫/预算回收。
+				abortPublished();
+				try {
+					Files.deleteIfExists(temp);
+				} catch (IOException ignored) {
+					// 清理失败无妨，下次会覆盖
 				}
 			} finally {
 				if (conn != null) {
@@ -1555,6 +1575,50 @@ public final class RemoteAudioCache {
 				SLOTS.release(this.slots);
 				this.slots = 0;
 			}
+		}
+
+		/**
+		 * 下载中途放弃<b>已经发布过的</b>半截文件（低21）。
+		 *
+		 * <p>旧做法是把 target 直接删掉，问题有二：播放端此刻可能正持有这个文件
+		 * （Windows 上删不掉，留下清不掉的半截），而且删掉等于把正在播的那首硬掐断。
+		 * 现在的处置：
+		 * <ol>
+		 *   <li><b>截断到有效长度</b>——预分配让文件长度恒等于整首大小，任务移出
+		 *       {@link #GROWING} 后读端只能按文件长度判 EOF，不截的话预分配的
+		 *       零填充会被当成音频推出一串杂音；</li>
+		 *   <li>{@code published = null + notifyAll}——等待中的调用方如实看到失败；</li>
+		 *   <li>触发中止监听者——播放编排会顺着 EOF 跳下一首
+		 *       （{@code swapTo} 关闭旧源、释放文件句柄），订阅者收到换曲提示。</li>
+		 * </ol>
+		 * 文件本体保留（无 .proof，启动清扫与缓存预算会回收）。
+		 */
+		private void abortPublished() {
+			Path target = this.target;
+			if (target == null || this.published == null) {
+				// 还没发布过：磁盘上只有 .tmp，由调用方清理，无需惊动播放端
+				return;
+			}
+			long valid = Math.max(0L, this.validBytes);
+			try {
+				if (Files.isRegularFile(target) && Files.size(target) > valid) {
+					try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(
+							target, java.nio.file.StandardOpenOption.WRITE)) {
+						channel.truncate(valid);
+					}
+				}
+			} catch (IOException e) {
+				// 截断失败（极端：句柄被占）：文件按预分配大小留着，读端最多把
+				// 零填充当成尾部数据播一小段杂音，比删掉正在播的文件好得多
+				SmileSRadio.LOGGER.warn("截断半截缓存文件失败，留待清扫回收：{}", target.getFileName());
+			}
+			synchronized (this) {
+				this.published = null;
+				notifyAll();
+			}
+			SmileSRadio.LOGGER.warn("网络音频下载中断，保留 {} KB 有效数据，播放端将跳到下一首：{}",
+					valid / 1024, this.url);
+			fireAborted(target);
 		}
 
 		/**

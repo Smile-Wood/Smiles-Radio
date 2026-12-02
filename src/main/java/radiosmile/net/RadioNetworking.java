@@ -101,6 +101,16 @@ public final class RadioNetworking {
 	 */
 	public static final ResourceLocation S2C_OUTPUT_GAIN = SmileSRadio.id("s2c_output_gain");
 
+	/**
+	 * 「曲目下载中断」通知（低21）。
+	 *
+	 * <p>服务端下载一首网络音频中途失败（已发布的半截用完了）时，播放进程
+	 * 释放该文件并跳到下一首。载荷：方块坐标 + 频道 id。
+	 * 客户端据此在对应收音机方位播一声合成的「换碟音」——告诉玩家
+	 * 刚才是<b>非预期的跳曲</b>（那首没放完），不是设备故障。
+	 */
+	public static final ResourceLocation S2C_TRACK_ABORT = SmileSRadio.id("s2c_track_abort");
+
 	private RadioNetworking() {
 	}
 

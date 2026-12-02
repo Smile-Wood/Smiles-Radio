@@ -102,7 +102,20 @@ public final class ClientRadioNetwork {
 					// 客户端会退化成「靠发出时的占位推档位」的老行为。
 					int px = buf.isReadable() ? buf.readVarInt() : 0;
 					String hash = buf.isReadable() ? buf.readUtf(64) : "";
-					client.execute(() -> ClientRadioData.acceptIcon(stationId, bytes, px, hash));
+					// 低24：大图分片。partTotal > 1 时本包只是一片，
+					// 攒齐才上屏；老服务端/单包小图没有这三个字段，直接处理。
+					int partIndex = buf.isReadable() ? buf.readVarInt() : 0;
+					int partTotal = buf.isReadable() ? buf.readVarInt() : 1;
+					int totalSize = buf.isReadable() ? buf.readVarInt() : bytes.length;
+					if (partTotal <= 1) {
+						client.execute(() -> ClientRadioData.acceptIcon(stationId, bytes, px, hash));
+						return;
+					}
+					byte[] full = assembleIconPart(stationId, px, hash, totalSize,
+							partIndex, partTotal, bytes);
+					if (full != null) {
+						client.execute(() -> ClientRadioData.acceptIcon(stationId, full, px, hash));
+					}
 				});
 
 		// 音频数据块
@@ -224,6 +237,20 @@ public final class ClientRadioNetwork {
 						// 给一个更长的窗；上限由 PcmSink 自己钳住
 						// （TRANSITION_SILENCE_MAX_MILLIS），真坏掉的台仍会按时响底噪。
 						radiosmile.client.audio.PcmSink.INSTANCE.beginTransitionSilence(2000);
+					});
+				});
+
+		// 曲目下载中断（低21）：服务端播放进程已释放文件并跳到下一首。
+		// 客户端在对应收音机的方位播一声合成的「换碟音」——提示这次是非预期跳曲。
+		ClientPlayNetworking.registerGlobalReceiver(RadioNetworking.S2C_TRACK_ABORT,
+				(Minecraft client, ClientPacketListener handler, FriendlyByteBuf buf, PacketSender sender) -> {
+					net.minecraft.core.BlockPos pos = buf.readBlockPos();
+					String stationId = buf.readUtf();
+					client.execute(() -> {
+						radiosmile.client.audio.PcmSink.INSTANCE.playDiscChange(
+								pos == null || pos.equals(net.minecraft.core.BlockPos.ZERO) ? null : pos);
+						radiosmile.SmileSRadio.LOGGER.info(
+								"{} 的曲目下载中断，播放已跳到下一首（换碟音已提示）", stationId);
 					});
 				});
 
@@ -542,5 +569,69 @@ public final class ClientRadioNetwork {
 		buf.writeUtf(stationId);
 		buf.writeVarInt(Math.max(0, px));
 		ClientPlayNetworking.send(RadioNetworking.C2S_REQUEST_ICON, buf);
+	}
+
+	// ------------------------------------------------------------------
+	// S2C_ICON 分片组装（低24）
+	// ------------------------------------------------------------------
+
+	/** 进行中的图标组包：键 = {@code stationId|px}。 */
+	private static final java.util.concurrent.ConcurrentHashMap<String, IconAssembly> ICON_PARTS =
+			new java.util.concurrent.ConcurrentHashMap<>();
+
+	/** 一张图的组包状态。 */
+	private static final class IconAssembly {
+		final byte[] data;
+		final String hash;
+		final java.util.BitSet received;
+		final long createdAt = System.currentTimeMillis();
+
+		IconAssembly(int totalSize, String hash) {
+			this.data = new byte[totalSize];
+			this.hash = hash;
+			this.received = new java.util.BitSet();
+		}
+	}
+
+	/**
+	 * 收到一片：写入组包缓冲，齐了返回完整字节，否则返回 {@code null}。
+	 *
+	 * <p>键用 {@code stationId|px}：同一频道的同一档不会并发两份（客户端
+	 * {@code IN_FLIGHT} 保证同时只有一个请求在飞），重发/新内容会用
+	 * 新的 {@code totalSize/hash} 覆盖旧缓冲，不会拼错。
+	 */
+	private static byte[] assembleIconPart(String stationId, int px, String hash,
+			int totalSize, int partIndex, int partTotal, byte[] chunk) {
+		// 先清掉过期组包：某一片丢了（丢包/断线）缓冲会永远等不齐，10 秒后作废
+		long now = System.currentTimeMillis();
+		ICON_PARTS.values().removeIf(a -> now - a.createdAt > 10_000L);
+		String key = stationId + "|" + px;
+		IconAssembly assembly = ICON_PARTS.compute(key, (k, existing) -> {
+			if (existing != null && existing.hash.equals(hash)
+					&& existing.data.length == totalSize) {
+				return existing;
+			}
+			// 内容变了 / 上次的没拼完就换了内容：从头来
+			return new IconAssembly(totalSize, hash);
+		});
+		if (partIndex < 0 || partIndex >= partTotal) {
+			ICON_PARTS.remove(key);
+			return null;
+		}
+		// 服务端是「等分」：每片长度 = ceil(total/pieces)，末片可短。
+		// 用 totalSize 与 partTotal 反推本片应在的偏移，不依赖片长。
+		int pieceSize = (totalSize + partTotal - 1) / partTotal;
+		int offset = Math.min(partIndex * pieceSize, totalSize);
+		int copy = Math.min(chunk.length, totalSize - offset);
+		if (copy <= 0) {
+			return null;
+		}
+		System.arraycopy(chunk, 0, assembly.data, offset, copy);
+		assembly.received.set(partIndex);
+		if (assembly.received.cardinality() < partTotal) {
+			return null;
+		}
+		ICON_PARTS.remove(key);
+		return assembly.data;
 	}
 }

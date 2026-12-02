@@ -228,7 +228,7 @@ public final class HttpAudioServer {
 				return;
 			}
 			String path = exchange.getRequestURI().getRawPath();
-			IconRequest request = parseIconPath(path);
+			IconRequest request = parseIconPath(path, exchange.getRequestURI().getRawQuery());
 			if (request == null) {
 				sendJson(exchange, 400, "{\"error\":\"bad_station\"}");
 				return;
@@ -663,34 +663,53 @@ public final class HttpAudioServer {
 	}
 
 	/**
-	 * 解析 {@code /icon/<频道 id>[/<像素>][/hashonly]}。
+	 * 解析 {@code /icon/<频道 id>[?px=<像素>][&hashonly]}。
 	 *
-	 * <p>频道 id 里允许出现斜杠，所以尺寸只能从<b>最后一段</b>认：
-	 * 只有它是纯数字时才当成尺寸，否则整段都是 id。
-	 * 尾部还可以再跟一段 {@code hashonly}（只回 5 位内容版本，不回图）；
-	 * 也可以写成查询串 {@code ?hashonly}，两种都支持。
+	 * <p><b>px 与 hashonly 现在都是查询参数（低22）</b>：老形式是把尺寸写在路径末段，
+	 * 但频道 id 里允许出现斜杠、还可能以数字结尾——{@code /icon/91.2/128} 里
+	 * 到底哪个是 id 哪个是尺寸说不清，最后一段纯数字的猜测会把 {@code 91.2/128}
+	 * 这种 id 吃掉尾巴。查询串跟在 {@code ?} 后面，id 无论长什么样都无歧义。
+	 *
+	 * <p>老客户端的路径形式仍然兼容：最后一段是 {@code hashonly} 当作只问版本；
+	 * 再往前一段是 {@code 1-3} 位纯数字才当作尺寸（此时 id 以数字结尾的老问题依旧，
+	 * 但新客户端不会再构造这种 URL，只影响没升级的老客户端）。
 	 *
 	 * @return 解析失败（空 id、编码异常）返回 {@code null}
 	 */
-	static IconRequest parseIconPath(String rawPath) {
+	static IconRequest parseIconPath(String rawPath, String rawQuery) {
 		// 必须正好是 /icon 或 /icon/...；否则 /iconfoo 会被当成 /icon/foo
 		if (rawPath == null || (!rawPath.equals("/icon") && !rawPath.startsWith("/icon/"))) {
 			return null;
 		}
 		String rest = stripTrailingSlashes(rawPath.length() > 5 ? rawPath.substring(6) : "");
+		int px = 0;
 		boolean hashOnly = false;
+		// 查询参数优先：?px=128&hashonly。老形式的歧义根源就是「从路径里猜」，
+		// 查询串没有这个问题，所以一旦出现就以它为准。
+		for (String part : rawQuery == null ? new String[0] : rawQuery.split("&")) {
+			if (part.equalsIgnoreCase("hashonly")) {
+				hashOnly = true;
+			} else if (part.startsWith("px=")) {
+				String value = part.substring(3);
+				if (value.matches("\\d{1,3}")) {
+					px = Integer.parseInt(value);
+				}
+			}
+		}
+		// 老路径形式兜底（未升级的客户端）
 		int slash = rest.lastIndexOf('/');
 		if (slash >= 0 && rest.substring(slash + 1).equalsIgnoreCase("hashonly")) {
 			hashOnly = true;
 			rest = stripTrailingSlashes(rest.substring(0, slash));
 		}
-		int px = 0;
-		slash = rest.lastIndexOf('/');
-		if (slash >= 0) {
-			String tail = rest.substring(slash + 1);
-			if (tail.matches("\\d{1,3}")) {
-				px = Integer.parseInt(tail);
-				rest = rest.substring(0, slash);
+		if (px <= 0) {
+			slash = rest.lastIndexOf('/');
+			if (slash >= 0) {
+				String tail = rest.substring(slash + 1);
+				if (tail.matches("\\d{1,3}")) {
+					px = Integer.parseInt(tail);
+					rest = rest.substring(0, slash);
+				}
 			}
 		}
 		if (rest.isEmpty()) {

@@ -674,7 +674,6 @@ public final class IconLibrary {
 	// ------------------------------------------------------------------
 
 	private static byte[] render(byte[] original, int px) {
-		ensureHeadless();
 		try {
 			BufferedImage src = ImageIO.read(new ByteArrayInputStream(original));
 			if (src == null) {
@@ -682,17 +681,40 @@ public final class IconLibrary {
 				// 通常同样解不了，但至少不会比返回空更糟。
 				return original;
 			}
-			int w = src.getWidth();
-			int h = src.getHeight();
-			if (w <= px && h <= px) {
-				// 已经够小：本身就是 PNG 就直接复用，否则重编码成 PNG 统一格式
-				return isPng(original) ? original : encodePng(src);
+			// 非正方形：取<b>正中央的方形</b>（低18）。缩放是「拉伸变形」，
+			// 裁剪才是「看全主体」——显示框是 16×16 方形，两侧多出来的部分本来也画不下。
+			// 裁完再缩（而不是缩完再裁）：同样的目标像素，裁前缩放等于把
+			// 侧边像素也算进采样里，主体细节反而更糊。
+			BufferedImage square = centerSquare(src);
+			int side = square.getWidth();
+			if (side <= px) {
+				// 已经够小：不放大（服务端承诺「不会放大」）。
+				// 本来就是方形且是 PNG 才能直接复用原字节；裁过的必须重编码。
+				return (square == src && isPng(original)) ? original : encodePng(square);
 			}
-			return encodePng(downscale(src, px));
+			return encodePng(downscale(square, px));
 		} catch (Throwable t) {
 			SmileSRadio.LOGGER.debug("图标缩放失败（将发送原图）", t);
 			return original;
 		}
+	}
+
+	/**
+	 * 中心方形裁剪（低18）。
+	 *
+	 * <p>取 {@code min(w, h)} 为边长、以图像中心为基准裁剪；本来就是方形时原样返回。
+	 * 偶数边长与奇数边长都从「左边/上边丢一半多余」开始算，保证主体居中。
+	 */
+	private static BufferedImage centerSquare(BufferedImage src) {
+		int w = src.getWidth();
+		int h = src.getHeight();
+		if (w == h) {
+			return src;
+		}
+		int side = Math.min(w, h);
+		int x = (w - side) / 2;
+		int y = (h - side) / 2;
+		return src.getSubimage(x, y, side, side);
 	}
 
 	/**
@@ -765,16 +787,9 @@ public final class IconLibrary {
 				&& (data[0] & 0xFF) == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G';
 	}
 
-	private static void ensureHeadless() {
-		if (java.awt.GraphicsEnvironment.isHeadless()) {
-			return;
-		}
-		try {
-			System.setProperty("java.awt.headless", "true");
-		} catch (Throwable ignored) {
-			// 安全策略不允许改属性时忽略：上面的 try/catch 会兜住后果
-		}
-	}
+	// （低17）ensureHeadless 已删：运行时设 java.awt.headless 改变不了已初始化的
+	// GraphicsEnvironment，历来就是死代码。无头环境由 JVM 启动参数保证，
+	// 而服务端本来就没有开 AWT 窗口。
 
 	/**
 	 * 原图字节的内容版本：SHA-1 的前 {@value #HASH_CHARS} 位。

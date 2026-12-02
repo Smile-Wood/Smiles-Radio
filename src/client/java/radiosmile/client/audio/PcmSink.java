@@ -126,6 +126,29 @@ public final class PcmSink {
 	private final NetworkNoise networkNoise = new NetworkNoise();
 
 	/**
+	 * 「换碟声」（低21）：曲目因下载中断被跳过时的提示拟音。
+	 *
+	 * <p>详见 {@link DiscChangeNoise}。它是<b>提示音</b>而不是掩盖音——
+	 * 固定时长放完即退，不跟空窗，因此静音分支里也可以安全渲染。
+	 */
+	private final DiscChangeNoise discChange = new DiscChangeNoise(OUT_RATE);
+
+	/** 换碟声的归属方块（定位与音量按哪台收音机播放）。 */
+	private volatile long discChangeBlock = -1L;
+
+	/**
+	 * 在指定方块的位置播放一次换碟声（低21）。
+	 *
+	 * <p>由 {@code S2C_TRACK_ABORT}（服务端曲目下载中断、播放进程跳下一首）触发。
+	 * {@code pos} 为 {@code null} 时只在原版音量下从听者正前方发声。
+	 */
+	public void playDiscChange(BlockPos pos) {
+		this.discChangeBlock = pos == null ? -1L : pos.asLong();
+		this.discChange.trigger();
+	}
+
+
+	/**
 	 * 正在淡出的音源：方块 → 剩余淡出帧数。
 	 *
 	 * <p>用于「换台时让旧音频淡出，而不是硬切」。硬切会在交界处留下断点，
@@ -944,6 +967,9 @@ public final class PcmSink {
 		// 两个效果音都要复位，否则下次进入世界会莫名响一下
 		this.tuningNoise.reset();
 		this.networkNoise.reset();
+		// 换碟声同理（低21）
+		this.discChange.reset();
+		this.discChangeBlock = -1L;
 		// 故障状态与会话一起丢弃：新世界不该继承上个世界的"链路坏了"
 		this.networkNoiseBlock = -1L;
 		this.streamFlowing = false;
@@ -1087,15 +1113,18 @@ public final class PcmSink {
 					// 避免"静音时一套判据、正常时另一套"的双份逻辑。
 					this.starved = true;
 					this.updateNetworkNoise();
+					// 换碟声也要在静音分支发声：曲目跳过常落在换曲过渡静音窗内，
+					// 纯静音分支不渲染的话提示音会被整窗吞掉（见 overlayDiscChange）。
+					java.util.Arrays.fill(mix, 0.0F);
 					if (this.networkNoise.isAudible() && this.faultSignalAllowed()) {
 						// 只叠加底噪：调台噪的时长上限由正常路径的 followSilence() 推进，
 						// 静音分支不推进它，跟进来会卡在 active 上无限响。
-						java.util.Arrays.fill(mix, 0.0F);
 						this.overlayNetworkNoise(mix);
-						this.toBytes(mix, out);
-						this.write(out);
-						continue;
 					}
+					this.overlayDiscChange(mix);
+					this.toBytes(mix, out);
+					this.write(out);
+					continue;
 				}
 				// 走到这里只有两种可能：
 				//   1) 用户已关台（playbackWanted == false）→ 本来就该绝对安静；
@@ -1469,7 +1498,8 @@ public final class PcmSink {
 		boolean tuningActive = this.tuningNoise.isActive();
 		// 故障层是否允许发声由 faultSignalAllowed() 统一判定（playbackWanted + 本流已出声）。
 		boolean networkActive = this.networkNoise.isAudible() && this.faultSignalAllowed();
-		if (!tuningActive && !networkActive) {
+		boolean discActive = this.discChange.isActive();
+		if (!tuningActive && !networkActive && !discActive) {
 			return;
 		}
 		if (this.effectScratch == null) {
@@ -1491,9 +1521,48 @@ public final class PcmSink {
 			}
 		}
 
+		// ---------------- 换碟声（低21）：提示音，静音分支也会渲染 ----------------
+		if (discActive) {
+			this.overlayDiscChange(mix);
+		}
+
 		// ---------------- 网络底噪 ----------------
 		if (networkActive) {
 			this.overlayNetworkNoise(mix);
+		}
+	}
+
+	/**
+	 * 只叠加「换碟声」这一层（低21）。
+	 *
+	 * <p>单独抽出来是因为它<b>要在静音分支里也发声</b>：曲目跳过常发生在换曲
+	 * 过渡静音窗内（{@code beginTransitionSilence}），此时混音器处于静音分支，
+	 * 不在这里渲染的话提示音会被整窗吞掉。换碟声是固定时长、自终止的提示音，
+	 * 没有 {@link TuningNoise} 那种「卡在 active 上无限响」的风险，可以安全放行。
+	 *
+	 * <p>定位与调台噪同一套规则：有锚点方块走方块自己的增益/声像链；
+	 * 没有锚点退化为听者正前方、按原版音量播放。
+	 * 锁外执行，只碰混音线程独占的 {@code mix}。
+	 */
+	private void overlayDiscChange(float[] mix) {
+		if (this.effectScratch == null) {
+			this.effectScratch = new float[WRITE_FRAMES];
+		}
+		long anchor = this.discChangeBlock;
+		float center = (float) Math.sqrt(0.5);
+		float[] pan = new float[]{center, center};
+		float gain = this.blockVolume;
+		if (anchor >= 0 && this.blockPositions.containsKey(anchor)) {
+			pan = this.panForPosition(this.blockPositions.get(anchor));
+			gain = this.sourceGain(anchor, this.distanceGain(anchor));
+		} else if (anchor >= 0) {
+			// 知道是哪台机器、只是坐标没登记上：按该台自己的音量滑块播放
+			gain = this.volumeFor(anchor) * FALLBACK_DISTANCE_GAIN;
+		}
+		java.util.Arrays.fill(this.effectScratch, 0.0F);
+		int n = this.discChange.generateMono(this.effectScratch, WRITE_FRAMES);
+		if (n > 0) {
+			addMonoToMix(mix, this.effectScratch, n, gain, pan[0], pan[1]);
 		}
 	}
 

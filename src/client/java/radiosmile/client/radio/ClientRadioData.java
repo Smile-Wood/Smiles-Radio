@@ -28,10 +28,12 @@ public final class ClientRadioData {
 	/**
 	 * 纹理对象本身。
 	 *
-	 * <p>同一个频道换档（GUI 缩放变大、渐进式加载爬一档）会往<b>同一个</b>
-	 * {@link ResourceLocation} 上重复 register；1.20.1 的 TextureManager 只是把
-	 * map 里的旧值覆盖掉，不会关掉旧纹理，于是每换一档就漏一张图的显存。
-	 * 这里自己留一份引用，替换时主动 close。
+	 * <p>同一个频道换档（GUI 缩放变大、加载爬一档）会往<b>同一个</b>
+	 * {@link ResourceLocation} 上重复 register；1.20.1 的 TextureManager.register
+	 * 在替换时内部已经把旧纹理 safeClose 掉了，所以这里存引用<b>不是为了换档时手动关</b>
+	 * （低20：旧注释声称要自己 close，那是错的——register 已经关了，再 close 一次只是空转）。
+	 * 真正的用途是 {@link #clear()}：会话结束时把纹理从 TextureManager 里
+	 * 拿到引用关掉，否则断线后纹理仍留在管理器里直到客户端退出。
 	 */
 	private static final Map<String, net.minecraft.client.renderer.texture.DynamicTexture> ICON_TEXTURES = new HashMap<>();
 
@@ -129,12 +131,22 @@ public final class ClientRadioData {
 				ClientIconLoader.onIconMissing(stationId);
 				return;
 			}
+			// 「原图没有更大贴图」的判定必须用<b>裁剪前</b>的原始尺寸：
+			// 裁剪只会变小，用裁后的尺寸会把大图误判成小图。
+			int originalMax = Math.max(picked.getWidth(), picked.getHeight());
+
+			// 低18：非正方形取<b>正中央方形</b>（不缩放——拉伸会让主体变形），
+			// 边长不是 2 的次幂再放大到最近的 2 的次幂。
+			// 放大用双三次插值：不丢主体细节，代价是可能偏软（可接受，用户明确允许模糊些）。
+			// 为什么必须 2 的次幂：Minecraft 对 NPOT 纹理不生成 mipmap 链，
+			// 部分 GL 驱动在缩放采样上表现不一致；统一 POT 后行为可预期。
+			picked = ClientIconLoader.normalizeSquare(picked);
 			int width = picked.getWidth();
 			int height = picked.getHeight();
 
 			// 服务端不会放大：要的档比回来的图大，说明这张原图没有更大的贴图。
 			// 记下来后本会话不再对它发起更大档的请求（换了图标内容时解除）。
-			if (Math.max(width, height) < px) {
+			if (originalMax < px) {
 				ClientIconLoader.markNoBigger(stationId);
 			}
 
@@ -175,12 +187,9 @@ public final class ClientRadioData {
 			// 反而会在反复注册时留下额外显存。
 			dynamic.setFilter(true, false);
 			Minecraft.getInstance().getTextureManager().register(id, dynamic);
-			// 同一 id 重复注册：管理器只覆盖 map 值，旧纹理不会被关掉，这里自己收尾。
-			net.minecraft.client.renderer.texture.DynamicTexture previous =
-					ICON_TEXTURES.put(stationId, dynamic);
-			if (previous != null && previous != dynamic) {
-				previous.close();
-			}
+			// 旧纹理的关闭是 TextureManager.register 内部的 safeClose 干的（低20）：
+			// 这里只更新自己的引用，供 clear() 会话结束时清理，不再手动 close。
+			ICON_TEXTURES.put(stationId, dynamic);
 			ICONS.put(stationId, id);
 			ICON_SIZES.put(stationId, new IconSize(width, height));
 			ClientIconLoader.onIconReceived(stationId, px, hash);
@@ -190,8 +199,30 @@ public final class ClientRadioData {
 		}
 	}
 
+	/**
+	 * 频道 id → 纹理路径的合法化（低19：<b>必须无碰撞</b>）。
+	 *
+	 * <p>旧实现把非法字符一律换成 {@code _}，于是 {@code a b} 与 {@code a_b}
+	 * 都变成 {@code a_b}：两个频道的图标互相覆盖，谁后到谁显示。
+	 * 现在改成<b>百分号编码</b>——{@code [a-z0-9_/.-]} 之外的字符写成
+	 * {@code %hh}（小写十六进制）。因为 {@code %} 本身在白名单之外、
+	 * 也会被编码成 {@code %25}，所以任何两个不同的 id 编码后必然不同，
+	 * 不存在「换了规则又撞在别的字符上」的循环。
+	 */
 	private static String sanitize(String value) {
-		return value.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_/.-]", "_");
+		StringBuilder out = new StringBuilder(value.length());
+		for (int i = 0; i < value.length(); i++) {
+			char c = value.charAt(i);
+			boolean safe = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+					|| c == '_' || c == '/' || c == '.' || c == '-';
+			if (safe) {
+				out.append(c);
+			} else {
+				// ResourceLocation 路径要小写；编码也用小写十六进制保持一致
+				out.append('%').append(String.format(Locale.ROOT, "%02x", (c & 0xFF)));
+			}
+		}
+		return out.toString().toLowerCase(Locale.ROOT);
 	}
 
 	public static ResourceLocation iconOf(String stationId) {

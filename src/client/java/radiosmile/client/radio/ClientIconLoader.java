@@ -24,7 +24,7 @@ import radiosmile.radio.IconLibrary;
  *
  * <h2>两条通道</h2>
  * <ul>
- *   <li>HTTP：{@code GET http://<host>:<port>/icon/<频道 id>/<像素>}，走服务端
+ *   <li>HTTP：{@code GET http://<host>:<port>/icon/<频道 id>?px=<像素>}，走服务端
  *       已经开着的音频端口，不占 Minecraft 的主通道；</li>
  *   <li>S2C：{@code C2S_REQUEST_ICON} → {@code S2C_ICON}，HTTP 不可用时用它，
  *       服务端同样按请求的像素出图。</li>
@@ -325,8 +325,7 @@ public final class ClientIconLoader {
 		// 屏上永远等不到这张图——所以这里宁可不省这次流量。
 		boolean onScreen = SHOWN.getOrDefault(stationId, 0) >= px;
 		String known = onScreen ? HASH.getOrDefault(stationId, "") : "";
-		Reply reply = httpGet(base + "/icon/" + URLEncoder.encode(stationId, StandardCharsets.UTF_8)
-				+ "/" + px, known.isEmpty() ? null : known);
+		Reply reply = httpGet(iconUrl(base, stationId, px, false), known.isEmpty() ? null : known);
 		if (reply == null) {
 			// 连接层失败（端口被挡 / 服务端没开）：本次会话不再试 HTTP
 			httpDisabled = true;
@@ -358,8 +357,7 @@ public final class ClientIconLoader {
 	 * @return 5 位版本；服务端明确没有图标返回空串；没做成返回 {@code null}
 	 */
 	private static String fetchHash(String base, String stationId) {
-		Reply reply = httpGet(base + "/icon/" + URLEncoder.encode(stationId, StandardCharsets.UTF_8)
-				+ "/hashonly", null);
+		Reply reply = httpGet(iconUrl(base, stationId, 0, true), null);
 		if (reply == null) {
 			httpDisabled = true;
 			return null;
@@ -371,6 +369,24 @@ public final class ClientIconLoader {
 			return null;
 		}
 		return new String(reply.body(), StandardCharsets.UTF_8).trim();
+	}
+
+	/**
+	 * 拼图标端点 URL（低22）：<b>px 与 hashonly 都是查询参数</b>。
+	 *
+	 * <p>老形式 {@code /icon/<id>/<px>} 有个说不清的歧义——频道 id 里允许出现斜杠，
+	 * 还可能以数字结尾，{@code /icon/91.2/128} 谁都分不清哪个是 id。
+	 * 查询串跟在 {@code ?} 后面，id 无论长什么样都无歧义；服务端对老形式仍兼容。
+	 */
+	private static String iconUrl(String base, String stationId, int px, boolean hashOnly) {
+		StringBuilder url = new StringBuilder(base).append("/icon/")
+				.append(URLEncoder.encode(stationId, StandardCharsets.UTF_8));
+		if (hashOnly) {
+			url.append("?hashonly");
+		} else {
+			url.append("?px=").append(px);
+		}
+		return url.toString();
 	}
 
 	/** 发一次 GET；{@code knownHash} 非空时放在请求头里，服务端图没换会回 304。 */
@@ -578,5 +594,55 @@ public final class ClientIconLoader {
 		} catch (Throwable t) {
 			return null;
 		}
+	}
+
+	/**
+	 * 图标规整（低18）：先<b>中心裁剪成正方形</b>、再把非 2 次幂的边长放大到最近的 2 次幂。
+	 *
+	 * <h2>为什么裁剪而不是缩放</h2>
+	 * 显示框是 16×16 的正方形，非方形图硬塞进去等于拉伸——圆形图标变椭圆、
+	 * 文字变扁。取 {@code min(w, h)} 为边长的中心方形（@c getSubimage 是零拷贝的，
+	 * 只是把原 BufferedImage 的视图挪个位置），主体保持原始像素不变形。
+	 *
+	 * <h2>为什么放大到 2 的次幂，用什么算法</h2>
+	 * 统一 POT 后 mipmap/采样行为在所有驱动上可预期。放大用<b>双三次插值</b>
+	 * （{@code VALUE_INTERPOLATION_BICUBIC}）：比双线性保留更多主体细节，
+	 * 代价是放大倍数大时画面偏软——这里明确允许「模糊些」，软比锯齿好。
+	 * 本来就是 POT 方形（绝大多数 64/128 档图）时原样返回，一个像素都不动。
+	 *
+	 * @return 保证是 {@code 2^n × 2^n} 的方形图；输入 null 时返回 null
+	 */
+	public static java.awt.image.BufferedImage normalizeSquare(java.awt.image.BufferedImage src) {
+		if (src == null) {
+			return null;
+		}
+		int w = src.getWidth();
+		int h = src.getHeight();
+		// 中心方形：本来方就跳过（getSubimage 自身视图，零拷贝）
+		int side = Math.min(w, h);
+		java.awt.image.BufferedImage square = (w == h) ? src
+				: src.getSubimage((w - side) / 2, (h - side) / 2, side, side);
+		// 最近的 2 次幂：向上取（32×32 → 64×64），不向下丢细节。
+		// side 已经是 POT 时 nextPow2 == side，走不进重绘分支。
+		int pot = Integer.highestOneBit(Math.max(1, side - 1)) * 2;
+		if (pot <= side) {
+			pot = side;
+		}
+		if (pot == side && square == src) {
+			return src;
+		}
+		java.awt.image.BufferedImage out = new java.awt.image.BufferedImage(
+				pot, pot, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+		java.awt.Graphics2D g = out.createGraphics();
+		try {
+			g.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION,
+					java.awt.RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+			g.setRenderingHint(java.awt.RenderingHints.KEY_RENDERING,
+					java.awt.RenderingHints.VALUE_RENDER_QUALITY);
+			g.drawImage(square, 0, 0, pot, pot, null);
+		} finally {
+			g.dispose();
+		}
+		return out;
 	}
 }
