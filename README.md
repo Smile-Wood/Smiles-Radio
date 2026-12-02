@@ -77,6 +77,8 @@ sure it matches the game version.
 {
   "ffmpeg": "",
   "targetLoudness": -19,
+  "max_concurrent_downloads": 5,
+  "fast_download": false,
   "stations": [
     {
       "id": "tiehen",
@@ -113,6 +115,8 @@ sure it matches the game version.
 | `ffmpeg` | Path to the ffmpeg executable. **Leave empty to use ffmpeg from `PATH`**; only set it when ffmpeg is not on `PATH` or you need a specific build (e.g. `C:\\tools\\ffmpeg\\bin\\ffmpeg.exe` or `/usr/local/bin/ffmpeg`) |
 | `targetLoudness` | Target level for **per-track loudness normalisation** (LUFS, default `-19`; set `0` to disable). When enabled the server measures every local track with ffmpeg during prewarm and stores the result under `cache/loudness/` (named by file content hash); at playback the gain is derived as "target − measured". **This lines up tracks from different masters**, which a single fixed gain cannot do (so there is no `outputGain` anymore). The default `-19` is the **measured level of an internet radio stream**: local tracks are aligned *to* internet radio, while the stream itself is passed through untouched. Attenuation only, never boosting: tracks already quieter than the target stay as they are (gain is clamped to 0~1). Changing this value takes effect immediately with no re-measurement; to re-measure a track, delete its entry under `cache/loudness/` and reload. Setting `0` plays local tracks **raw, with no processing at all** |
 | `cache_limit_mb` | Optional cap on the **total cache size** in MB. **Leave `0` (recommended)** — the budget then follows free disk space automatically (see [Cache budget and disk pressure](#cache-budget-and-disk-pressure)). A manual value can tighten it (e.g. `300`), but never exceeds 60% of free space |
+| `max_concurrent_downloads` | How many network tracks may be downloading **at the same time** (default `5`, range `1`–`32`). Entries in a `.txt` playlist that are not cached yet are fetched in the background **in playback order**: the next track to air is fetched first, then the rest follow. Too many connections compete with the stream that is currently playing (audible as "it stutters whenever a download starts") — on a small uplink use `2`–`3`; on a fat pipe with long playlists `8`–`16` warms the list up much faster. Takes effect on `/radio reload` |
+| `fast_download` | `true` splits **a single file** into as many `Range` segments as `max_concurrent_downloads` and fetches them in parallel (default `false`). Requires the origin to support `Range` — if it answers `200` instead of `206` the download automatically falls back to a single stream and logs one line. **Trade-off: no progressive playback** — segments are written at their offsets, so a track only becomes playable once the whole file has arrived; with it off you keep the usual "publish after 512 KB and keep buffering". Enable it when you care more about filling the whole list quickly than about time-to-first-sound |
 
 #### Station fields
 

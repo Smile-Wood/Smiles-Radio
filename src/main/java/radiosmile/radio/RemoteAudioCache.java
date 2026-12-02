@@ -85,19 +85,50 @@ public final class RemoteAudioCache {
 	private static final java.util.Set<String> QUEUED =
 			java.util.concurrent.ConcurrentHashMap.newKeySet();
 
-	/** 下载线程（单线程串行，避免同时开多个连接抢带宽）。 */
-	private static volatile Thread downloader;
+	/**
+	 * 待下载队列：{@code URL -> 播放顺序}（小的先下）。
+	 *
+	 * <h2>为什么按「播放顺序」而不是「入队先后」</h2>
+	 * 入队先后取决于<b>txt 被解析了多少次、这次从哪一行开始</b>——解析在播放期间
+	 * 会被反复触发（订阅、换台、哈希校验），后入队的反而可能是马上要播的那首。
+	 *
+	 * <p>而播放顺序是稳定的事实：txt 的行序就是播放顺序（{@code sequence} 模式），
+	 * 未缓存的条目只会出现在「播放前沿之后」——因为已缓存的都会被排进可播列表，
+	 * 播放只能顺着它们往前走。所以「行序最靠前的未缓存条目」正好就是
+	 * <b>下一个会播到、但还没下好的音频</b>。
+	 *
+	 * <p>{@code LinkedHashMap} 同时保留了插入序：同一顺序值时先入队的先下，
+	 * 这样多份 txt 交叉排队时也不会来回跳。
+	 */
+	private static final java.util.LinkedHashMap<String, Integer> PENDING =
+			new java.util.LinkedHashMap<>();
+
+	/** 调度线程（只负责取任务、起工作线程，自己不下载）。 */
+	private static volatile Thread dispatcher;
+
+	/** 还活着的工作线程数，以及它的互斥量（见 {@link #dispatchLoop()}）。 */
+	private static final Object WORKERS_LOCK = new Object();
+	private static int workersAlive;
 
 	/**
 	 * <b>请求后台下载</b>该 URL（幂等、不阻塞）。
 	 *
 	 * <p>用于"未缓存网络条目"的<b>挂起</b>流程：解析时先把它记为挂起并调用本方法，
 	 * 播放到那一行会直接跳过；等这里下载完成后，下次解析它就会出现在可播列表里。
-	 *
-	 * <p>为什么用单线程串行：同时下载多个音频会互相抢带宽，
-	 * 而且服务器上行本就有限——串行反而整体更快，也更不打扰正在播放的流。
 	 */
 	public static void requestDownload(String url) {
+		requestDownload(url, Integer.MAX_VALUE);
+	}
+
+	/**
+	 * 请求后台下载，并给出它在<b>播放顺序</b>里的位置（小的先下）。
+	 *
+	 * <p>同一个 URL 重复请求是幂等的：已经排队时只会在「新顺序更靠前」的情况下
+	 * 把它的位置提前，不会重新排到队尾——否则每次解析都会把刚要下的那首挤到最后。
+	 *
+	 * @param playOrder 播放顺序（txt 里的条目序号）；{@link Integer#MAX_VALUE} 表示不关心
+	 */
+	public static void requestDownload(String url, int playOrder) {
 		if (url == null || url.isBlank()) {
 			return;
 		}
@@ -110,70 +141,255 @@ public final class RemoteAudioCache {
 			return;
 		}
 		if (!QUEUED.add(url)) {
-			// 已排队或正在下载
+			// 已排队或正在下载：只可能把顺序提前，见上面的说明
+			synchronized (PENDING) {
+				Integer old = PENDING.get(url);
+				if (old != null && playOrder < old) {
+					PENDING.put(url, playOrder);
+				}
+			}
 			return;
 		}
-		ensureDownloader();
-		synchronized (DOWNLOAD_QUEUE) {
-			DOWNLOAD_QUEUE.add(url);
-			DOWNLOAD_QUEUE.notifyAll();
+		ensureDispatcher();
+		synchronized (PENDING) {
+			PENDING.put(url, playOrder);
+			PENDING.notifyAll();
 		}
 	}
 
-	/** 待下载队列。 */
-	private static final java.util.LinkedHashSet<String> DOWNLOAD_QUEUE =
-			new java.util.LinkedHashSet<>();
-
-	private static void ensureDownloader() {
-		if (downloader != null) {
+	private static void ensureDispatcher() {
+		if (dispatcher != null) {
 			return;
 		}
 		synchronized (RemoteAudioCache.class) {
-			if (downloader != null) {
+			if (dispatcher != null) {
 				return;
 			}
-			Thread t = new Thread(() -> {
-				while (true) {
-					String url;
-					synchronized (DOWNLOAD_QUEUE) {
-						while (DOWNLOAD_QUEUE.isEmpty()) {
-							try {
-								DOWNLOAD_QUEUE.wait(1000L);
-							} catch (InterruptedException e) {
-								return;
-							}
-						}
-						url = DOWNLOAD_QUEUE.iterator().next();
-						DOWNLOAD_QUEUE.remove(url);
-					}
-					try {
-						// 真正下载（带校验：若期间已被其它路径下好就直接复用）
-						Path local = localFileFor(url);
-						if (local != null) {
-							SmileSRadio.LOGGER.info("网络音频后台下载完成：{}", local.getFileName());
-							// <b>下载完必须立刻转码</b>，这是修复"时序完全乱"的关键一步。
-							//
-							// 时间轴只接受 MP3（见 PlaylistTimeline.of）：若这里不转，
-							// 后续 resolveTracks() 拿到的仍是 .m4s/.flac 原文件，
-							// 会被时间轴剔除或算不出时长 —— 表现为整条列表定位错乱。
-							//
-							// 早期这里是"下载完成 → 清缓存"，指望下一轮预热去转码；
-							// 但预热只在 load()/reload 时跑一次，下载完成后没有任何东西
-							// 再触发它，于是那个文件永远停在"已下载、未转码"的状态。
-							AudioTranscoder.preheat(List.of(local));
-							// 完成后清 txt 解析缓存，让下次解析把它并入可播列表
-							radiosmile.radio.TxtPlaylist.clearCache();
-						}
-					} catch (Throwable error) {
-						SmileSRadio.LOGGER.warn("网络音频后台下载失败：{}", url, error);
-					} finally {
-						QUEUED.remove(url);
-					}
-				}
-			}, "RadioSmile-RemoteDownload");
+			Thread t = new Thread(RemoteAudioCache::dispatchLoop, "RadioSmile-RemoteDispatch");
 			t.setDaemon(true);
 			t.start();
-			downloader = t;
+			dispatcher = t;
+		}
+	}
+
+	/**
+	 * 调度循环：只保证「工作线程数 = 当前并发额度」，自己从不下载。
+	 *
+	 * <p>工作线程是<b>常驻</b>的（见 {@link #workerLoop()}）：一个线程下完一首之后
+	 * <b>立刻</b>去队列取下一首，而不是等调度器发现「少了一个」再新建线程。
+	 * 这一点直接决定列表预热的速度：队列是 1~5、其中第 2 首先下完时，
+	 * 空出来的那一路应当马上接上第 6 首（1、6、3、4、5），
+	 * 而不是空等一次线程创建。
+	 *
+	 * <p>线程数不超过当前额度：额度调大后最多 500&nbsp;ms 内补上新线程；
+	 * 额度调小时，多出来的线程把手头那一首下完就自行退出（见 {@link #workerLoop()}）。
+	 */
+	private static void dispatchLoop() {
+		while (true) {
+			synchronized (WORKERS_LOCK) {
+				while (workersAlive >= Math.max(1, DownloadConfig.maxConcurrent())) {
+					try {
+						WORKERS_LOCK.wait(500L);
+					} catch (InterruptedException e) {
+						return;
+					}
+				}
+				workersAlive++;
+			}
+			Thread worker = new Thread(RemoteAudioCache::workerLoop, "RadioSmile-RemoteFetch");
+			worker.setDaemon(true);
+			worker.start();
+		}
+	}
+
+	/**
+	 * 工作线程主体：<b>取一首 → 下完 → 立刻取下一首</b>，直到队列空或被中断。
+	 *
+	 * <p>这就是「谁先下完谁顶上」：线程不随任务结束而销毁，所以列表里
+	 * 第 2 首先下完时，它那一路立刻接下第 6 首，其余 1、3、4、5 完全不受影响。
+	 */
+	private static void workerLoop() {
+		try {
+			while (true) {
+				// 额度被调小：多余线程把手里这一首下完就退出（下一轮再检查）
+				synchronized (WORKERS_LOCK) {
+					if (workersAlive > Math.max(1, DownloadConfig.maxConcurrent())) {
+						return;
+					}
+				}
+				String url = takeNextUrl();
+				if (url == null) {
+					return;
+				}
+				downloadOne(url);
+			}
+		} finally {
+			synchronized (WORKERS_LOCK) {
+				workersAlive--;
+				WORKERS_LOCK.notifyAll();
+			}
+		}
+	}
+
+	/** 下载一首（带校验：若期间已被其它路径下好就直接复用），并在结束后转码。 */
+	private static void downloadOne(String url) {
+		try {
+			Path local = localFileFor(url);
+			if (local != null) {
+				SmileSRadio.LOGGER.info("网络音频后台下载完成：{}", local.getFileName());
+				// <b>下载完必须立刻转码</b>，这是修复"时序完全乱"的关键一步。
+				//
+				// 时间轴只接受 MP3（见 PlaylistTimeline.of）：若这里不转，
+				// 后续 resolveTracks() 拿到的仍是 .m4s/.flac 原文件，
+				// 会被时间轴剔除或算不出时长 —— 表现为整条列表定位错乱。
+				//
+				// 早期这里是"下载完成 → 清缓存"，指望下一轮预热去转码；
+				// 但预热只在 load()/reload 时跑一次，下载完成后没有任何东西
+				// 再触发它，于是那个文件永远停在"已下载、未转码"的状态。
+				AudioTranscoder.preheat(List.of(local));
+				// 完成后清 txt 解析缓存，让下次解析把它并入可播列表
+				radiosmile.radio.TxtPlaylist.clearCache();
+			}
+		} catch (Throwable error) {
+			SmileSRadio.LOGGER.warn("网络音频后台下载失败：{}", url, error);
+		} finally {
+			QUEUED.remove(url);
+		}
+	}
+
+	/** 取出播放顺序最靠前的待下载 URL；队列为空时阻塞等待。 */
+	private static String takeNextUrl() {
+		synchronized (PENDING) {
+			while (PENDING.isEmpty()) {
+				try {
+					PENDING.wait(1000L);
+				} catch (InterruptedException e) {
+					return null;
+				}
+			}
+			String best = null;
+			int bestOrder = Integer.MAX_VALUE;
+			for (java.util.Map.Entry<String, Integer> entry : PENDING.entrySet()) {
+				if (entry.getValue() < bestOrder) {
+					bestOrder = entry.getValue();
+					best = entry.getKey();
+				}
+			}
+			PENDING.remove(best);
+			return best;
+		}
+	}
+
+	/**
+	 * 下载额度：<b>全进程</b>同时进行的下载数上限（配置项 {@code max_concurrent_downloads}）。
+	 *
+	 * <p>它管的是「真正在传字节」的线程数，而不是队列长度：队列可以很长，
+	 * 但同时连上游的连接数必须受控——服务端上行本就有限，并发太多会把
+	 * <b>正在播放的那条流</b>也拖下水，听感上就是「一下载就卡」。
+	 */
+	private static final Slots SLOTS = new Slots();
+
+	/** 配置改动后调用：立刻把新额度应用到限流器（已排队的任务不必重启）。 */
+	public static void onDownloadSettingsChanged() {
+		SLOTS.setLimit(DownloadConfig.maxConcurrent());
+	}
+
+	/**
+	 * 带优先级的信号量。
+	 *
+	 * <h2>为什么不用 {@code java.util.concurrent.Semaphore}</h2>
+	 * 它没有优先级：播放中的那一首（{@code interactive}）会和后台预热的几首
+	 * 排在同一条 FIFO 里，最坏情况要等前面几首下完才轮到自己——用户听到的是
+	 * 「切到一首没缓存的歌，先卡十几秒」。而「马上要播」和「提前准备」对延迟的
+	 * 敏感度差了两个数量级，值得单独一条队。
+	 *
+	 * <p>另外它需要支持<b>运行时改额度</b>（`/radio reload` 改配置），
+	 * 以及「一次取多个额度」（快速下载要把一个文件切成几片并行）——
+	 * 后者用 {@link #tryAcquire(int)} 非阻塞地能做几个做几个：拿不到足够分片时
+	 * 少切几片照样能下，绝不因此死等（多个任务互相占着一部分额度时，
+	 * 谁都不肯放，硬等就是死锁）。
+	 */
+	private static final class Slots {
+		private int limit = Math.max(1, DownloadConfig.maxConcurrent());
+		private int active;
+		/** 等待中的调用方，按到达顺序（用于「立即要播的排在后台前面」）。 */
+		private final java.util.ArrayDeque<Waiter> waiters = new java.util.ArrayDeque<>();
+
+		synchronized int limit() {
+			return this.limit;
+		}
+
+		synchronized void setLimit(int value) {
+			this.limit = Math.max(1, value);
+			notifyAll();
+		}
+
+		/** 取一个额度；调用方必须在 finally 里 {@link #release(int)}。 */
+		synchronized void acquire(boolean interactive) throws InterruptedException {
+			Waiter me = new Waiter(interactive);
+			this.waiters.addLast(me);
+			try {
+				while (!canEnter(me)) {
+					wait();
+				}
+				this.active++;
+			} finally {
+				this.waiters.remove(me);
+				// 自己走了也可能给别人腾出了「前面没有高优先级」的条件
+				notifyAll();
+			}
+		}
+
+		/** 非阻塞地再取最多 {@code max} 个额度，返回真正拿到的数量。 */
+		synchronized int tryAcquire(int max) {
+			int got = 0;
+			while (got < max && this.active < this.limit) {
+				this.active++;
+				got++;
+			}
+			return got;
+		}
+
+		synchronized void release(int count) {
+			if (count <= 0) {
+				return;
+			}
+			this.active = Math.max(0, this.active - count);
+			notifyAll();
+		}
+
+		/**
+		 * 能不能进：额度没满，且<b>排在我前面的等待者里没有「马上要播」的</b>。
+		 *
+		 * <p>不能用「等待者数量」做判据：那样两个后台等待者会互相把对方判成
+		 * 「前面有人」，谁都进不去（并发数一大于 1 就会集体卡死）。
+		 * 这里按队列里<b>各自的先后</b>看——同档之间不互斥，本来就该一起下。
+		 */
+		private boolean canEnter(Waiter me) {
+			if (this.active >= this.limit) {
+				return false;
+			}
+			if (me.interactive) {
+				return true;
+			}
+			for (Waiter other : this.waiters) {
+				if (other == me) {
+					return true;
+				}
+				if (other.interactive) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		/** 等待者：只需要记住「是不是马上要播」。 */
+		private static final class Waiter {
+			private final boolean interactive;
+
+			Waiter(boolean interactive) {
+				this.interactive = interactive;
+			}
 		}
 	}
 
@@ -376,11 +592,15 @@ public final class RemoteAudioCache {
 
 		// 同一 URL 只允许一个下载任务：渐进式缓存下，播放层可能在下载途中
 		// 又来问一次（每次都重新连上游会把源站请求数翻几倍）。
+		//
+		// interactive = 「马上要播」：播放路径（开始渐进式缓存）优先于后台预热，
+		// 见 {@link Slots}。等整首下完的调用方（后台队列、转码预热）算后台。
+		boolean interactive = !waitComplete;
 		GrowingDownload job = ACTIVE.compute(url, (key, existing) -> {
 			if (existing != null && !existing.isDone()) {
 				return existing;
 			}
-			GrowingDownload created = new GrowingDownload(url, dir, id, ext);
+			GrowingDownload created = new GrowingDownload(url, dir, id, ext, interactive);
 			created.start();
 			return created;
 		});
@@ -522,6 +742,15 @@ public final class RemoteAudioCache {
 	private static final long PUBLISH_BYTES = 512L * 1024;
 
 	/**
+	 * 启用「分片并行下载」的最小文件长度。
+	 *
+	 * <p>太小的文件切片反而更慢：每片都要一次 TLS 握手 + 一次请求往返，
+	 * 一个 200&nbsp;KB 的文件分成 5 片，光是建立连接就比下载本身久。
+	 * 取 1&nbsp;MB（320kbps 约 26 秒音频）：短于此的单流下完也就一两秒，没必要分片。
+	 */
+	private static final long FAST_MIN_TOTAL_BYTES = 1024L * 1024;
+
+	/**
 	 * 在 txt 播放列表里把某个"流式传输"的地址<b>注释掉</b>。
 	 *
 	 * <p>等价于 {@code commentOutInTxt(url, "流式传输，无法缓存")}，见后者。
@@ -637,6 +866,8 @@ public final class RemoteAudioCache {
 		private final Path dir;
 		private final String id;
 		private final String urlExt;
+		/** 「马上要播」的任务优先拿下载额度（见 {@link Slots}）。 */
+		private final boolean interactive;
 
 		private volatile boolean done;
 		private volatile boolean failed = true;
@@ -650,12 +881,15 @@ public final class RemoteAudioCache {
 		private volatile long durationMillis = -1L;
 		/** 本次下载是否允许「够一段就发布」。 */
 		private volatile boolean canPublish;
+		/** 本任务当前持有的下载额度数（基础 1 个 + 快速下载额外要到的分片数）。 */
+		private int slots;
 
-		GrowingDownload(String url, Path dir, String id, String urlExt) {
+		GrowingDownload(String url, Path dir, String id, String urlExt, boolean interactive) {
 			this.url = url;
 			this.dir = dir;
 			this.id = id;
 			this.urlExt = urlExt;
+			this.interactive = interactive;
 		}
 
 		void start() {
@@ -699,6 +933,16 @@ public final class RemoteAudioCache {
 		}
 
 		private void run() {
+			// <b>真正的并发上限在这里</b>：调度线程只管排队，连上游之前必须拿到额度。
+			// 拿不到就等着——队列可以很长，但同时连出去的连接数必须受控。
+			try {
+				SLOTS.acquire(this.interactive);
+				this.slots = 1;
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				abandon();
+				return;
+			}
 			HttpURLConnection conn = null;
 			Path temp = this.dir.resolve(this.id + ".downloading");
 			try {
@@ -776,54 +1020,64 @@ public final class RemoteAudioCache {
 				}
 				this.totalBytes = declared;
 
-				long written = 0;
-				boolean released = false;
-				OutputStream out = Files.newOutputStream(temp);
-				try {
-					try (InputStream in = conn.getInputStream()) {
-						byte[] buf = new byte[8192];
-						byte[] head = new byte[2048];
-						int headLen = 0;
-						while (true) {
-							int n = in.read(buf);
-							if (n <= 0) {
-								break;
-							}
-							if (headLen < head.length) {
-								int copy = Math.min(n, head.length - headLen);
-								System.arraycopy(buf, 0, head, headLen, copy);
-								headLen += copy;
-							}
-							out.write(buf, 0, n);
-							written += n;
-							if (written > MAX_CACHE_BYTES) {
-								throw new IOException("超过缓存上限 " + MAX_CACHE_BYTES + " 字节");
-							}
-							if (!released) {
-								// 头部到手后才谈得上「确定扩展名」与「算整首时长」
-								prepareTarget(head, headLen, info);
-								// 播放速度（约 40 KB/s）远低于下载速度，先缓冲十几秒的量，
-								// 后面边播边补就永远追得上。
-								this.canPublish = this.durationMillis > 0L && declared > PUBLISH_BYTES;
-								if (this.canPublish && written >= PUBLISH_BYTES) {
-									out = release(out, temp);
-									released = true;
-								}
-							}
+				// 快速下载：先把<b>能要到的</b>额度要来，再按额度切片。
+				// 要不到足够的片也没关系——少切几片照样下（见 Slots#tryAcquire 的说明）。
+				// 只在文件够大时才要额度：几秒钟就能下完的小文件多占额度没有意义。
+				int parts = 1;
+				if (DownloadConfig.fastUsable() && declared >= FAST_MIN_TOTAL_BYTES) {
+					int extra = SLOTS.tryAcquire(Math.max(0, SLOTS.limit() - 1));
+					this.slots += extra;
+					parts = 1 + extra;
+				}
+
+				long written;
+				boolean released;
+				boolean parallel = false;
+				if (parts >= 2) {
+					// 这条连接只用来读响应头（状态码、总长度）：分片要另开自己的连接，
+					// 所以先把它放掉。留着它不读，几 MB 的响应体会把源站的写缓冲填满，
+					// 等于白白占着一条连接，源站还可能因此卡住（首包都要等它写完）。
+					if (conn != null) {
+						conn.disconnect();
+						conn = null;
+					}
+					try {
+						long startedAt = System.currentTimeMillis();
+						downloadParallel(temp, declared, parts);
+						parallel = true;
+						SmileSRadio.LOGGER.info("网络音频分片下载完成：{} 片，用时 {} ms，{} KB：{}",
+								parts, System.currentTimeMillis() - startedAt,
+								declared / 1024, this.url);
+					} catch (RangeUnsupported e) {
+						// 源站回 200 而不是 206：不支持按偏移取。这不是错误——
+						// 很多老站点都这样，打一条 INFO 让人能解释「为什么开了快速下载也没变快」。
+						SmileSRadio.LOGGER.info("源站不支持 Range 分片，退回单流下载：{}", this.url);
+						Files.deleteIfExists(temp);
+					}
+				}
+				if (parallel) {
+					// 分片是按偏移写进同一个文件的：到齐了才是一个完整文件。
+					// 所以这里不发布「半截」——渐进式开播只由单流下载提供
+					// （取舍见 DownloadConfig 的类注释）。
+					byte[] head = readHead(temp, 2048);
+					prepareTarget(head, head.length, info);
+					Files.move(temp, this.target, StandardCopyOption.REPLACE_EXISTING);
+					written = declared;
+					released = true;
+				} else {
+					if (conn == null) {
+						// 分片失败退回时连接已经放掉了，重开一条。
+						// 状态码再确认一次：这期间源站可能刚好把文件下架。
+						conn = open(this.url);
+						int again = conn.getResponseCode();
+						if (again != HttpURLConnection.HTTP_OK) {
+							throw new IOException("重新打开下载连接失败 HTTP " + again);
 						}
 					}
-				} catch (IOException e) {
-					// 中途失败也要把句柄关干净：Windows 上没关的文件删不掉，
-					// 会在 cache/remote 里留下一个永远清不掉的 .downloading。
-					try {
-						out.close();
-					} catch (IOException ignored) {
-						// 已经在出错路径上，关闭失败不再追究
-					}
-					throw e;
+					Progress progress = downloadSequential(conn, temp, declared, info);
+					written = progress.written();
+					released = progress.released();
 				}
-				out.close();
-				out = null;
 				// 长度校验：声明的和实际写到的不一致，说明下载被截断了。
 				// 已发布的部分此时必须删掉——它是一个不完整文件，留着会被当缓存播出去。
 				if (declared > 0 && written != declared) {
@@ -886,6 +1140,188 @@ public final class RemoteAudioCache {
 					notifyAll();
 				}
 				ACTIVE.remove(this.url, this);
+				// 额度一定要还：漏还一个，重启前就永久少一路并发，
+				// 而且现象是「下载越用越慢」——不报错，只能靠数线程发现。
+				SLOTS.release(this.slots);
+				this.slots = 0;
+			}
+		}
+
+		/**
+		 * 单流下载（原有行为，含「够一段就发布」的渐进式缓存）。
+		 *
+		 * <p>从 run() 里抽出来只是为了和分片下载并列，逻辑一字未改。
+		 */
+		private Progress downloadSequential(HttpURLConnection conn, Path temp, long declared,
+				RemoteMedia.Info info) throws IOException {
+			long written = 0;
+			boolean released = false;
+			OutputStream out = Files.newOutputStream(temp);
+			try {
+				try (InputStream in = conn.getInputStream()) {
+					byte[] buf = new byte[8192];
+					byte[] head = new byte[2048];
+					int headLen = 0;
+					while (true) {
+						int n = in.read(buf);
+						if (n <= 0) {
+							break;
+						}
+						if (headLen < head.length) {
+							int copy = Math.min(n, head.length - headLen);
+							System.arraycopy(buf, 0, head, headLen, copy);
+							headLen += copy;
+						}
+						out.write(buf, 0, n);
+						written += n;
+						if (written > MAX_CACHE_BYTES) {
+							throw new IOException("超过缓存上限 " + MAX_CACHE_BYTES + " 字节");
+						}
+						if (!released) {
+							// 头部到手后才谈得上「确定扩展名」与「算整首时长」
+							prepareTarget(head, headLen, info);
+							// 播放速度（约 40 KB/s）远低于下载速度，先缓冲十几秒的量，
+							// 后面边播边补就永远追得上。
+							this.canPublish = this.durationMillis > 0L && declared > PUBLISH_BYTES;
+							if (this.canPublish && written >= PUBLISH_BYTES) {
+								out = release(out, temp);
+								released = true;
+							}
+						}
+					}
+				}
+			} catch (IOException e) {
+				// 中途失败也要把句柄关干净：Windows 上没关的文件删不掉，
+				// 会在 cache/remote 里留下一个永远清不掉的 .downloading。
+				try {
+					out.close();
+				} catch (IOException ignored) {
+					// 已经在出错路径上，关闭失败不再追究
+				}
+				throw e;
+			}
+			out.close();
+			return new Progress(written, released);
+		}
+
+		/**
+		 * <b>分片并行下载</b>：把 {@code total} 字节等分成 {@code parts} 段，
+		 * 每段一个 {@code Range} 请求，直接按偏移写进同一个临时文件。
+		 *
+		 * <h2>为什么写同一个文件而不是各自写 .partN</h2>
+		 * 各写一个分片文件的话，结束之后还要再拼一次（额外一次全量 IO + 一份临时空间）。
+		 * 分片的目标偏移互不重叠，{@code FileChannel.write(buffer, position)} 是
+		 * 定位写，天然可以并发——落盘之后直接就是成品，只剩一次改名。
+		 *
+		 * <h2>为什么失败时整份作废</h2>
+		 * 分片可能有的成功有的失败，缺任何一段都不是可播文件；而「补齐缺的那几段」
+		 * 需要记录进度，收益不大（重下一首也就几秒）。所以任何一片失败就整份删除，
+		 * 由下一轮解析重新排队。
+		 */
+		private void downloadParallel(Path temp, long total, int parts) throws IOException {
+			long partSize = (total + parts - 1) / parts;
+			// 先按最终长度占好文件：各分片按偏移写，文件大小与完整性由长度校验兜底。
+			try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(temp.toFile(), "rw")) {
+				raf.setLength(total);
+			}
+			java.util.concurrent.ExecutorService pool =
+					java.util.concurrent.Executors.newFixedThreadPool(parts);
+			java.util.List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>(parts);
+			try {
+				for (int i = 0; i < parts; i++) {
+					long start = i * partSize;
+					long end = Math.min(total, start + partSize) - 1;
+					if (start > end) {
+						break;
+					}
+					futures.add(pool.submit(() -> {
+						downloadRange(temp, start, end);
+						return null;
+					}));
+				}
+				for (java.util.concurrent.Future<?> future : futures) {
+					try {
+						future.get();
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+						throw new IOException("分片下载被中断");
+					} catch (java.util.concurrent.ExecutionException e) {
+						Throwable cause = e.getCause();
+						if (cause instanceof RangeUnsupported unsupported) {
+							throw unsupported;
+						}
+						throw cause instanceof IOException io ? io
+								: new IOException("分片下载失败：" + cause, cause);
+					}
+				}
+			} finally {
+				pool.shutdownNow();
+			}
+		}
+
+		/** 取一段字节并写到 {@code temp} 的 {@code [start, end]} 位置。 */
+		private void downloadRange(Path temp, long start, long end) throws IOException {
+			HttpURLConnection conn = open(this.url);
+			try {
+				conn.setRequestProperty("Range", "bytes=" + start + "-" + end);
+				int code = conn.getResponseCode();
+				if (code == HttpURLConnection.HTTP_OK) {
+					// 服务器忽略了 Range：整份重发。交给单流下载，别在这里把整首吞掉。
+					throw new RangeUnsupported();
+				}
+				if (code != 206) {
+					throw new IOException("分片下载失败 HTTP " + code);
+				}
+				long expected = end - start + 1;
+				long pos = start;
+				byte[] buf = new byte[64 * 1024];
+				try (InputStream in = conn.getInputStream();
+						java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(
+								temp, java.nio.file.StandardOpenOption.WRITE)) {
+					while (pos <= end) {
+						int want = (int) Math.min(buf.length, end - pos + 1);
+						int n = in.read(buf, 0, want);
+						if (n <= 0) {
+							break;
+						}
+						channel.write(java.nio.ByteBuffer.wrap(buf, 0, n), pos);
+						pos += n;
+					}
+				}
+				if (pos - start != expected) {
+					throw new IOException("分片长度不足（" + (pos - start) + "/" + expected + " 字节）");
+				}
+			} finally {
+				conn.disconnect();
+			}
+		}
+
+		/** 从已下好的文件里读头部，用于确定扩展名与时长（分片下载走这条路）。 */
+		private static byte[] readHead(Path file, int max) {
+			try (InputStream in = Files.newInputStream(file)) {
+				return in.readNBytes(max);
+			} catch (IOException e) {
+				return new byte[0];
+			}
+		}
+
+		/** 拿不到额度 / 被中断：按「失败」收尾，让等待方立刻醒来。 */
+		private void abandon() {
+			synchronized (this) {
+				this.done = true;
+				notifyAll();
+			}
+			ACTIVE.remove(this.url, this);
+		}
+
+		/** 一次下载的进度：写了多少字节、是否已经把半截文件发布出去。 */
+		private record Progress(long written, boolean released) {
+		}
+
+		/** 源站不支持 {@code Range}（回了 200）：调用方据此退回单流下载。 */
+		private static final class RangeUnsupported extends IOException {
+			RangeUnsupported() {
+				super("源站不支持 Range 请求");
 			}
 		}
 

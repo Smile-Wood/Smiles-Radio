@@ -175,6 +175,10 @@ public final class TxtPlaylist {
 		// 挂起跳过本身已经解决了"未缓存条目不卡住播放"的问题，不需要再排序。
 		List<Path> entries = new ArrayList<>();
 		boolean firstContentLine = true;
+		// 条目在<b>播放顺序</b>里的序号：网络条目用它决定「先下哪个」。
+		// 播放只能顺着已缓存的条目往前走，所以行序最靠前的未缓存条目，
+		// 正好就是下一个会播到、但还没下好的音频（见 RemoteAudioCache#requestDownload）。
+		int playOrder = 0;
 
 		for (String raw : lines) {
 			String line = raw == null ? "" : raw.trim();
@@ -198,6 +202,8 @@ public final class TxtPlaylist {
 			}
 
 			boolean isNetwork = line.startsWith("http://") || line.startsWith("https://");
+			// 这一行在播放顺序里的位置（打乱顺序那一行不占位，它不是曲目）
+			int order = playOrder++;
 			// allowNetwork=false 时跳过网络地址（不下载），见 parseLocalOnly
 			if (!allowNetwork && isNetwork) {
 				continue;
@@ -231,7 +237,9 @@ public final class TxtPlaylist {
 				// <b>挂起</b>：不加入 entries（因此播放时会被跳过），
 				// 只把它排进后台下载队列。下载完成后下次解析自然命中缓存。
 				// 重复请求是幂等的（同一 URL 不会重复排队）。
-				RemoteAudioCache.requestDownload(line);
+				// 带上 order：队列按播放顺序取任务，先把「下一个要播的」下好，
+				// 而不是按解析时的调用先后（那个顺序取决于这次从哪一行开始解析）。
+				RemoteAudioCache.requestDownload(line, order);
 				SmileSRadio.LOGGER.info("网络音频尚未缓存，挂起并转入后台下载：{}", line);
 			}
 		}

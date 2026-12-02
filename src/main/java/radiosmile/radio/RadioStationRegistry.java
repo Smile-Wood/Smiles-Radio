@@ -484,6 +484,7 @@ public final class RadioStationRegistry {
 			readTopLevelFfmpeg(root);
 			readTopLevelTargetLoudness(root);
 			readTopLevelCacheLimit(root);
+			readTopLevelDownload(root);
 			httpAudioConfig = HttpAudioConfig.fromJson(root);
 
 			JsonArray arr = root.getAsJsonArray(STATIONS_KEY);
@@ -612,6 +613,7 @@ public final class RadioStationRegistry {
 		addDefaultFfmpeg(root, patched);
 		addDefaultTargetLoudness(root, patched);
 		addDefaultCacheLimit(root, patched);
+		addDefaultDownload(root, patched);
 		addDefaultStations(root, patched);
 		// http_audio 不能套用上面三个 helper 的写法——它没有「单键缺失」这种半残状态可补：
 		// {@link HttpAudioConfig#fromJson} 要么整节读到、要么整节回退默认，
@@ -1023,6 +1025,102 @@ public final class RadioStationRegistry {
 		}
 	}
 
+	/** 写入默认的下载策略（新建配置时用，语义同 {@link #addDefaultFfmpeg}）。 */
+	private static void addDefaultDownload(JsonObject root) {
+		addDefaultDownload(root, null);
+	}
+
+	/**
+	 * <b>只在缺失时</b>补上 {@code max_concurrent_downloads} / {@code fast_download}
+	 * 与它们的说明（加载时按需补齐用，幂等要求同 {@link #addDefaultFfmpeg}）。
+	 *
+	 * <p>为什么这两个键要写进用户文件：它们直接决定「下载会不会把正在播的那条流拖卡」，
+	 * 而默认值（5 路、不开快速）只适合带宽中等的机器——
+	 * 小水管需要调小，大带宽多曲目列表想更快就需要开快速下载。
+	 * 说明写在文件里，服主不必回来翻文档也能判断该不该改。
+	 */
+	private static void addDefaultDownload(JsonObject root, List<String> added) {
+		boolean changed = false;
+		if (!root.has("max_concurrent_downloads")) {
+			root.addProperty("max_concurrent_downloads", DownloadConfig.DEFAULT_MAX_CONCURRENT);
+			changed = true;
+		}
+		if (!root.has("_说明_max_concurrent_downloads")) {
+			root.addProperty("_说明_max_concurrent_downloads",
+					"同时下载的网络音频数量上限，默认 " + DownloadConfig.DEFAULT_MAX_CONCURRENT
+							+ "（可填 1~" + DownloadConfig.MAX_CONCURRENT_CAP + "）。"
+							+ "txt 播放列表里还没缓存的网络条目会在后台按**播放顺序**依次下载："
+							+ "先把下一个要播的拉下来，再顺着往后补。"
+							+ "并发太多会和正在播放的流抢带宽（听感是「一下载就卡」），"
+							+ "上行很小的机器建议调成 2~3；"
+							+ "带宽充足、列表几十首的机器可以调到 8~16，预热更快。"
+							+ "改完 /radio reload 立即生效，不用重启");
+			changed = true;
+		}
+		if (!root.has("fast_download")) {
+			root.addProperty("fast_download", DownloadConfig.DEFAULT_FAST);
+			changed = true;
+		}
+		if (!root.has("_说明_fast_download")) {
+			root.addProperty("_说明_fast_download",
+					"快速下载：默认 false。开启后把**单个文件**按上面的并发数等分成若干段，"
+							+ "用 HTTP Range 并行拉取（需要源站支持 Range，不支持会自动退回单流下载并打一条日志）。"
+							+ "代价是**不能边下边播**——分片按偏移写入，必须整首到齐才是完整文件，"
+							+ "所以开启后首次播放某首要等它整个下完；关闭时仍然是「下够 512KB 就先开播」。"
+							+ "宽带够、更在意「尽快把整个列表补齐」时再打开");
+			changed = true;
+		}
+		if (changed && added != null) {
+			added.add("max_concurrent_downloads, fast_download");
+		}
+	}
+
+	/**
+	 * 读取顶层的 {@code max_concurrent_downloads} 与 {@code fast_download} 并应用。
+	 *
+	 * <p>缺省 / 非法一律回落默认值并说明原因：这两个值直接决定下载并发，
+	 * 「静默用了默认」会让服主误以为自己填的值生效了（尤其填了 20 却还是 5 路时）。
+	 */
+	private static void readTopLevelDownload(JsonObject root) {
+		int concurrent = DownloadConfig.DEFAULT_MAX_CONCURRENT;
+		if (root.has("max_concurrent_downloads")
+				&& !root.get("max_concurrent_downloads").isJsonNull()) {
+			try {
+				concurrent = root.get("max_concurrent_downloads").getAsInt();
+			} catch (Exception e) {
+				SmileSRadio.LOGGER.warn("配置项 max_concurrent_downloads 不是整数，已按默认 {} 处理：{}",
+						DownloadConfig.DEFAULT_MAX_CONCURRENT, root.get("max_concurrent_downloads"));
+				concurrent = DownloadConfig.DEFAULT_MAX_CONCURRENT;
+			}
+		}
+		if (concurrent < 1) {
+			SmileSRadio.LOGGER.warn("配置项 max_concurrent_downloads={} 小于 1，已按 1 处理", concurrent);
+			concurrent = 1;
+		}
+		if (concurrent > DownloadConfig.MAX_CONCURRENT_CAP) {
+			SmileSRadio.LOGGER.warn("配置项 max_concurrent_downloads={} 超过上限，已按 {} 处理",
+					concurrent, DownloadConfig.MAX_CONCURRENT_CAP);
+			concurrent = DownloadConfig.MAX_CONCURRENT_CAP;
+		}
+		DownloadConfig.setMaxConcurrent(concurrent);
+
+		boolean fast = DownloadConfig.DEFAULT_FAST;
+		if (root.has("fast_download") && !root.get("fast_download").isJsonNull()) {
+			try {
+				fast = root.get("fast_download").getAsBoolean();
+			} catch (Exception e) {
+				SmileSRadio.LOGGER.warn("配置项 fast_download 不是布尔值，已按默认关闭处理：{}",
+						root.get("fast_download"));
+			}
+		}
+		DownloadConfig.setFast(fast);
+
+		SmileSRadio.LOGGER.info("网络音频下载：最多 {} 路并发，快速下载（分片并行）{}",
+				concurrent, fast
+						? (concurrent >= 2 ? "已开启" : "已开启但没有意义——并发数为 1")
+						: "关闭");
+	}
+
 	/**
 	 * <b>只在缺失时</b>补上 {@code stations} 与它的说明（加载时按需补齐用，幂等要求同 {@link #addDefaultFfmpeg}）。
 	 *
@@ -1080,6 +1178,9 @@ public final class RadioStationRegistry {
 
 		// <b>缓存总上限</b>：缺省按磁盘剩余空间自动决定（推荐）
 		addDefaultCacheLimit(root);
+
+		// <b>网络音频下载策略</b>：并发上限与「快速下载」开关
+		addDefaultDownload(root);
 
 		// HTTP 高质量音频服务（BETA）：默认关闭，服主显式开启才会监听端口。
 		//
