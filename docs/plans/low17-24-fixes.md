@@ -29,7 +29,7 @@
   1. **不删 target**：新增 `GrowingDownload.abortPublished()`——先把文件**截断到有效字节数**（关键：预分配让文件长度恒等于整首大小，任务移出 `GROWING` 后读端按文件长度判 EOF，不截的话零填充会被当音频推出杂音），再 `published=null + notifyAll` 让等待方看到失败；
   2. 播放端读到 EOF → `PlaylistAudioSource.advance()` → `swapTo()` 关闭旧源（释放文件句柄）→ 播下一首；
   3. 新增 `RemoteAudioCache.addAbortListener(Consumer<Path>)`；`AudioStreamManager` 注册监听，找出正在播该文件的订阅者（按文件名主干匹配下载产物/转码兄弟档），发新包 **`S2C_TRACK_ABORT`**（方块坐标 + 频道 id）；
-  4. **客户端换碟声**：新类 `DiscChangeNoise`（合成：咔→哒→咚，~260ms），接入 `PcmSink`（`playDiscChange(BlockPos)`），正常路径与静音分支都渲染（跳曲常落在换曲过渡静音窗内）；文件本体无 `.proof`，启动清扫与缓存预算回收；
+  4. **客户端换碟声**：新类 `VinylStop`（把最近 1 秒播放的节目音频按指数衰减转速重放——黑胶搓停效果，音调随重采样下滑；无真实尾巴时用内置试听旋律），接入 `PcmSink`（`playDiscChange(BlockPos)`），正常路径与静音分支都渲染（跳曲常落在换曲过渡静音窗内）；文件本体无 `.proof`，启动清扫与缓存预算回收；
   5. 两处失败路径（长度校验不一致 + IOException）都走 `abortPublished()`。
 
 ## 低22 `/icon/<id>/<px>` 歧义 — 已修

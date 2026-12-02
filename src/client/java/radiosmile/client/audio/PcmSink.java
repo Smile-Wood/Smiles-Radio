@@ -1,5 +1,6 @@
 package radiosmile.client.audio;
 
+import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -128,10 +129,12 @@ public final class PcmSink {
 	/**
 	 * 「换碟声」（低21）：曲目因下载中断被跳过时的提示拟音。
 	 *
-	 * <p>详见 {@link DiscChangeNoise}。它是<b>提示音</b>而不是掩盖音——
-	 * 固定时长放完即退，不跟空窗，因此静音分支里也可以安全渲染。
+	 * <p>详见 {@link VinylStop}。它不是凭空合成的音色，而是把<b>刚刚播出的
+	 * 节目音频</b>按指数衰减的转速重放——黑胶被手搓停的效果。
+	 * 它是<b>提示音</b>而不是掩盖音——固定时长放完即退，不跟空窗，
+	 * 因此静音分支里也可以安全渲染。
 	 */
-	private final DiscChangeNoise discChange = new DiscChangeNoise(OUT_RATE);
+	private final VinylStop vinylStop = new VinylStop(OUT_RATE);
 
 	/** 换碟声的归属方块（定位与音量按哪台收音机播放）。 */
 	private volatile long discChangeBlock = -1L;
@@ -140,12 +143,80 @@ public final class PcmSink {
 	 * 在指定方块的位置播放一次换碟声（低21）。
 	 *
 	 * <p>由 {@code S2C_TRACK_ABORT}（服务端曲目下载中断、播放进程跳下一首）触发。
-	 * {@code pos} 为 {@code null} 时只在原版音量下从听者正前方发声。
+	 * {@code pos} 为 {@code null} 时用内置试听旋律代替真实尾巴（配置页按钮、
+	 * 主菜单没有节目可搓）。
 	 */
 	public void playDiscChange(BlockPos pos) {
-		this.discChangeBlock = pos == null ? -1L : pos.asLong();
-		this.discChange.trigger();
+		long key = pos == null ? -1L : pos.asLong();
+		this.discChangeBlock = key;
+		if (pos == null) {
+			// 试听：没有真实节目，用合成旋律当尾巴
+			this.vinylStop.startDemo();
+			return;
+		}
+		float[] tail = null;
+		synchronized (this.lock) {
+			RecentTail recent = this.recentTails.get(key);
+			if (recent != null && recent.count > 0) {
+				tail = recent.snapshot();
+			}
+		}
+		if (tail != null) {
+			this.vinylStop.start(tail);
+		}
+		// tail == null：这台机器从没出过声，搓停无从谈起，保持安静
 	}
+
+	/**
+	 * 每个音源的「最近播放内容」环形缓冲：搓停效果的原材料。
+	 *
+	 * <h2>为什么必须存「已经混出去」的音频而不是缓冲里的存量</h2>
+	 * 曲目跳过往往发生在抖动缓冲吃空的瞬间（文件放完了）——那一刻
+	 * {@code SourceBuffer} 里往往所剩无几。而「刚刚播出去」的最近 1 秒
+	 * 总是有的，正是听众耳朵里正在响的东西，拿来搓停最自然。
+	 *
+	 * <p>只存<b>混音增益之前</b>的单声道下混：搓停由效果音自己的增益链
+	 * （方块音量/距离/声像）播放，套主链增益会造成双重衰减。
+	 *
+	 * <p>全部访问都在 {@link #lock} 内。音源被移除时<b>刻意不清</b>——
+	 * 跳曲时音源往往先被拆掉，尾巴恰好要在那之后使用；
+	 * {@code resetSources()} / {@code stop()} / {@code releaseDevice()}
+	 * 这类会话级清理才一并清掉。
+	 */
+	private static final int RECENT_TAIL_FRAMES = OUT_RATE; // 最近 1 秒 @48k
+
+	private static final class RecentTail {
+		final float[] ring = new float[RECENT_TAIL_FRAMES];
+		/** 下一个写入位置（环形）。 */
+		int write;
+		/** 已累计写入的帧数，封顶 RECENT_TAIL_FRAMES。 */
+		int count;
+
+		void append(float sample) {
+			this.ring[this.write] = sample;
+			this.write = this.write + 1 == RECENT_TAIL_FRAMES ? 0 : this.write + 1;
+			if (this.count < RECENT_TAIL_FRAMES) {
+				this.count++;
+			}
+		}
+
+		/** 按播放时间顺序拷出整条尾巴（最旧在前）。 */
+		float[] snapshot() {
+			float[] out = new float[this.count];
+			if (this.count < RECENT_TAIL_FRAMES) {
+				// 还没绕满一圈：数据都在 [0, count)
+				System.arraycopy(this.ring, 0, out, 0, this.count);
+			} else {
+				int head = this.write; // 最旧的样本位置
+				int first = RECENT_TAIL_FRAMES - head;
+				System.arraycopy(this.ring, head, out, 0, first);
+				System.arraycopy(this.ring, 0, out, first, head);
+			}
+			return out;
+		}
+	}
+
+	private final Map<Long, RecentTail> recentTails = new HashMap<>();
 
 
 	/**
@@ -397,6 +468,7 @@ public final class PcmSink {
 	public void resetSources() {
 		synchronized (this.lock) {
 			this.sources.clear();
+			this.recentTails.clear();
 		}
 		this.blockPositions.clear();
 	}
@@ -737,6 +809,8 @@ public final class PcmSink {
 		//  会看到「部分清空」的中间态，表现为最后一两个块突然变成静音）。
 		synchronized (this.lock) {
 			this.sources.clear();
+			// 用户关台：搓停的尾巴也一并作废（这台机器没有"刚刚在放"的东西了）
+			this.recentTails.clear();
 		}
 		this.silent = true;
 		// <b>必须立刻丢弃设备里已缓冲的音频</b>，否则「按下停止」与实际静音之间
@@ -968,8 +1042,9 @@ public final class PcmSink {
 		this.tuningNoise.reset();
 		this.networkNoise.reset();
 		// 换碟声同理（低21）
-		this.discChange.reset();
+		this.vinylStop.reset();
 		this.discChangeBlock = -1L;
+		this.recentTails.clear();
 		// 故障状态与会话一起丢弃：新世界不该继承上个世界的"链路坏了"
 		this.networkNoiseBlock = -1L;
 		this.streamFlowing = false;
@@ -1175,14 +1250,26 @@ public final class PcmSink {
 							* this.reserveFadeGain(entry.getKey(), buffer.length / OUT_CHANNELS)
 							// 「换台淡出」：本块若处于淡出中，按剩余进度压音量
 							* this.fadeOutGain(entry.getKey());
-					// 立体声下混为单声道点声源，再按方位映射回左右
+					// 立体声下混为单声道点声源，再按方位映射回左右。
+					// 下混的<b>增益前</b>原始值同步进「最近播放」环形尾巴，
+					// 供换碟搓停使用（见 RecentTail 类注释）。
+					RecentTail recent = this.recentTails.computeIfAbsent(entry.getKey(),
+							k -> new RecentTail());
+					int rw = recent.write;
 					for (int f = 0; f < take; f++) {
 						float left = takeBuf[f * OUT_CHANNELS];
 						float right = takeBuf[f * OUT_CHANNELS + 1];
-						float mono = (left + right) * 0.5F * gain;
+						float monoRaw = (left + right) * 0.5F;
+						recent.ring[rw] = monoRaw;
+						rw = rw + 1 == RECENT_TAIL_FRAMES ? 0 : rw + 1;
+						if (recent.count < RECENT_TAIL_FRAMES) {
+							recent.count++;
+						}
+						float mono = monoRaw * gain;
 						mix[f * OUT_CHANNELS] += mono * panL;
 						mix[f * OUT_CHANNELS + 1] += mono * panR;
 					}
+					recent.write = rw;
 					any = true;
 				}
 			}
@@ -1498,7 +1585,7 @@ public final class PcmSink {
 		boolean tuningActive = this.tuningNoise.isActive();
 		// 故障层是否允许发声由 faultSignalAllowed() 统一判定（playbackWanted + 本流已出声）。
 		boolean networkActive = this.networkNoise.isAudible() && this.faultSignalAllowed();
-		boolean discActive = this.discChange.isActive();
+		boolean discActive = this.vinylStop.isActive();
 		if (!tuningActive && !networkActive && !discActive) {
 			return;
 		}
@@ -1560,7 +1647,7 @@ public final class PcmSink {
 			gain = this.volumeFor(anchor) * FALLBACK_DISTANCE_GAIN;
 		}
 		java.util.Arrays.fill(this.effectScratch, 0.0F);
-		int n = this.discChange.generateMono(this.effectScratch, WRITE_FRAMES);
+		int n = this.vinylStop.generateMono(this.effectScratch, WRITE_FRAMES);
 		if (n > 0) {
 			addMonoToMix(mix, this.effectScratch, n, gain, pan[0], pan[1]);
 		}

@@ -86,7 +86,7 @@ public final class RadioConfigScreenFactory {
 				defaults.fastIcon,
 				value -> config.fastIcon = value);
 
-		// 调参试听：调 DiscChangeNoise 波形参数时不用真的等一首歌下载中断。
+		// 调参试听：调 VinylStop 搓停参数时不用真的等一首歌下载中断。
 		// 配置页从 Mod Menu 也能开，主菜单里就能点——playDiscChange 走的是
 		// 本模组自己的 PCM 声卡（听者正前方、电台总音量），不依赖玩家/世界。
 		beta.footer(Ui.tr("config.radio-smile.discChange"), () -> {
