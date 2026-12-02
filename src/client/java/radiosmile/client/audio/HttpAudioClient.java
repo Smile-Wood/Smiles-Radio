@@ -109,7 +109,25 @@ public final class HttpAudioClient {
 	}
 
 	/**
-	 * 配置保存后调用：开启时清掉回退记录，<b>关闭时必须把正在播的方块交还 S2C</b>。
+	 * 上次真正生效的 HTTP 开关值。
+	 *
+	 * <p>配置页<b>每保存一次</b>都会走到 {@link #onConfigChanged()}，而改的通常是
+	 * 别的项（图标、缓冲、带宽）。用这个值判断「这次保存到底有没有动开关」，
+	 * 没动就什么都不做。{@code null} 表示还没记录过，第一次保存不算变更。
+	 */
+	private static volatile Boolean appliedHttpAudio;
+
+	/**
+	 * 配置保存后调用：<b>只有开关真的从开变关</b>时才拆流并交还 S2C。
+	 *
+	 * <p>从关变开只清回退记录；开关没变（改的是别的项）时一条流都不碰。
+	 *
+	 * <h2>为什么「开关没变」也必须完全不动</h2>
+	 * 早期这里无条件 {@code stopAll()}：玩家在配置页动一下<b>任何</b>开关
+	 * （比如打开「快速图标」），整条 HTTP 通道就被掐断，而且没有任何地方会
+	 * 把它重新拉起来——服务端仍按 HTTP 记账、一条 S2C 包都不推，
+	 * 客户端 {@code STREAMS} 里还留着播放实例，{@code AutoSubscriber} 判定
+	 * 「订阅没缺」。表现出来的就是<b>保存配置后彻底没声音，换台才恢复</b>。
 	 *
 	 * <h2>为什么关掉开关不能只 stopAll()</h2>
 	 * HTTP 模式下服务端是<b>空壳订阅</b>（只记状态、不建源、不推包），
@@ -130,10 +148,22 @@ public final class HttpAudioClient {
 	 */
 	public static void onConfigChanged() {
 		boolean enabled = RadioClientConfig.get().useHttpAudio;
+		Boolean previous = appliedHttpAudio;
+		appliedHttpAudio = enabled;
+		if (enabled) {
+			// 打开（或本来就开着）：清掉回退记录，允许重新尝试 HTTP，
+			// 但正在跑的流一条都不动。
+			FALLBACK.clear();
+			return;
+		}
+		if (Boolean.FALSE.equals(previous)) {
+			// 本来就关着，这次保存改的是别的项：不动流。
+			return;
+		}
 		Map<Long, StreamTask> running = new ConcurrentHashMap<>(ACTIVE);
 		stopAll();
 		FALLBACK.clear();
-		if (enabled || running.isEmpty()) {
+		if (running.isEmpty()) {
 			return;
 		}
 		for (StreamTask task : running.values()) {
