@@ -16,6 +16,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.sun.net.httpserver.HttpExchange;
@@ -40,6 +41,38 @@ public final class HttpAudioServer {
 	private static volatile int boundPort;
 	private static final AtomicInteger ACTIVE_SESSIONS = new AtomicInteger();
 	private static final Map<Object, ChannelSourceRegistry.TrackedSubscriber> LIVE = new ConcurrentHashMap<>();
+
+	/** 一条待领取的中止事件：频道 id + 记录时刻。 */
+	record AbortEvent(String stationId, long at) {
+	}
+
+	/**
+	 * 「曲目下载中止」事件队列（低21 的 HTTP 适配）：玩家 UUID -> 待领取事件。
+	 *
+	 * <p>S2C 听众会收到实时的 {@code S2C_TRACK_ABORT} 包；HTTP 听众的音频是
+	 * 一条连续的 MP3 字节流，没有第二条实时通道可插入事件，所以事件落在这里，
+	 * 客户端每几秒轮询一次 {@code GET /events} 领走。领走即清空（一次性消费）。
+	 */
+	private static final ConcurrentHashMap<UUID, java.util.Queue<AbortEvent>> ABORT_EVENTS =
+			new ConcurrentHashMap<>();
+
+	/** 事件保留时长：超过没被领走就当作没人听，丢弃。 */
+	private static final long ABORT_EVENT_TTL_MS = 60_000L;
+
+	/**
+	 * 记一条「某玩家在听的频道有一首曲目下载中止了」。
+	 *
+	 * <p>由 {@code ChannelSourceRegistry#notifyTrackAborted} 调用（它已经做过
+	 * 「共享源正在播的就是被中止的那首」的匹配），这里只负责存。
+	 */
+	static void recordTrackAbort(UUID playerId, String stationId) {
+		if (playerId == null || stationId == null || stationId.isEmpty()) {
+			return;
+		}
+		ABORT_EVENTS.computeIfAbsent(playerId, key -> new java.util.concurrent.ConcurrentLinkedQueue<>())
+				.add(new AbortEvent(stationId, System.currentTimeMillis()));
+		SmileSRadio.debug("曲目下载中止事件已记录（HTTP）：玩家={} 频道={}", playerId, stationId);
+	}
 
 	private HttpAudioServer() {
 	}
@@ -86,6 +119,7 @@ public final class HttpAudioServer {
 			server = HttpServer.create(address, 0);
 			server.createContext("/icon", new IconHandler());
 			server.createContext("/statu", new StatusHandler());
+			server.createContext("/events", new EventsHandler());
 			server.createContext("/probe", new ProbeHandler());
 			server.createContext("/ack", new AckHandler());
 			server.createContext("/", new StreamHandler());
@@ -472,6 +506,51 @@ public final class HttpAudioServer {
 			SmileSRadio.debug("HTTP 握手：签发 {} 玩家={} 代际={} code={} 档位={}",
 					exchange.getRequestMethod(), playerId, HttpKeys.hex(handshake.generation()),
 					HttpKeys.shortHex(handshake.code(), 6), config.bitrates());
+			sendJson(exchange, 200, json.toString());
+		}
+	}
+
+	/**
+	 * {@code GET /events}：领取「曲目下载中止」事件（低21 的 HTTP 适配）。
+	 *
+	 * <p>HTTP 听众的音频是一条连续 MP3 字节流，服务端无法往里面插控制事件；
+	 * S2C 那边有实时的 {@code S2C_TRACK_ABORT} 包，HTTP 这边改成
+	 * 客户端低频轮询（每几秒一次、几十字节的 JSON，开销可忽略）。
+	 * 领走即清空；超过 {@link #ABORT_EVENT_TTL_MS} 没人领的事件直接丢弃。
+	 * 鉴权与 {@code /statu} 相同（握手头），顺带刷新握手有效期。
+	 */
+	private static final class EventsHandler extends BaseHandler {
+		@Override
+		void handleExchange(HttpExchange exchange) throws IOException {
+			if (!"GET".equals(exchange.getRequestMethod())) {
+				sendJson(exchange, 405, "{\"error\":\"forbidden\"}");
+				return;
+			}
+			byte[] presented = HttpKeys.parseHex16(header(exchange, "X-Radio-Handshake"));
+			UUID playerId = HandshakeRegistry.playerForHandshakeKey(presented);
+			if (playerId == null) {
+				// 与 /statu 同一策略：密钥无效对外仍是 200 + api，不暴露密钥存在与否
+				handshakeFailure(exchange);
+				return;
+			}
+			HandshakeRegistry.refreshHandshakeKey(playerId);
+			java.util.Queue<AbortEvent> queue = ABORT_EVENTS.remove(playerId);
+			JsonArray out = new JsonArray();
+			long now = System.currentTimeMillis();
+			if (queue != null) {
+				for (AbortEvent event : queue) {
+					if (now - event.at() > ABORT_EVENT_TTL_MS) {
+						continue;
+					}
+					JsonObject item = new JsonObject();
+					item.addProperty("station", event.stationId());
+					item.addProperty("ts", event.at());
+					out.add(item);
+				}
+			}
+			JsonObject json = new JsonObject();
+			json.addProperty("api", 1);
+			json.add("aborts", out);
 			sendJson(exchange, 200, json.toString());
 		}
 	}

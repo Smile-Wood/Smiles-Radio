@@ -224,7 +224,8 @@ public final class PlaylistAudioSource implements AudioSource {
 		// 只接受 MP3。OGG 等不可中段解码的格式一律拒绝（返回 null 由 advance() 跳过该曲），
 		// 绝不降级推原始 OGG：那条路径在多人同步下必然失步，
 		// 且客户端摄入队列丢块后 OGG 无法重同步（致命错误 Failed to read Ogg file N）。
-		if (!actual.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".mp3")) {
+		// 判定统一走 extensionOf：远程缓存的 <id>.tmp 按内容魔数识别。
+		if (!"mp3".equals(AudioTranscoder.extensionOf(actual))) {
 			SmileSRadio.LOGGER.warn("播放列表曲目缺少 MP3 转码产物，已跳过该曲：{}", file.getFileName());
 			return null;
 		}

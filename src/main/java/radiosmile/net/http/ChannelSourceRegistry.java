@@ -41,6 +41,45 @@ public final class ChannelSourceRegistry {
 	private ChannelSourceRegistry() {
 	}
 
+	/**
+	 * 把「曲目下载中止」事件通知到 <b>HTTP 听众</b>（低21 的 HTTP 适配）。
+	 *
+	 * <p>S2C 订阅者由 {@code AudioStreamManager} 逐个发包；走 HTTP 的听众
+	 * 挂在 {@link #SOURCES} 的各共享源上，服务端没有第二条实时通道可达他们，
+	 * 所以把事件按玩家落进 {@link HttpAudioServer} 的待取队列，
+	 * 客户端轮询 {@code GET /events} 领走、播换碟音。
+	 *
+	 * <p>匹配规则与 S2C 侧一致（{@code AudioStreamManager#isSameDownloadedTrack}）：
+	 * 只有「共享源此刻正在播的文件就是被中止的那首」的频道才算命中。
+	 * 每个订阅者只记一次（同一玩家可能挂在同一频道的不同码率共享组上，
+	 * 按 playerId 去重）。
+	 *
+	 * @param target 被中止的下载文件（{@code cache/remote/<id>.tmp}）
+	 */
+	public static void notifyTrackAborted(java.nio.file.Path target) {
+		if (target == null) {
+			return;
+		}
+		java.util.Set<UUID> notified = new java.util.HashSet<>();
+		for (ChannelSource channel : SOURCES.values()) {
+			if (channel.isClosed()) {
+				continue;
+			}
+			java.nio.file.Path playing = channel.currentPlaylistFile();
+			if (playing == null || !radiosmile.net.AudioStreamManager
+					.isSameDownloadedTrack(target, playing)) {
+				continue;
+			}
+			for (ChannelSource.Subscriber sub : channel.subscribersSnapshot()) {
+				UUID playerId = sub.playerId();
+				if (sub.isClosed() || playerId == null || !notified.add(playerId)) {
+					continue;
+				}
+				HttpAudioServer.recordTrackAbort(playerId, channel.stationId());
+			}
+		}
+	}
+
 	public static TrackedSubscriber subscribe(String stationId, int requestedKbps,
 			byte[] subscriptionKey, UUID playerId, int minAcceptableKbps) throws IOException {
 		int anchor = anchorFor(stationId, requestedKbps);

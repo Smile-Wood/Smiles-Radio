@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
@@ -37,6 +38,22 @@ public final class HttpAudioClient {
 	private static final java.util.Set<Long> FALLBACK = ConcurrentHashMap.newKeySet();
 	/** 迁移期间同一方块会同时有高码率旧流和低码率新流，单独登记。 */
 	private static final Map<Long, Migration> MIGRATIONS = new ConcurrentHashMap<>();
+
+	/**
+	 * 「曲目下载中止」事件轮询线程（低21 的 HTTP 适配）。
+	 *
+	 * <p>S2C 通道有实时的 {@code S2C_TRACK_ABORT} 包；HTTP 通道的音频是连续字节流，
+	 * 服务端无法往里插事件，只能客户端低频轮询 {@code GET /events} 领走——
+	 * 每条流一个 3 秒周期的轻量 GET（几十字节 JSON），命中自己频道就播换碟音。
+	 */
+	private static final java.util.concurrent.ScheduledExecutorService EVENT_POLLER =
+			java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+				Thread t = new Thread(r, "RadioSmile-HttpEvents");
+				t.setDaemon(true);
+				return t;
+			});
+	/** 事件轮询周期（秒）。 */
+	private static final int EVENT_POLL_SECONDS = 3;
 
 	private static volatile boolean serverEnabled;
 	private static volatile int serverPort;
@@ -428,6 +445,8 @@ public final class HttpAudioClient {
 		private volatile Thread thread;
 		/** 当前正在读的长连接，{@link #stop()} 要靠它把阻塞的 read 踢醒。 */
 		private volatile HttpURLConnection activeConnection;
+		/** 事件轮询任务句柄，stop 时撤销。 */
+		private volatile java.util.concurrent.ScheduledFuture<?> eventPollFuture;
 		private final java.util.Set<Integer> seenSequences = ConcurrentHashMap.newKeySet();
 
 		StreamTask(BlockPos pos, String stationId) {
@@ -446,10 +465,18 @@ public final class HttpAudioClient {
 			t.setDaemon(true);
 			thread = t;
 			t.start();
+			// 挂上「曲目下载中止」事件轮询（见 EVENT_POLLER 的说明）；
+			// 服务端领走即清空，所以每条流各自轮询、各自命中自己的频道。
+			eventPollFuture = EVENT_POLLER.scheduleWithFixedDelay(this::pollAbortEvents,
+					EVENT_POLL_SECONDS, EVENT_POLL_SECONDS, TimeUnit.SECONDS);
 		}
 
 		void stop() {
 			stopped = true;
+			java.util.concurrent.ScheduledFuture<?> poll = eventPollFuture;
+			if (poll != null) {
+				poll.cancel(false);
+			}
 			// <b>必须主动断开连接，不能只置标志 + interrupt</b>。
 			//
 			// {@code HttpURLConnection} 的 {@code read} 不响应线程中断：
@@ -600,6 +627,52 @@ public final class HttpAudioClient {
 				}
 			}
 			return !stopped;
+		}
+
+		/**
+		 * 领一次「曲目下载中止」事件（低21 的 HTTP 适配）。
+		 *
+		 * <p>命中本任务的频道就播一声合成的换碟音——与 S2C 通道收到
+		 * {@code S2C_TRACK_ABORT} 的行为保持一致。轮询本身失败完全静默：
+		 * 这只是提示音的数据源，绝不能反过来影响音频流。
+		 */
+		private void pollAbortEvents() {
+			if (stopped || !canUse() || handshakeKey == null) {
+				return;
+			}
+			try {
+				HttpURLConnection connection = open(baseUrl() + "/events", "GET");
+				try {
+					connection.setRequestProperty("X-Radio-Handshake", HttpKeys.hex(handshakeKey));
+					int status = connection.getResponseCode();
+					if (status != 200) {
+						return;
+					}
+					byte[] body = readBody(connection, 4096);
+					JsonObject json = JsonParser.parseString(
+							new String(body, StandardCharsets.UTF_8)).getAsJsonObject();
+					if (!json.has("aborts")) {
+						return;
+					}
+					JsonArray aborts = json.getAsJsonArray("aborts");
+					for (int i = 0; i < aborts.size(); i++) {
+						JsonObject item = aborts.get(i).getAsJsonObject();
+						if (!item.has("station")) {
+							continue;
+						}
+						if (this.stationId.equals(item.get("station").getAsString())) {
+							SmileSRadio.LOGGER.info("{} 的曲目下载中断，播放已跳下一首（换碟音已提示）",
+									this.stationId);
+							PcmSink.INSTANCE.playDiscChange(this.pos);
+							break;
+						}
+					}
+				} finally {
+					connection.disconnect();
+				}
+			} catch (Throwable t) {
+				SmileSRadio.LOGGER.debug("事件轮询失败（忽略）：{}", t.toString());
+			}
 		}
 
 		private void openAndStream() throws IOException {

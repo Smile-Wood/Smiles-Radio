@@ -67,21 +67,34 @@ public final class AudioStreamManager {
 			}
 			sendTrackAbort(sub.player(), sub.pos(), sub.station().id());
 		}
+		// HTTP 听众没有 S2C 通道可推：把事件按玩家落进 HttpAudioServer 的待取队列，
+		// 客户端轮询 GET /events 领走后播换碟音（低21 的 HTTP 适配）。
+		radiosmile.net.http.ChannelSourceRegistry.notifyTrackAborted(target);
 	}
 
 	/**
-	 * 判断「正在播放的文件」是不是「下载中止的那首」。
+	 * 判断「正在播放的文件」是不是「下载中止的那首」（public：HTTP 通知链
+	 * {@code ChannelSourceRegistry#notifyTrackAborted} 也用它做同一套匹配）。
 	 *
 	 * <p>播放端拿到的是时间轴选好的推流文件——可能是下载产物本身
-	 * （{@code <id>.mp3}），也可能是它的转码兄弟档（{@code <id>.192.mp3}）。
-	 * 两者共享同一个文件名主干（{@code <id>} = URL 缓存 id），按主干匹配；
-	 * 本地文件与其它频道命中不了这个规则，不会误报。
+	 * （现在是 <code>&lt;id&gt;.tmp</code>，旧缓存是 <code>&lt;id&gt;.&lt;ext&gt;</code>），
+	 * 也可能是它的转码兄弟档（<code>&lt;id&gt;-&lt;内容哈希&gt;[-档位].mp3</code>）。
+	 * 按「同一 URL 缓存 id」匹配：临时名剥掉 {@code .tmp} 即 id，
+	 * 转码产物以 {@code id-} 开头；本地文件与其它频道命中不了这个规则，不会误报。
 	 */
-	private static boolean isSameDownloadedTrack(Path aborted, Path playing) {
+	public static boolean isSameDownloadedTrack(Path aborted, Path playing) {
+		if (aborted == null || playing == null) {
+			return false;
+		}
 		String abortedName = aborted.getFileName().toString();
+		String playingName = playing.getFileName().toString();
+		if (abortedName.endsWith(".tmp")) {
+			String id = abortedName.substring(0, abortedName.length() - 4);
+			return playingName.equals(abortedName)
+					|| (playingName.startsWith(id + "-") && playingName.endsWith(".mp3"));
+		}
 		int dot = abortedName.lastIndexOf('.');
 		String stem = dot > 0 ? abortedName.substring(0, dot) : abortedName;
-		String playingName = playing.getFileName().toString();
 		return playingName.equals(abortedName)
 				|| playingName.startsWith(stem + ".")
 				&& playingName.endsWith(".mp3");
@@ -510,10 +523,10 @@ public final class AudioStreamManager {
 		return null;
 	}
 
-	/** 按扩展名判断是否为 MP3。 */
+	/** 按扩展名判断是否为 MP3（<code>&lt;id&gt;.tmp</code> 走内容魔数识别）。 */
 	private static boolean isMp3(Path file) {
-		return file != null && file.getFileName().toString()
-				.toLowerCase(java.util.Locale.ROOT).endsWith(".mp3");
+		return file != null && "mp3".equals(
+				radiosmile.radio.AudioTranscoder.extensionOf(file));
 	}
 
 	/**

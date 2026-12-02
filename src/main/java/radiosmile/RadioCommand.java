@@ -96,6 +96,27 @@ public final class RadioCommand {
 		CommandSourceStack source = context.getSource();
 		MinecraftServer server = source.getServer();
 
+		// <b>扫描异步、reload 延后</b>：先在后台做 hash 对比（无变化直接跳过）
+		// 与网络校验预热，扫完才回主线程执行正式 reload——
+		// 命令线程不再被「每条网络地址一次 Range 请求」卡住好几秒。
+		source.sendSuccess(() -> Component.translatable("command.radio-smile.reloading"), false);
+		RadioStationRegistry.beginReloadScan(
+				server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT),
+				changed -> server.execute(() -> finishReload(source, changed)));
+		return 0;
+	}
+
+	/** 异步扫描完成后的正式 reload（主线程执行；{@code changed}=配置相对上次加载有变化）。 */
+	private static void finishReload(CommandSourceStack source, boolean changed) {
+		if (!changed) {
+			// hash 对比完全一致：重建时间轴、重置订阅、重置计时基准全是白费——
+			// 如实告诉服主「没有东西可重载」，也让「想重置进度」的人知道该改配置。
+			source.sendSuccess(() -> Component.translatable(
+					"command.radio-smile.reloaded_skipped"), false);
+			return;
+		}
+		MinecraftServer server = source.getServer();
+
 		RadioStationRegistry.load(server.getWorldPath(
 				net.minecraft.world.level.storage.LevelResource.ROOT));
 
@@ -113,7 +134,6 @@ public final class RadioCommand {
 		long epoch = RadioStationRegistry.startEpochMillis();
 		source.sendSuccess(() -> Component.translatable(
 				"command.radio-smile.reloaded", count, epoch), true);
-		return count;
 	}
 
 	/**

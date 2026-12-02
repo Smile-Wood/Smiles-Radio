@@ -75,14 +75,24 @@ public final class AudioTranscoder {
 		return source != null && SOURCE_EXTENSIONS.contains(extensionOf(source));
 	}
 
-	/** 取小写扩展名（不含点）；没有扩展名返回空串。 */
+	/**
+	 * 取小写扩展名（不含点）；没有扩展名返回空串。
+	 *
+	 * <p>远程缓存的正式文件是 <code>&lt;id&gt;.tmp</code>（保持临时名、零改名，
+	 * 见 {@code RemoteAudioCache}）：名字上看不出格式，改按<b>文件头魔数</b>识别——
+	 * 读 12 字节头部，代价可忽略。识别不出来返回空串（不算可转码，也不算 MP3）。
+	 */
 	public static String extensionOf(Path source) {
 		if (source == null || source.getFileName() == null) {
 			return "";
 		}
 		String name = source.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
 		int dot = name.lastIndexOf('.');
-		return dot < 0 || dot == name.length() - 1 ? "" : name.substring(dot + 1);
+		String ext = dot < 0 || dot == name.length() - 1 ? "" : name.substring(dot + 1);
+		if (ext.equals("tmp")) {
+			return RemoteAudioCache.sniffAudioKind(source);
+		}
+		return ext;
 	}
 
 	/** 正在转码的目标文件，避免重复任务。 */

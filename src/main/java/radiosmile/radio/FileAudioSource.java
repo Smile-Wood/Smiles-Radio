@@ -498,6 +498,10 @@ public final class FileAudioSource implements AudioSource {
 
 	@Override
 	public radiosmile.radio.AudioFormat format() {
+		// 正式缓存文件是 <id>.tmp（无扩展名），按内容魔数识别格式
+		if ("mp3".equals(AudioTranscoder.extensionOf(this.file))) {
+			return radiosmile.radio.AudioFormat.MP3;
+		}
 		return radiosmile.radio.AudioFormat.ofFile(this.file.getFileName().toString());
 	}
 

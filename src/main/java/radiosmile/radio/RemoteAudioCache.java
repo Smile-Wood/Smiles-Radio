@@ -42,8 +42,9 @@ import radiosmile.SmileSRadio;
  * <h2>目录布局</h2>
  * <pre>
  *   cache/remote/
- *   ├── &lt;urlHash&gt;.bin     下载下来的原始音频（音频格式由 Content-Type/扩展名决定）
- *   ├── &lt;urlHash&gt;.proof   校验包：头部若干 KB + 总大小
+ *   ├── &lt;urlHash&gt;.tmp     下载下来的原始音频（临时名即正式名，全程零改名；
+ *   │                     格式由 {@link AudioTranscoder#extensionOf} 按内容魔数识别）
+ *   ├── &lt;urlHash&gt;.proof   校验包：头部若干 KB + 总大小（有它 = 完整下完）
  *   └── &lt;urlHash&gt;.json    元信息：原始 URL、校验包哈希
  * </pre>
  */
@@ -493,7 +494,8 @@ public final class RemoteAudioCache {
 				int dot = name.lastIndexOf('.');
 				String stem = dot > 0 ? name.substring(0, dot) : name;
 				boolean hasProof = Files.isRegularFile(dir.resolve(stem + ".proof"));
-				if (name.endsWith(".tmp") || !hasProof) {
+				// 没有 .proof 就是「没下完」：正式文件 <id>.tmp 与旧命名的半截都一样处理
+				if (!hasProof) {
 					Files.deleteIfExists(path);
 				}
 			}
@@ -695,7 +697,7 @@ public final class RemoteAudioCache {
 		}
 	}
 
-	/** 在缓存目录里找该 id 对应的任意扩展名文件（用于 .bin 改名后的复用）。 */
+	/** 在缓存目录里找该 id 对应的旧命名文件（<code>&lt;id&gt;.&lt;扩展名&gt;</code>，升级前的缓存）。 */
 	private static Path findAnyCachedFile(Path dir, String id) {
 		try (java.util.stream.Stream<Path> files = Files.list(dir)) {
 			return files.filter(Files::isRegularFile)
@@ -767,8 +769,10 @@ public final class RemoteAudioCache {
 			return null;
 		}
 		String id = cacheIdFor(url);
-		String ext = guessExtension(url);
-		Path audio = dir.resolve(id + (ext.isEmpty() ? ".bin" : "." + ext));
+		// <b>下载中的临时文件就是正式文件</b>（不再重命名，见 GrowingDownload 的类注释）：
+		// 最终形态是 <code>&lt;id&gt;.tmp</code>；老版本缓存的 <code>&lt;id&gt;.&lt;ext&gt;</code>
+		// 由 findAnyCachedFile 兜底，两者共用同一份 .proof。
+		Path audio = dir.resolve(id + ".tmp");
 		Path proof = dir.resolve(id + ".proof");
 		Path existing = Files.isRegularFile(audio) ? audio : findAnyCachedFile(dir, id);
 		if (existing == null) {
@@ -876,15 +880,14 @@ public final class RemoteAudioCache {
 			return null;
 		}
 		String id = cacheIdFor(url);
-		String ext = guessExtension(url);
-		Path audio = dir.resolve(id + (ext.isEmpty() ? ".bin" : "." + ext));
+		Path audio = dir.resolve(id + ".tmp");
 		Path proof = dir.resolve(id + ".proof");
 
 		if (Files.isRegularFile(audio) && matchesProof(url, proof)) {
 			// 校验通过：完全不下载，直接复用
 			return audio;
 		}
-		// 扩展名可能是 .bin（URL 无后缀但已按魔数改过名）：
+		// 老版本缓存的文件名带扩展名（<id>.mp3 等，升级前下载的）：
 		// 检查同 id 下是否有任意已缓存的实体文件
 		Path anyExisting = findAnyCachedFile(dir, id);
 		if (anyExisting != null && matchesProof(url, proof)) {
@@ -914,7 +917,7 @@ public final class RemoteAudioCache {
 				}
 				return existing;
 			}
-			GrowingDownload created = new GrowingDownload(url, dir, id, ext, interactive, playOrder);
+			GrowingDownload created = new GrowingDownload(url, dir, id, interactive, playOrder);
 			created.start();
 			return created;
 		});
@@ -1238,14 +1241,16 @@ public final class RemoteAudioCache {
 	 *
 	 * <h2>发布（publish）是什么</h2>
 	 * 下载先按整首大小预分配 {@code <id>.tmp}（Steam 式预留磁盘空间）；写满 {@link #PUBLISH_BYTES} 且能算出整首时长时，
-	 * 原子改名成正式文件名，并把任务登记进 {@link #GROWING}——读端据此知道
-	 * 「读到末尾只是暂时没有，等下还会有」。剩下没下完的字节继续往同一个文件追加。
+	 * 把任务登记进 {@link #GROWING}——读端据此知道
+	 * 「读到末尾只是暂时没有，等下还会有」。剩下没下完的字节继续往同一个文件填充。
+	 * <b>临时名就是正式名</b>（<code>&lt;id&gt;.tmp</code>，全程零改名）：
+	 * 下载完成的字节本来就是正式文件，改一次名只多一次目录项写，
+	 * 而格式识别交给 {@link AudioTranscoder#extensionOf} 的内容嗅探。
 	 */
 	private static final class GrowingDownload {
 		private final String url;
 		private final Path dir;
 		private final String id;
-		private final String urlExt;
 		/** 它在播放顺序里的位置：让路之后要按原位置重新排队，不能掉到队尾。 */
 		private final int playOrder;
 		/**
@@ -1283,11 +1288,10 @@ public final class RemoteAudioCache {
 		/** 本任务当前持有的下载额度数（基础 1 个 + 快速下载额外要到的分片数）。 */
 		private int slots;
 
-		GrowingDownload(String url, Path dir, String id, String urlExt, boolean interactive, int playOrder) {
+		GrowingDownload(String url, Path dir, String id, boolean interactive, int playOrder) {
 			this.url = url;
 			this.dir = dir;
 			this.id = id;
-			this.urlExt = urlExt;
 			this.interactive = interactive;
 			this.playOrder = playOrder;
 		}
@@ -1489,7 +1493,6 @@ public final class RemoteAudioCache {
 					// （取舍见 DownloadConfig 的类注释）。
 					byte[] head = readHead(temp, 2048);
 					prepareTarget(head, head.length, info);
-					Files.move(temp, this.target, StandardCopyOption.REPLACE_EXISTING);
 					written = declared;
 					released = true;
 				} else {
@@ -1516,20 +1519,18 @@ public final class RemoteAudioCache {
 				return;
 			}
 				if (!released) {
+					// 临时文件即正式文件（<id>.tmp），写完就位，不再改名。
+					// 这里只需确保 target 字段已初始化（头部一直没触发过 prepareTarget 时）。
 					prepareTarget(null, 0, info);
-					Files.move(temp, this.target, StandardCopyOption.REPLACE_EXISTING);
 				}
-				// 推断不出扩展名时（.bin），按文件头魔数识别并改名，
-				// 否则转码白名单会把它挡掉、这个文件永远转不出 MP3。
-				Path renamed = sniffAndRename(this.target);
-				writeProof(this.url, renamed, this.proof);
-				this.finished = renamed;
+				writeProof(this.url, this.target, this.proof);
+				this.finished = this.target;
 				if (this.published == null) {
-					this.published = renamed;
+					this.published = this.target;
 				}
 				this.failed = false;
 				SmileSRadio.LOGGER.info("网络音频已缓存到本地：{} -> {}（{}，{}）",
-						this.url, renamed.getFileName(),
+						this.url, this.target.getFileName(),
 						declared / 1024 / 1024 + " MB",
 						this.durationMillis > 0 ? (this.durationMillis / 1000 + " 秒") : "时长未知");
 				// 新文件落盘后立即按预算压缩，保证「一边下一边删旧的」，
@@ -1837,15 +1838,15 @@ public final class RemoteAudioCache {
 		}
 
 		/**
-		 * 发布：把已写好的部分原子改名为正式文件，登记「还在长」，返回可以继续追加的输出流。
+		 * 发布：登记「还在长」，返回可以从已写位置继续填充的输出流。
 		 *
-		 * <p>文件已按整首大小预分配，所以续写<b>不能</b>用 APPEND（会写到文件末尾之外，
-		 * 长度校验随之失效），必须定位到「已写到的位置」继续填充。
+		 * <p>临时文件即正式文件（<code>&lt;id&gt;.tmp</code>，不再改名——那是一次纯粹的
+		 * 元数据操作，能省则省）。文件已按整首大小预分配，所以续写<b>不能</b>用 APPEND
+		 * （会写到文件末尾之外，长度校验随之失效），必须定位到「已写到的位置」继续填充。
 		 */
 		private OutputStream release(OutputStream out, Path temp, long writtenSoFar)
 				throws IOException {
 			out.close();
-			Files.move(temp, this.target, StandardCopyOption.REPLACE_EXISTING);
 			GROWING.put(absolute(this.target), this);
 			synchronized (this) {
 				this.published = this.target;
@@ -1887,25 +1888,18 @@ public final class RemoteAudioCache {
 		}
 
 		/**
-		 * 确定正式文件名、校验包路径，并在头部到手时算出整首时长。
+		 * 确定正式文件路径与校验包路径，并在头部到手时算出整首时长。
 		 *
-		 * <p>扩展名优先用 URL 里的；URL 没有（签名直链常见）就按头部魔数 / 内容类型猜——
-		 * 渐进式缓存必须在<b>发布之前</b>就拿到正确的 {@code .mp3}，
-		 * 否则中途发布出来的 {@code .bin} 会被时间轴直接剔除。
+		 * <p><b>正式文件名恒为 <code>&lt;id&gt;.tmp</code></b>（保持临时名，不再重命名——
+		 * 每次改名都是一次元数据操作 + 目录项变更，能省则省；语义见 GrowingDownload 类注释）。
+		 * 旧版按扩展名命名的 <code>&lt;id&gt;.&lt;ext&gt;</code> 由读取侧的
+		 * {@link #findAnyCachedFile} 与 {@link AudioTranscoder#extensionOf}（按内容魔数识别）兜底。
 		 */
 		private void prepareTarget(byte[] head, int headLen, RemoteMedia.Info info) {
 			if (this.target != null) {
 				return;
 			}
-			String ext = this.urlExt;
-			if (ext.isEmpty()) {
-				byte[] slice = head == null || headLen <= 0
-						? new byte[0] : java.util.Arrays.copyOf(head, headLen);
-				ext = RemoteMedia.extensionFor(slice,
-						info == null ? "" : info.contentType());
-			}
-			String suffix = ext.isEmpty() ? ".bin" : "." + ext;
-			this.target = this.dir.resolve(this.id + suffix);
+			this.target = this.dir.resolve(this.id + ".tmp");
 			this.proof = this.dir.resolve(this.id + ".proof");
 			if (head != null && headLen > 0 && this.totalBytes > 0) {
 				this.durationMillis = RemoteMedia.durationMillis(
@@ -2060,72 +2054,28 @@ public final class RemoteAudioCache {
 	}
 
 	/**
-	 * 按 URL 后缀猜一个音频扩展名（用于让 {@link AudioTranscoder} 识别格式）。
+	 * 按文件头魔数识别音频容器（公开入口）。
 	 *
-	 * <h2>为什么要处理"代理 URL"这种双重地址</h2>
-	 * 实测的服务地址形如：
-	 * <pre>
-	 *   https://music-proxy.gdstudio.org/https://xxx.bilivideo.cn/.../a.m4s?params
-	 * </pre>
-	 * 外层是代理、内层才是真实地址。直接按"最后一个点之后"取后缀仍能得到 {@code m4s}
-	 * （因为 {@code .m4s} 在查询串之前），但若内层地址没带扩展名，
-	 * 就会退化成空——那种情况交给 ffmpeg 用内容嗅探，
-	 * 所以这里宁可返回空串（扩展名 {@code .bin}），<b>也不臆造</b>。
+	 * <p>为什么需要：正式文件名不再带扩展名（<code>&lt;id&gt;.tmp</code>），
+	 * 转码白名单与「原生 MP3 直推」的判定都改走内容识别——读 12 字节头部，
+	 * 零拷贝零改名，代价可忽略。
 	 *
-	 * <p>另外把 {@code m4s} 归一成 {@code m4a}-系：两者都是 MP4 容器，
-	 * ffmpeg 对扩展名的要求很宽松，保留原样即可，因此不做转换。
+	 * @return 识别出的扩展名（{@code mp3}/{@code ogg}/{@code flac}/{@code wav}/
+	 *         {@code m4a}）；识别不出来返回空串
 	 */
-	private static String guessExtension(String url) {
-		String path = url;
-		int q = path.indexOf('?');
-		if (q >= 0) {
-			path = path.substring(0, q);
-		}
-		int dot = path.lastIndexOf('.');
-		if (dot < 0 || dot == path.length() - 1) {
+	public static String sniffAudioKind(Path file) {
+		if (file == null || !Files.isRegularFile(file)) {
 			return "";
 		}
-		String ext = path.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
-		// 只接受白名单内的扩展名，避免 ?format=xxx 之类拼出奇怪的文件名
-		return AudioTranscoder.SOURCE_EXTENSIONS.contains(ext) ? ext : "";
-	}
-
-	/**
-	 * 缓存文件的实际扩展名：猜不出来时用 {@code .bin}。
-	 *
-	 * <p>{@code .bin} 不会被 {@link AudioTranscoder#isTranscodableSource} 接受，
-	 * 因此下载前会先用内容魔数把 {@code .bin} 重命名成真实格式
-	 * （见 {@link #sniffAndRename(Path)}），否则 ffmpeg 会因扩展名被拒而跳过。
-	 */
-	private static Path sniffAndRename(Path file) {
-		if (file == null || !Files.isRegularFile(file)) {
-			return file;
-		}
-		String name = file.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
-		if (!name.endsWith(".bin")) {
-			return file;
-		}
 		String detected = detectByMagic(file);
-		if (detected == null) {
-			return file;
-		}
-		try {
-			Path renamed = file.resolveSibling(
-					name.substring(0, name.length() - 4) + "." + detected);
-			Files.move(file, renamed, StandardCopyOption.REPLACE_EXISTING);
-			SmileSRadio.LOGGER.info("按文件头识别网络音频格式为 .{}：{}",
-					detected, renamed.getFileName());
-			return renamed;
-		} catch (IOException e) {
-			return file;
-		}
+		return detected == null ? "" : detected;
 	}
 
 	/**
 	 * 按文件头魔数识别音频容器。
 	 *
 	 * <p>为什么需要：有些服务返回的 URL 没有扩展名（如 {@code /stream?id=123}），
-	 * 而转码白名单按扩展名过滤。识别出来重命名后，ffmpeg 就能正常处理。
+	 * 只能看内容。识别不出来返回 {@code null}。
 	 */
 	private static String detectByMagic(Path file) {
 		try (InputStream in = Files.newInputStream(file)) {

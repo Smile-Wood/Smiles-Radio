@@ -405,8 +405,134 @@ public final class RadioStationRegistry {
 
 		// 每次加载 / 重载都重置播放计时基准
 		startEpochMillis = System.currentTimeMillis();
+		// 记下本次加载的配置指纹：下次 /radio reload 先做 hash 对比，
+		// 无变化就直接跳过整套重建（见 beginReloadScan）。
+		lastFingerprint = computeFingerprint();
 		SmileSRadio.LOGGER.info("电台配置已加载：{} 个频道（另有 {} 个配置无效已隐藏），计时基准 {}",
 				stations.size(), invalid.size(), startEpochMillis);
+	}
+
+	/** 后台扫描线程：重载前的 hash 对比与网络校验预热都丢给它，主线程零阻塞。 */
+	private static final java.util.concurrent.ExecutorService SCAN_POOL =
+			java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+				Thread t = new Thread(r, "radio-reload-scan");
+				t.setDaemon(true);
+				return t;
+			});
+
+	/** 上一次 {@link #load} 完成时的配置指纹（相对路径 -> {@link #quickHash}）。 */
+	private static volatile java.util.Map<String, String> lastFingerprint = java.util.Map.of();
+
+	/**
+	 * <b>重载前的异步扫描</b>：hash 对比 + 网络校验预热，扫完才回调做正式 reload。
+	 *
+	 * <p>旧流程把所有扫描都压在命令主线程上：解析 txt 时每条网络地址要发一次
+	 * Range 校验（境外源实测约 1 秒/条），几十首的曲库一次 reload 卡好几秒。
+	 * 现在拆成两段：
+	 * <ol>
+	 *   <li><b>异步（本方法）</b>：
+	 *     <ul>
+	 *       <li><b>hash 对比</b>——遍历配置目录（排除派生缓存），对每个文件算
+	 *           {@link #quickHash}（文件头 + 大小，不读整文件），与上次加载的指纹比对；
+	 *           <b>完全一致就直接跳过正式 reload</b>——配置一个字节都没动，
+	 *           重建时间轴、重置订阅全是白费；</li>
+	 *       <li><b>网络校验预热</b>——把所有 txt 里的网络地址先在后台做一遍
+	 *           {@link RemoteAudioCache#cachedFileIfValid(String, boolean)}
+	 *           （结果进 VERIFIED 缓存，TTL 10 分钟），正式 reload 主线程上
+	 *           的 isPlayable 直接命中缓存，不再等网络。</li>
+	 *     </ul></li>
+	 *   <li><b>正式 reload（回调，由调用方切回主线程执行）</b>：{@link #load} +
+	 *       订阅重建 + 客户端通知——到这里都是快路径了。</li>
+	 * </ol>
+	 *
+	 * <p>指纹对比跳过有一个语义代价：重载会顺带重置播放计时基准，
+	 * 「无变化就跳过」意味着那次 reload 不会重置进度。这是刻意的——
+	 * 服主想强制重置时改一下任意配置文件（或用 {@code /radio reload <频道>}）即可。
+	 *
+	 * @param worldRoot 世界存档根目录（透传给正式 reload）
+	 * @param onScanDone 扫描完成回调；参数 {@code changed} = 配置自上次加载后是否有变化。
+	 *                   回调在扫描线程上触发，操作游戏状态前请自行切回主线程。
+	 */
+	public static void beginReloadScan(Path worldRoot, java.util.function.Consumer<Boolean> onScanDone) {
+		SCAN_POOL.execute(() -> {
+			boolean changed;
+			try {
+				changed = !computeFingerprint().equals(lastFingerprint);
+			} catch (Throwable t) {
+				// 扫描自身出错时宁可多做一次 reload，也不能卡住不回调
+				SmileSRadio.LOGGER.warn("重载前扫描失败，按有变化处理", t);
+				changed = true;
+			}
+			if (changed) {
+				try {
+					prewarmNetworkVerification();
+				} catch (Throwable t) {
+					// 预热失败不影响正确性：正式 reload 会自己再做一遍校验
+					SmileSRadio.LOGGER.debug("网络校验预热失败（reload 会自行重试）：{}", t.toString());
+				}
+			}
+			onScanDone.accept(changed);
+		});
+	}
+
+	/**
+	 * 当前配置目录的指纹：相对路径 -> quickHash。
+	 *
+	 * <p>排除 {@code cache/}（下载/转码缓存是派生数据，时刻在变，
+	 * 它的变化不该触发 reload）与 {@code .json} 元信息；其余文件全部参与。
+	 * 用 {@link #quickHash}（头部 + 大小）而不是整文件摘要——扫描的目的只是
+	 * 「变了没有」，几百个文件的 64KB 头部读取在一秒内。
+	 */
+	private static java.util.Map<String, String> computeFingerprint() {
+		Path root = baseDir;
+		if (root == null || !Files.isDirectory(root)) {
+			return java.util.Map.of();
+		}
+		Path cacheRoot = root.resolve("cache").toAbsolutePath().normalize();
+		java.util.Map<String, String> out = new java.util.HashMap<>();
+		try (java.util.stream.Stream<Path> walk = Files.walk(root)) {
+			walk.filter(Files::isRegularFile).forEach(file -> {
+				Path abs = file.toAbsolutePath().normalize();
+				if (abs.startsWith(cacheRoot)) {
+					return;
+				}
+				String rel = root.toAbsolutePath().relativize(abs).toString();
+				out.put(rel, quickHash(file));
+			});
+		} catch (IOException e) {
+			SmileSRadio.LOGGER.warn("扫描配置目录失败：{}", root, e);
+		}
+		return java.util.Map.copyOf(out);
+	}
+
+	/**
+	 * 网络校验预热：把配置里所有 txt 的网络地址先跑一遍带校验的缓存查询。
+	 *
+	 * <p>这条查询的实代价是一次 Range 请求（约 1 秒/条），但结果有 10 分钟 TTL
+	 * （{@code RemoteAudioCache.VERIFIED}）——后台先跑完，正式 reload 的
+	 * {@code isPlayable} 全部命中缓存，主线程上就只剩纯内存计算了。
+	 */
+	private static void prewarmNetworkVerification() {
+		Path root = baseDir;
+		if (root == null || !Files.isDirectory(root)) {
+			return;
+		}
+		Path cacheRoot = root.resolve("cache").toAbsolutePath().normalize();
+		try (java.util.stream.Stream<Path> walk = Files.walk(root)) {
+			walk.filter(Files::isRegularFile)
+					.filter(f -> TxtPlaylist.isTxtPlaylist(f))
+					.forEach(txt -> {
+						Path abs = txt.toAbsolutePath().normalize();
+						if (abs.startsWith(cacheRoot)) {
+							return;
+						}
+						for (String url : TxtPlaylist.networkOrder(abs).keySet()) {
+							RemoteAudioCache.cachedFileIfValid(url, true);
+						}
+					});
+		} catch (IOException e) {
+			SmileSRadio.LOGGER.debug("预热扫描 txt 失败：{}", e.toString());
+		}
 	}
 
 	/**

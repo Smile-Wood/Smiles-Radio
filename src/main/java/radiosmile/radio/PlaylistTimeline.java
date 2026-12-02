@@ -225,11 +225,14 @@ public final class PlaylistTimeline {
 		return timeline;
 	}
 
-	/** 是否为 MP3（时间轴唯一接受的格式）。 */
+	/**
+	 * 是否为 MP3（时间轴唯一接受的格式）。
+	 *
+	 * <p>判定统一走 {@link AudioTranscoder#extensionOf}：普通文件看扩展名，
+	 * 远程缓存的 {@code <id>.tmp} 按内容魔数识别——扩展名解析只应有一处实现。
+	 */
 	private static boolean isMp3(Path file) {
-		return file != null && file.getFileName() != null
-				&& file.getFileName().toString().toLowerCase(java.util.Locale.ROOT)
-						.endsWith(".mp3");
+		return file != null && "mp3".equals(AudioTranscoder.extensionOf(file));
 	}
 
 	/** 规范化为用于判重的绝对路径。 */
@@ -310,9 +313,10 @@ public final class PlaylistTimeline {
 	 * {@link #isPlayableAt(int, int)}</b>，否则会把不可播文件直接推给客户端。
 	 */
 	private static Path streamFileOf(Path source) {
-		String name = source.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
-		// 本身就是 MP3 就不必算整文件哈希去查缓存
-		if (name.endsWith(".mp3")) {
+		// 本身就是 MP3 就不必算整文件哈希去查缓存。
+		// isMp3 已改走 AudioTranscoder.extensionOf：远程缓存的 <id>.tmp
+		// 按内容魔数识别，MP3 内容直接原生推流（省一次无谓的重编码）。
+		if (isMp3(source)) {
 			return source;
 		}
 		Path baked = AudioTranscoder.mp3For(source);
@@ -637,8 +641,7 @@ public final class PlaylistTimeline {
 
 	/** 某轮某首是否可推流（即已有 MP3 转码产物）。 */	public boolean isPlayableAt(int roundIndex, int index) {
 		Path file = fileAt(roundIndex, index);
-		return file != null && file.getFileName().toString()
-				.toLowerCase(java.util.Locale.ROOT).endsWith(".mp3");
+		return isMp3(file);
 	}
 
 	/**

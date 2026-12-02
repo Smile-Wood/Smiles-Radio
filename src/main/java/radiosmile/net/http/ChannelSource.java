@@ -82,6 +82,18 @@ public final class ChannelSource {
 		return stationId;
 	}
 
+	/**
+	 * 这条共享源<b>此刻正在播的文件</b>；不是播放列表型音源时返回 {@code null}。
+	 *
+	 * <p>供「曲目下载中止」事件定位 HTTP 听众用（低21 的 HTTP 适配）：
+	 * S2C 订阅者有 AudioStreamManager 逐个通知，HTTP 听众挂在各共享源上，
+	 * 从这里才能知道谁在听「正在断的那一首」。
+	 */
+	public java.nio.file.Path currentPlaylistFile() {
+		return this.source instanceof radiosmile.radio.PlaylistAudioSource playlist
+				? playlist.currentFile() : null;
+	}
+
 	public int bitrateKbps() {
 		return bitrateKbps;
 	}

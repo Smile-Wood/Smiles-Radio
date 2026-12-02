@@ -158,7 +158,8 @@ public final class RemoteStationFiles {
 
 		// 非 MP3 必须先下完再转码：拿半个文件喂 ffmpeg 会转出一段残缺音频，
 		// 而残缺产物一旦落进 baked 缓存，后面每次播放都会用它。
-		if (AudioFormat.ofFile(cached.getFileName().toString()) != AudioFormat.MP3
+		// 判定走 extensionOf：正式缓存文件是 <id>.tmp，按内容魔数识别格式。
+		if (!"mp3".equals(AudioTranscoder.extensionOf(cached))
 				&& RemoteAudioCache.isGrowing(cached)) {
 			Path complete = RemoteAudioCache.localFileFor(task.url());
 			if (complete != null) {
@@ -189,7 +190,7 @@ public final class RemoteStationFiles {
 	 * 若把刚下下来的 .flac 直接换上去，频道会因为「没有可播曲目」而消失。
 	 */
 	private static Path playableFile(Path file) {
-		if (AudioFormat.ofFile(file.getFileName().toString()) == AudioFormat.MP3) {
+		if ("mp3".equals(AudioTranscoder.extensionOf(file))) {
 			return file;
 		}
 		Path baked = AudioTranscoder.mp3For(file);
