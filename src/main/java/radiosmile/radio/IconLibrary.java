@@ -82,8 +82,19 @@ public final class IconLibrary {
 	 */
 	public static final int HASH_CHARS = 5;
 
-	/** 已缩放的图：{@code 源键|档位} -> PNG 字节。 */
-	private static final Map<String, byte[]> RENDERED = new java.util.HashMap<>();
+	/**
+	 * 已缩放的图：{@code 源键|档位} -> PNG 字节。
+	 *
+	 * <p>LRU 逐出（访问序）：超上限只丢「最久没用的一张」，不再整表清空——
+	 * 频道×档位一多，整表清空会让下一轮请求全部重新渲染，CPU 周期性抖动。
+	 */
+	private static final Map<String, byte[]> RENDERED = java.util.Collections.synchronizedMap(
+			new java.util.LinkedHashMap<>(64, 0.75F, true) {
+				@Override
+				protected boolean removeEldestEntry(Map.Entry<String, byte[]> eldest) {
+					return size() > 256;
+				}
+			});
 	/** 网络图标的当前内容：缓存名 -> 字节、抓取时间与内容版本。 */
 	private static final Map<String, Remote> REMOTE = new ConcurrentHashMap<>();
 	/** 本地图标的内容版本：{@code file:路径@时间/长度} -> 5 位哈希（省掉重复读盘）。 */
@@ -210,13 +221,7 @@ public final class IconLibrary {
 		if (rendered.length == 0) {
 			return EMPTY;
 		}
-		synchronized (RENDERED) {
-			// 图标数量与档位组合天然有限，超了整表清空即可：重建比维护 LRU 便宜。
-			if (RENDERED.size() > 256) {
-				RENDERED.clear();
-			}
-			RENDERED.put(source.key() + "|" + size, rendered);
-		}
+		RENDERED.put(source.key() + "|" + size, rendered);
 		return rendered;
 	}
 
@@ -382,9 +387,19 @@ public final class IconLibrary {
 						? name.substring(0, name.length() - 5)
 						: name.endsWith(".img") ? name.substring(0, name.length() - 4) : null;
 				if (base == null) {
-					// 上次写到一半的 .tmp：直接清掉
+					// 上次写到一半的 .tmp：只有放了足够久（不可能再有写入方）才清。
+					// 写入方拿着同一把锁正在写时删它，Windows 上会抛异常，
+					// 更糟的是会截断正在写的内容——按修改时间让路就没这些事。
 					if (name.endsWith(".tmp")) {
-						Files.deleteIfExists(path);
+						try {
+							long age = System.currentTimeMillis()
+									- Files.getLastModifiedTime(path).toMillis();
+							if (age > 60_000L) {
+								Files.deleteIfExists(path);
+							}
+						} catch (IOException ignored) {
+							// 读不到时间/删不掉：留给下一轮
+						}
 					}
 					continue;
 				}

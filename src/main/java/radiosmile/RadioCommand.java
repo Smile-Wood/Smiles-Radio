@@ -220,6 +220,9 @@ public final class RadioCommand {
 			source.sendFailure(Component.translatable("command.radio-smile.play.no_audio", station.id()));
 			return 0;
 		}
+		// <b>序号语义是刻意为之</b>：这里的 track-1 直接索引「本轮打乱后的顺序」，
+		// 随机模式下与 txt 行序不一致。这是刻意设计——本功能面向顺序播放的频道
+		// （按列表点歌），随机模式下序号没有稳定的对应关系，不做映射。
 		if (track < 1 || track > timeline.size()) {
 			source.sendFailure(Component.translatable(
 					"command.radio-smile.play.bad_track", timeline.size()));

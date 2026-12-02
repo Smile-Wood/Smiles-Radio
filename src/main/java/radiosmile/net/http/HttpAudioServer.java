@@ -174,6 +174,7 @@ public final class HttpAudioServer {
 		HttpServer old = server;
 		server = null;
 		boundPort = 0;
+		resetIconMissCount();
 		HttpAudioRuntime.setEnabled(false);
 		HttpAudioRuntime.setPort(0);
 		// 换端口/关闭服务前同样先道个别：客户端会拿着新配置重连，而不是回退。
@@ -262,9 +263,19 @@ public final class HttpAudioServer {
 			if (hashOnly) {
 				// 只要 5 个字符：客户端用它判断「要不要重新拉整张图」
 				if (hash.isEmpty()) {
+					if (iconIsPermanentMiss(station)) {
+						sendJson(exchange, 404, "{\"error\":\"icon_not_found\"}");
+						return;
+					}
+					// 远程图标这会儿下载失败（源站抖动）不算没有图标：
+					// 回 406 让客户端稍后再来，连续多次都取不到才承认 404。
+					if (iconUnavailable(exchange, request.stationId(), "hash") < 0) {
+						return;
+					}
 					sendJson(exchange, 404, "{\"error\":\"icon_not_found\"}");
 					return;
 				}
+				iconAvailable(request.stationId(), "hash");
 				byte[] body = hash.getBytes(StandardCharsets.UTF_8);
 				exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
 				exchange.getResponseHeaders().set("Cache-Control", "no-store");
@@ -282,6 +293,19 @@ public final class HttpAudioServer {
 			}
 
 			int size = radiosmile.radio.IconLibrary.snap(request.px());
+			// <b>按内容版本的 304</b>：客户端存着上次那张图的内容版本（5 位 hash），
+			// 带在请求头里；一致就说明服务端的图没换过，一个字节都不用重下。
+			// 比 ETag 更有用：客户端自己就能算出这个头，重启后的第一次请求也能命中。
+			String knownHash = header(exchange, "X-Radio-Icon-Hash");
+			if (!hash.isEmpty() && hash.equals(knownHash == null ? "" : knownHash.trim())) {
+				String etag304 = radiosmile.radio.IconLibrary.etag(station, size);
+				exchange.getResponseHeaders().set("ETag", "\"" + etag304 + "\"");
+				exchange.getResponseHeaders().set("X-Radio-Icon-Hash", hash);
+				exchange.getResponseHeaders().set("Cache-Control", "public, max-age=300");
+				exchange.sendResponseHeaders(304, -1);
+				exchange.close();
+				return;
+			}
 			String etag = radiosmile.radio.IconLibrary.etag(station, size);
 			String quoted = "\"" + etag + "\"";
 			if (matchesEtag(header(exchange, "If-None-Match"), quoted)) {
@@ -293,9 +317,14 @@ public final class HttpAudioServer {
 
 			byte[] bytes = RadioStationRegistry.readIconBytes(station, size);
 			if (bytes.length == 0) {
-				sendJson(exchange, 404, "{\"error\":\"icon_not_found\"}");
+				if (iconIsPermanentMiss(station)
+						|| iconUnavailable(exchange, request.stationId(), String.valueOf(size)) >= 0) {
+					sendJson(exchange, 404, "{\"error\":\"icon_not_found\"}");
+					return;
+				}
 				return;
 			}
+			iconAvailable(request.stationId(), String.valueOf(size));
 			exchange.getResponseHeaders().set("Content-Type", "image/png");
 			exchange.getResponseHeaders().set("ETag", quoted);
 			exchange.getResponseHeaders().set("X-Radio-Icon-Size", Integer.toString(size));
@@ -317,6 +346,61 @@ public final class HttpAudioServer {
 				out.write(bytes);
 			}
 		}
+
+		/**
+		 * 图标「暂时取不到」的处置：连续失败在 {@value #ICON_MISS_LIMIT} 次以内回
+		 * <b>406</b>（告诉客户端「稍后再来」，不要把它当没有图标），到次数就放行 404。
+		 *
+		 * <p>404 与 406 的区别对客户端是实质性的：404 会记「本会话没有图标」不再问，
+		 * 406 只排一次重试。远程图标的源站抖一次网络不该让玩家一整个会话都看不到图标。
+		 *
+		 * @return {@code -1} 表示已经发出 406、请求结束；{@code >= 0} 表示
+		 *         失败已到上限，调用方继续发 404
+		 */
+		private int iconUnavailable(HttpExchange exchange, String stationId, String tag)
+				throws IOException {
+			String key = stationId + "@" + tag;
+			int misses = ICON_MISS_COUNT.merge(key, 1, Integer::sum);
+			if (misses < ICON_MISS_LIMIT) {
+				exchange.getResponseHeaders().set("Retry-After", "30");
+				sendJson(exchange, 406, "{\"error\":\"icon_not_ready\"}");
+				return -1;
+			}
+			return misses;
+		}
+
+		/** 取到图标后清掉失败计数：一次成功就翻篇。 */
+		private void iconAvailable(String stationId, String tag) {
+			ICON_MISS_COUNT.remove(stationId + "@" + tag);
+		}
+
+		/**
+		 * 是否「结构性缺失」——重试多少次也不会有图标：
+		 * 配置里没写 {@code icon}，或写的是本地文件但文件不存在。
+		 * 远程地址配了但内容暂时拿不到不算（那是 406 的领地）。
+		 */
+		private static boolean iconIsPermanentMiss(RadioStation station) {
+			String icon = station.icon();
+			if (icon == null || icon.isBlank()) {
+				return true;
+			}
+			if (radiosmile.radio.IconLibrary.isRemote(icon)) {
+				return false;
+			}
+			java.nio.file.Path local = radiosmile.radio.IconLibrary.resolveLocal(icon);
+			return local == null || !java.nio.file.Files.isRegularFile(local);
+		}
+	}
+
+	/** 图标连续取不到的容忍次数：到次数才承认「真的没有图标」回 404。 */
+	private static final int ICON_MISS_LIMIT = 5;
+	/** 频道+档位 -> 连续取不到的次数（取到即清零）。 */
+	private static final java.util.concurrent.ConcurrentHashMap<String, Integer> ICON_MISS_COUNT =
+			new java.util.concurrent.ConcurrentHashMap<>();
+
+	/** 服务器停掉时清空图标失败计数：新一轮配置从零开始算。 */
+	private static void resetIconMissCount() {
+		ICON_MISS_COUNT.clear();
 	}
 
 	/**
