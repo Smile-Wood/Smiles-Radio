@@ -577,6 +577,73 @@ public final class AudioStreamManager {
 		});
 	}
 
+	/**
+	 * 某个方块的频道被<b>第三方</b>（随身听配对）改了：拆掉它当前的订阅，
+	 * 再按新频道重建（新频道为空 = 只拆不建，即空选）。
+	 *
+	 * <h2>为什么必须主动重建，而不是等客户端发现</h2>
+	 * 推送线程的纠偏逻辑是「以订阅的频道为准写回方块 NBT」：若只改 NBT 不动订阅，
+	 * 下一次 pump 就会把旧频道又写回去，改台等于没改。而且旧订阅会一直推旧台音频。
+	 * 重建后新频道的音频块下发，客户端按「换台」路径处理（调台噪掩护 + 重建解码器）。
+	 *
+	 * <p>重建保留每个订阅者原本的带宽声明与 HTTP 通道选择，弱网玩家不会被硬塞
+	 * 扛不住的码率——与 {@link #rebuildAll} 同一套快照做法。
+	 *
+	 * <p><b>主线程调用</b>（{@code WalkmanRegistry} 的各入口都在 {@code server.execute} 内）。
+	 *
+	 * @param pos           目标方块
+	 * @param newStationId  新频道 id；空白表示空选（只拆不建）
+	 */
+	public static void rebuildBlock(BlockPos pos, String newStationId) {
+		List<AudioSubscription> affected = new ArrayList<>();
+		for (AudioSubscription sub : SUBSCRIPTIONS.values()) {
+			if (sub.pos().equals(pos)) {
+				affected.add(sub);
+			}
+		}
+		List<StreamingSub> affectedStreaming = new ArrayList<>();
+		for (StreamingSub sub : STREAMING_SUBS.values()) {
+			if (sub.pos().equals(pos)) {
+				affectedStreaming.add(sub);
+			}
+		}
+		if (affected.isEmpty() && affectedStreaming.isEmpty()) {
+			return;
+		}
+		for (AudioSubscription sub : affected) {
+			SUBSCRIPTIONS.remove(key(sub.player(), sub.pos()));
+			sub.deactivate();
+			sub.closeSource();
+		}
+		STREAMING_SUBS.values().removeIf(sub -> sub.pos().equals(pos));
+
+		int rebuilt = 0;
+		if (newStationId != null && !newStationId.isBlank()) {
+			for (AudioSubscription sub : affected) {
+				ServerPlayer player = sub.player();
+				if (player.hasDisconnected()) {
+					continue;
+				}
+				if (subscribe(player, pos, newStationId,
+						sub.bandwidthKbps(), sub.clientMaxChunk(), false) != null) {
+					rebuilt++;
+				}
+			}
+			for (StreamingSub sub : affectedStreaming) {
+				ServerPlayer player = sub.player();
+				if (player.hasDisconnected()) {
+					continue;
+				}
+				// 原 httpAudio 标志原样保留：走 HTTP 的听众继续走 HTTP。
+				subscribe(player, pos, newStationId,
+						sub.bandwidthKbps(), sub.clientMaxChunk(), sub.httpAudio());
+				rebuilt++;
+			}
+		}
+		SmileSRadio.LOGGER.info("方块 {} 的频道已由随身听改为 {}（重建 {} 个订阅）",
+				pos, newStationId == null || newStationId.isBlank() ? "（空选）" : newStationId, rebuilt);
+	}
+
 	/** 玩家断开时清理其所有订阅。 */
 	public static void unsubscribeAll(ServerPlayer player) {
 		Iterator<Map.Entry<UUID, AudioSubscription>> it = SUBSCRIPTIONS.entrySet().iterator();
@@ -658,6 +725,9 @@ public final class AudioStreamManager {
 	private static volatile Thread pusherThread;
 	private static volatile boolean pusherRunning = true;
 
+	/** 随身听配对巡检计数：推送线程每 5ms 一圈，400 圈 ≈ 2 秒。 */
+	private static long WALKMAN_SWEEP_COUNTER;
+
 	/** 启动后台推送线程（幂等）。服务端初始化时调用一次即可。 */
 	public static void startPusher() {
 		ensurePusher();
@@ -694,6 +764,11 @@ public final class AudioStreamManager {
 
 
 	private static void pumpAll() {
+		// 随身听配对巡检（约 2 秒一次）：必须放在「无订阅提前返回」之前——
+		// 收音机被空选后可能一条订阅都不剩，巡检却仍要盯 15 格超距断开。
+		if (++WALKMAN_SWEEP_COUNTER % 400 == 0) {
+			WalkmanRegistry.sweep();
+		}
 		if (SUBSCRIPTIONS.isEmpty() && STREAMING_SUBS.isEmpty()) {
 			return;
 		}

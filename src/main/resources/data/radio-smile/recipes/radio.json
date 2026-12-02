@@ -1,0 +1,24 @@
+{
+	"type": "minecraft:crafting_shaped",
+	"category": "redstone",
+	"pattern": [
+		" ..",
+		"R##",
+		"###"
+	],
+	"key": {
+		".": {
+			"item": "minecraft:redstone"
+		},
+		"R": {
+			"item": "minecraft:redstone_block"
+		},
+		"#": {
+			"item": "minecraft:iron_ingot"
+		}
+	},
+	"result": {
+		"item": "radio-smile:radio",
+		"count": 1
+	}
+}

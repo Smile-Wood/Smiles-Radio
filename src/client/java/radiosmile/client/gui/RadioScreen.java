@@ -99,13 +99,20 @@ public class RadioScreen extends Screen {
 	 */
 	private final String originalStationId;
 
+	public RadioScreen(String currentStationId, net.minecraft.core.BlockPos blockPos) {
+		this(currentStationId, blockPos, Component.translatable("gui.radio-smile.radio.title"));
+	}
+
 	/**
 	 * @param currentStationId 方块当前保存的频道 id；进入界面时默认高亮该行。
 	 *                         为空则回退到客户端缓存的当前播放频道。
 	 * @param blockPos         打开此界面的收音机方块坐标，确认时随包发回服务端写入 NBT。
+	 *                         为 {@code null} 表示无方块界面（子类：随身听）。
+	 * @param title            界面标题
 	 */
-	public RadioScreen(String currentStationId, net.minecraft.core.BlockPos blockPos) {
-		super(Component.translatable("gui.radio-smile.radio.title"));
+	protected RadioScreen(String currentStationId, net.minecraft.core.BlockPos blockPos,
+			Component title) {
+		super(title);
 		this.selectedId = currentStationId == null ? "" : currentStationId;
 		this.originalStationId = this.selectedId;
 		this.blockPos = blockPos;
@@ -173,6 +180,19 @@ public class RadioScreen extends Screen {
 		this.addRenderableWidget(this.exitButton);
 		this.addRenderableWidget(this.scanButton);
 		this.addRenderableWidget(this.confirmButton);
+
+		// 「配对随身听」：放在页面<b>左上角</b>（用户指定位置在左边），
+		// 与搜索框同一行。只有收音机界面有它——随身听界面自己不需要配对自己。
+		// 点击后把本机随身听当前选择的频道同步到这台收音机（服务端校验 15 格）。
+		if (this.blockPos != null) {
+			int pairWidth = 64;
+			int pairX = Math.max(4, this.listLeft - pairWidth - 4);
+			Button pairButton = Button.builder(
+					Component.translatable("gui.radio-smile.pair_walkman"),
+					b -> radiosmile.client.radio.ClientRadioNetwork.pairWalkman(this.blockPos))
+					.bounds(pairX, 25, pairWidth, 18).build();
+			this.addRenderableWidget(pairButton);
+		}
 
 		// 频道完全取自本方块：方块没设频道就是空置。
 		// 不能回退到「客户端正在播放的频道」——那会让新方块显示上一个方块的选择。
@@ -318,8 +338,22 @@ public class RadioScreen extends Screen {
 				ClientRadioNetwork.clearStation(this.blockPos);
 				radiosmile.client.audio.ClientAudioPlayer.stop(this.blockPos);
 			}
+		} else {
+			// 无方块界面（随身听等子类）：选择只登记到服务端，不订阅、不播放
+			this.onConfirmNoBlock(this.selectedId == null ? "" : this.selectedId);
 		}
 		this.onClose();
+	}
+
+	/**
+	 * 无方块界面（{@code blockPos == null}）确认时的出口。
+	 *
+	 * <p>基类的无方块界面没有任何可确认的东西，默认空实现；
+	 * 随身听界面覆写它，把选择登记到服务端的随身听条目。
+	 *
+	 * @param selectionId 选中的频道 id；空串 = 清空选择
+	 */
+	protected void onConfirmNoBlock(String selectionId) {
 	}
 
 	private void rebuild() {
@@ -616,9 +650,6 @@ public class RadioScreen extends Screen {
 
 	/** 音量同步节流：拖动时每秒最多 10 次，松手时强制补发最终值。 */
 	private void syncVolumeThrottled(float volume) {
-		if (this.blockPos == null) {
-			return;
-		}
 		long now = System.currentTimeMillis();
 		if (now - this.lastVolumeSyncAt < VOLUME_SYNC_INTERVAL_MS) {
 			this.pendingVolumeSync = true;
@@ -626,17 +657,27 @@ public class RadioScreen extends Screen {
 		}
 		this.lastVolumeSyncAt = now;
 		this.pendingVolumeSync = false;
+		this.sendVolumeToServer(volume);
+	}
+
+	/**
+	 * 音量的服务端出口。
+	 *
+	 * <p>普通收音机界面把音量写回方块 NBT；随身听界面（无方块）覆写为
+	 * 更新服务端的随身听音量（由服务端转写给配对的收音机）。
+	 */
+	protected void sendVolumeToServer(float volume) {
 		ClientRadioNetwork.setVolume(this.blockPos, volume);
 	}
 
 	/** 把尚未发出的最终音量立刻同步出去。 */
 	private void flushVolumeSync() {
-		if (this.blockPos == null || !this.pendingVolumeSync) {
+		if (!this.pendingVolumeSync) {
 			return;
 		}
 		this.pendingVolumeSync = false;
 		this.lastVolumeSyncAt = System.currentTimeMillis();
-		ClientRadioNetwork.setVolume(this.blockPos, ClientRadioPlayback.blockVolume());
+		this.sendVolumeToServer(ClientRadioPlayback.blockVolume());
 	}
 
 	/**
@@ -668,10 +709,8 @@ public class RadioScreen extends Screen {
 	@Override
 	public void onClose() {
 		// 关闭界面时兜底再同步一次音量，避免有未发出的变更
-		if (this.blockPos != null) {
-			this.pendingVolumeSync = true;
-			this.flushVolumeSync();
-		}
+		this.pendingVolumeSync = true;
+		this.flushVolumeSync();
 		super.onClose();
 	}
 

@@ -94,7 +94,12 @@ public final class PlaylistTimeline {
 	private record Round(int index, List<Track> order, long[] cumulative) {
 	}
 
-	private PlaylistTimeline(List<Track> pool, boolean random, long seed, Path avoidHead) {
+	/**
+	 * @param storedOffset 复用的起点轮次；{@code null} = 现抽一个（要求首曲避开 {@code avoidHead}）。
+	 *                     只有重载后的首次构建才传 null——见 {@link #ROUND_OFFSETS}。
+	 */
+	private PlaylistTimeline(List<Track> pool, boolean random, long seed, Path avoidHead,
+			Integer storedOffset) {
 		this.pool = List.copyOf(pool);
 		this.random = random;
 		this.seed = seed;
@@ -103,14 +108,21 @@ public final class PlaylistTimeline {
 		//
 		// <p>取值必须满足两点：
 		//   <li>同一实例内<b>稳定</b>——否则每次订阅都跳到不同的歌，播放会乱；
-		//   <li>每次构建都<b>不同</b>——否则「刷新后第一首还是那首」。</li>
+		//   <li>重载后<b>不同</b>——否则「重载后第一首还是那首」。</li>
 		//
-		// <p>旧实现取 {@code now / 一小时} 再乘大奇数散开：它只能保证「不同小时」不同，
-		// <b>一小时之内连续 /radio reload 抽到的起点轮次完全相同</b>，
-		// 于是重载后顺序没变、第一首还是刚才那首——这正是玩家反馈的现象。
-		// 现在改为每次构建现抽一个，并要求首曲避开「当前正在播的那首」
-		// （见 pickFreshRoundOffset）。
-		this.roundOffset = this.random ? pickFreshRoundOffset(avoidHead) : 0;
+		// <p>早期它由每个实例各自现抽——但这意味着<b>每次重建订阅都可能换歌</b>：
+		// 时间轴缓存键带每个文件的 size/mtime（远端曲目边下边写、缓存触碰都会变），
+		// 缓存一 miss 就走新实例、重新抽起点轮次，直接落进另一轮——表现正是
+		// 「空选后再选同一个电台就切歌」（每次重新订阅 TrackID 都不同，实测日志）。
+		// 现在抽出来的值固化在 {@link #ROUND_OFFSETS}（按频道），
+		// 只有重载清缓存时才重抽（那里正是「重置进度、换第一首」的语义所在）。
+		int drawn = 0;
+		if (random) {
+			drawn = storedOffset != null
+					? Math.floorMod(storedOffset, ROUND_OFFSET_MODULUS)
+					: pickFreshRoundOffset(avoidHead);
+		}
+		this.roundOffset = drawn;
 		long total = 0L;
 		for (Track track : this.pool) {
 			// 防御：时长未知（<=0）时给最小正数，否则整轮时长会变成 0、除零卡死。
@@ -218,7 +230,12 @@ public final class PlaylistTimeline {
 		if (dropped > 0) {
 			SmileSRadio.LOGGER.debug("播放列表去重：{} 个源文件指向同一份音频，已合并", dropped);
 		}
-		PlaylistTimeline timeline = new PlaylistTimeline(tracks, random, seed, avoidHead);
+		String offsetKey = stationId == null ? "" : stationId;
+		PlaylistTimeline timeline = new PlaylistTimeline(tracks, random, seed, avoidHead,
+				ROUND_OFFSETS.get(offsetKey));
+		// 首次构建（重载后的第一次）把抽到的起点轮次固化下来：
+		// 之后的重建订阅全部复用它，无论时间轴缓存命中与否，落进的都是同一轮。
+		ROUND_OFFSETS.putIfAbsent(offsetKey, timeline.roundOffset());
 		CACHE.put(key, timeline);
 		SmileSRadio.LOGGER.debug("播放列表：{} 首，每段播放 {} ms，随机={} 冷却={} 首",
 				tracks.size(), timeline.roundTotalMillis, random, timeline.cooldownSize());
@@ -253,6 +270,20 @@ public final class PlaylistTimeline {
 	private static final Map<String, PlaylistTimeline> CACHE = new java.util.concurrent.ConcurrentHashMap<>();
 
 	/**
+	 * 各频道的<b>起点轮次</b>固化表。
+	 *
+	 * <p>时间轴实例缓存（{@link #CACHE}）的键带每个文件的 size/mtime——远端曲目
+	 * 边下边写、缓存触碰、文件换代都会让它 miss。一旦 miss 就会构建新实例，
+	 * 若起点轮次跟着重抽，<b>重建订阅就等于换歌</b>（实测「空选后再选同一个电台
+	 * 就切歌」，每次重新订阅 TrackID 都不同）。所以抽到的轮次按频道固化在这里：
+	 * 缓存 miss 只是重建「同一轮」的时间轴，听到的还是同一首。
+	 *
+	 * <p>唯一会重抽的时机是 {@link #clearCache()} / {@link #clearCacheFor(String)}——
+	 * 那两处只被重载调用，而「重载重置进度、第一首换掉」正是用户要求的语义。
+	 */
+	private static final Map<String, Integer> ROUND_OFFSETS = new java.util.concurrent.ConcurrentHashMap<>();
+
+	/**
 	 * 清空时间轴缓存。
 	 *
 	 * <p><b>配置重载时必须调用</b>：时间轴实例里固化了
@@ -261,9 +292,12 @@ public final class PlaylistTimeline {
 	 * 「重载了但打乱的第一首还是那首」。
 	 *
 	 * <p>另外这也顺带保证"改完配置立即生效"：曲目列表、时长都可能变了。
+	 * <b>起点轮次固化表一并清空</b>：重载 = 重置进度 + 换第一首（用户要求的语义），
+	 * 这是它唯一被重抽的时机。
 	 */
 	public static void clearCache() {
 		CACHE.clear();
+		ROUND_OFFSETS.clear();
 	}
 
 	/**
@@ -271,6 +305,7 @@ public final class PlaylistTimeline {
 	 *
 	 * <p>单频道刷新不能动全局缓存：其他频道仍在用旧实例播放，
 	 * 缓存被清后它们的新订阅会拿到「另一轮」的顺序，与正在听的玩家对不上。
+	 * 该频道的<b>起点轮次</b>一并重抽（单独重载同样要换第一首）。
 	 *
 	 * @param stationId 频道 id
 	 */
@@ -280,6 +315,7 @@ public final class PlaylistTimeline {
 		}
 		String prefix = stationId + "@";
 		CACHE.keySet().removeIf(key -> key.startsWith(prefix));
+		ROUND_OFFSETS.remove(stationId);
 	}
 
 	private static String cacheKey(String stationId, List<Path> files, boolean random, long seed) {
@@ -423,6 +459,11 @@ public final class PlaylistTimeline {
 	 * 它<b>不是序号、不参与任何计算</b>，只是让玩家/日志能对齐「同一段播放」。
 	 */
 	private final int roundOffset;
+
+	/** 本实例固化的起点轮次（供 {@link #ROUND_OFFSETS} 首次登记）。 */
+	int roundOffset() {
+		return this.roundOffset;
+	}
 
 	/** 当前时刻落在第几轮（含启动偏移）。 */
 	public int roundOf(long elapsedMillis) {

@@ -533,6 +533,47 @@ public final class ClientRadioNetwork {
 		ClientPlayNetworking.send(RadioNetworking.C2S_REQUEST_STATIONS, buf);
 	}
 
+	// ---------------------------------------------------------------- 随身听
+
+	/** 随身听当前选择的频道（纯客户端缓存，供界面回显上次选择）。 */
+	private static volatile String walkmanSelection = "";
+
+	/** 随身听当前选择的频道（客户端缓存值，与服务端登记可能有一包的延迟）。 */
+	public static String walkmanSelection() {
+		return walkmanSelection;
+	}
+
+	/** 更新随身听选择的频道：先记缓存（界面立即回显），再发服务端登记。 */
+	public static void setWalkmanStation(String stationId) {
+		walkmanSelection = stationId == null ? "" : stationId;
+		if (!ClientPlayNetworking.canSend(RadioNetworking.C2S_WALKMAN_SELECT)) {
+			return;
+		}
+		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+		buf.writeUtf(walkmanSelection);
+		ClientPlayNetworking.send(RadioNetworking.C2S_WALKMAN_SELECT, buf);
+	}
+
+	/** 更新随身听音量（服务端转写给配对的收音机；未配对时服务端忽略）。 */
+	public static void setWalkmanVolume(float volume) {
+		if (!ClientPlayNetworking.canSend(RadioNetworking.C2S_WALKMAN_VOLUME)) {
+			return;
+		}
+		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+		buf.writeFloat(volume);
+		ClientPlayNetworking.send(RadioNetworking.C2S_WALKMAN_VOLUME, buf);
+	}
+
+	/** 请求与某台收音机配对（服务端校验 15 格距离并把随身听频道同步过去）。 */
+	public static void pairWalkman(net.minecraft.core.BlockPos pos) {
+		if (!ClientPlayNetworking.canSend(RadioNetworking.C2S_WALKMAN_PAIR)) {
+			return;
+		}
+		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+		buf.writeBlockPos(pos == null ? net.minecraft.core.BlockPos.ZERO : pos);
+		ClientPlayNetworking.send(RadioNetworking.C2S_WALKMAN_PAIR, buf);
+	}
+
 	public static void selectStation(String stationId, net.minecraft.core.BlockPos pos) {
 		if (!ClientPlayNetworking.canSend(RadioNetworking.C2S_SELECT_STATION)) {
 			return;

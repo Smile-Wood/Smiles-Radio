@@ -82,6 +82,26 @@ public final class RadioServerNetwork {
 					float volume = buf.readFloat();
 					server.execute(() -> persistVolume(player, pos, volume));
 				});
+
+		// ---------------------------------------------------------------- 随身听
+		// 三个入口都只做「读包 + 回主线程」，真正的逻辑在 WalkmanRegistry。
+		ServerPlayNetworking.registerGlobalReceiver(RadioNetworking.C2S_WALKMAN_SELECT,
+				(server, player, handler, buf, sender) -> {
+					String stationId = buf.readUtf(256);
+					server.execute(() -> WalkmanRegistry.setSelection(player, stationId));
+				});
+
+		ServerPlayNetworking.registerGlobalReceiver(RadioNetworking.C2S_WALKMAN_VOLUME,
+				(server, player, handler, buf, sender) -> {
+					float volume = buf.readFloat();
+					server.execute(() -> WalkmanRegistry.setVolume(player, volume));
+				});
+
+		ServerPlayNetworking.registerGlobalReceiver(RadioNetworking.C2S_WALKMAN_PAIR,
+				(server, player, handler, buf, sender) -> {
+					net.minecraft.core.BlockPos pos = buf.readBlockPos();
+					server.execute(() -> WalkmanRegistry.pair(player, pos));
+				});
 	}
 
 	/** 把音量写回方块 NBT，同样做距离校验。 */

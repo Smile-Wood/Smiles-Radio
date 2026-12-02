@@ -111,6 +111,19 @@ public final class RadioNetworking {
 	 */
 	public static final ResourceLocation S2C_TRACK_ABORT = SmileSRadio.id("s2c_track_abort");
 
+	// ---------------------------------------------------------------- 随身听
+	//
+	// 随身听是玩家身上的「选台器」：它自己不发声（为后续功能预留），
+	// 但可以与 15 格内的一台收音机配对，配对后收音机镜像随身听的选台与音量。
+	// 超出 15 格（仿蓝牙连接距离）自动断开配对，收音机随之空选。
+
+	/** 客户端 -> 服务端：更新随身听选择的频道。载荷：utf(stationId)。 */
+	public static final ResourceLocation C2S_WALKMAN_SELECT = SmileSRadio.id("c2s_walkman_select");
+	/** 客户端 -> 服务端：更新随身听音量（同步给配对的收音机）。载荷：float(0~1)。 */
+	public static final ResourceLocation C2S_WALKMAN_VOLUME = SmileSRadio.id("c2s_walkman_volume");
+	/** 客户端 -> 服务端：请求与某台收音机配对。载荷：BlockPos。 */
+	public static final ResourceLocation C2S_WALKMAN_PAIR = SmileSRadio.id("c2s_walkman_pair");
+
 	private RadioNetworking() {
 	}
 

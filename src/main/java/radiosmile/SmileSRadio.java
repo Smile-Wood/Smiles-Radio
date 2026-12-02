@@ -104,6 +104,8 @@ public class SmileSRadio implements ModInitializer {
 					}
 					// 上来就全清：包括音频源（网络流会 close 掉那条 HTTP 连接）。
 					radiosmile.net.AudioStreamManager.unsubscribeAll(player);
+					// 随身听下线处理：断开配对，配对的收音机随之空选。
+					radiosmile.net.WalkmanRegistry.onPlayerQuit(player);
 					LOGGER.info("玩家 {} 已下线，已清理其全部音频订阅", player.getName().getString());
 				});
 
