@@ -455,15 +455,23 @@ public final class AudioTranscoder {
 				CacheBudget.enforceBaked(dir, AudioTranscoder::isProtected);
 				// 先登记映射再转码：转码完成前后都要能反查出源文件（响度归一化用）
 				rememberSource(target, source);
-				if (runFfmpeg(source, target, quality)) {
+				FfmpegResult result = runFfmpeg(source, target, quality);
+				if (result.ok()) {
 					READY.put(key, target);
 					done++;
 				} else {
-					SmileSRadio.LOGGER.warn("[预热] 转码失败 {}", source.getFileName());
+					// 失败必须带原因：ffmpeg 的报错就在它的 stderr 里，
+					// 只打一行文件名等于让服主对着一个哈希名猜。源文件大小一起给，
+					// 「0 KB」一眼就能看出是半截文件/空文件而不是格式问题。
+					SmileSRadio.LOGGER.warn("[预热] 转码失败 {}（{} KB）：{}",
+							source.getFileName(), sizeOf(source) / 1024, result.output());
 					try {
 						Files.deleteIfExists(target);
 					} catch (IOException ignored) {
 						// 忽略
+					}
+					if (result.corruptSource()) {
+						recycleRemoteCache(source);
 					}
 				}
 				// 每转完一首就尝试压回预算：空间紧张时，「一边转一边删旧的」
@@ -547,16 +555,33 @@ public final class AudioTranscoder {
 		return "mp3".equals(extensionOf(file));
 	}
 
+	/** 转码结果：是否成功；失败时附原因（含 ffmpeg 的报错输出）。 */
+	private record FfmpegResult(boolean ok, String output, boolean corruptSource) {
+		static final FfmpegResult SUCCESS = new FfmpegResult(true, "", false);
+	}
+
+	/** 文件大小（字节）；读不到返回 0。 */
+	private static long sizeOf(Path file) {
+		try {
+			return Files.size(file);
+		} catch (IOException e) {
+			return 0L;
+		}
+	}
+
 	/**
 	 * 调用外部 ffmpeg 转码。
 	 *
 	 * <p>用外部进程而非内嵌编码器：MP3 编码器体积大、许可证也需单独考虑；
 	 * ffmpeg 是服主侧常见工具，缺失时自动降级，不影响基本可用性。
+	 *
+	 * <p>失败时把 ffmpeg 的输出（{@code -loglevel error} 下就是报错原文）带回给
+	 * 调用方——转码失败是「猜不出来」的故障，日志里没有这段输出就只能靠猜。
 	 */
-	private static boolean runFfmpeg(Path source, Path target, String quality) {
+	private static FfmpegResult runFfmpeg(Path source, Path target, String quality) {
 		String key = target.toString();
 		if (!IN_PROGRESS.add(key)) {
-			return false;
+			return new FfmpegResult(false, "同一产物已在转码中", false);
 		}
 		try {
 			ProcessBuilder pb = new ProcessBuilder(
@@ -568,22 +593,75 @@ public final class AudioTranscoder {
 			pb.redirectErrorStream(true);
 			Process process = pb.start();
 			// 消费输出，避免管道写满导致进程阻塞
-			process.getInputStream().readAllBytes();
+			String output = new String(process.getInputStream().readAllBytes(),
+					java.nio.charset.StandardCharsets.UTF_8).trim();
 			boolean finished = process.waitFor(300, TimeUnit.SECONDS);
 			if (!finished) {
 				process.destroyForcibly();
-				return false;
+				return new FfmpegResult(false, "转码超时（>300 秒），已强制终止", false);
 			}
-			return process.exitValue() == 0 && Files.isRegularFile(target)
-					&& Files.size(target) > 1024;
+			int exit = process.exitValue();
+			if (exit == 0 && Files.isRegularFile(target) && Files.size(target) > 1024) {
+				return FfmpegResult.SUCCESS;
+			}
+			// ffmpeg 真跑起来了、非零退出、还有报错输出——这是源文件解码失败，
+			// 典型如下载中途损坏/上游分片错位。超时（源文件太长）与此无关，
+			// 不能把好文件当坏的回收。
+			boolean corrupt = exit != 0 && !output.isEmpty();
+			String reason = "ffmpeg 退出码 " + exit;
+			if (exit == 0 && Files.isRegularFile(target)) {
+				// 进程说成功了但产物过小：多半是源文件本身极短（转出的 MP3 不足 1KB）
+				reason += "（产物仅 " + Files.size(target) + " 字节，过小判失败）";
+			}
+			if (output.isEmpty()) {
+				reason += "；ffmpeg 无输出";
+			} else {
+				if (output.length() > 600) {
+					output = "…" + output.substring(output.length() - 600);
+				}
+				reason += "：" + output.replace('\r', ' ').replace('\n', ' ');
+			}
+			return new FfmpegResult(false, reason, corrupt);
 		} catch (IOException e) {
-			SmileSRadio.LOGGER.info("ffmpeg 不可用：{}", e.getMessage());
-			return false;
+			return new FfmpegResult(false, "ffmpeg 无法启动：" + e.getMessage(), false);
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
-			return false;
+			return new FfmpegResult(false, "转码被中断", false);
 		} finally {
 			IN_PROGRESS.remove(key);
+		}
+	}
+
+	/**
+	 * 回收转码失败的<b>远程缓存</b>原件（删音频本体与校验包）。
+	 *
+	 * <p>远程缓存是可重建的派生数据：ffmpeg 明确报了解码错误（非超时、非无法启动），
+	 * 基本可以断定这份文件坏了——下载中途出错、上游分片错位、磁盘损坏都有可能。
+	 * 留着它只会每次启动预热都失败一遍，永远自愈不了。删掉后，下次解析播放列表
+	 * 会按缓存 id 重新下载。
+	 *
+	 * <p><b>只动 cache/remote 里的文件</b>：audio/ 下服主自己的本地文件不是缓存，
+	 * 转码失败也绝不能删。判定用路径前缀，简单可靠。
+	 */
+	private static void recycleRemoteCache(Path source) {
+		try {
+			Path remote = RemoteAudioCache.remoteDir();
+			if (remote == null) {
+				return;
+			}
+			Path abs = source.toAbsolutePath().normalize();
+			if (!abs.startsWith(remote.toAbsolutePath().normalize())) {
+				return;
+			}
+			String name = source.getFileName().toString();
+			int dot = name.lastIndexOf('.');
+			String stem = dot > 0 ? name.substring(0, dot) : name;
+			Files.deleteIfExists(abs);
+			Files.deleteIfExists(remote.resolve(stem + ".proof"));
+			SmileSRadio.LOGGER.warn("已回收损坏的远程缓存 {}（含校验包），下次解析播放列表时会重新下载", name);
+		} catch (Throwable t) {
+			// 回收失败（如文件正被播放占用）不致命：下次启动预热会再试
+			SmileSRadio.LOGGER.debug("回收损坏的远程缓存失败：{}", t.toString());
 		}
 	}
 

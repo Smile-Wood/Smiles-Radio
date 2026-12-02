@@ -464,12 +464,18 @@ public final class RemoteAudioCache {
 	}
 
 	/**
-	 * 启动清扫：删掉上次进程崩溃留下的<b>预分配但没下完</b>的缓存文件。
+	 * 启动清扫：删掉上次进程崩溃留下的<b>预分配但没下完</b>的缓存文件，
+	 * 并把<b>旧命名的完整缓存</b>统一迁移成 {@code <id>.tmp}。
 	 *
 	 * <p>预分配让「文件存在」不再等于「数据完整」：半截文件没有校验包（.proof），
 	 * 后面整段是零填充，一旦被当成缓存播出去就是一片噪声。完整文件必定有
 	 * .proof（下载收尾必然写），所以「没有 .proof 的都是垃圾」，开服时清一次
 	 * 最安全——那时还没有任何下载任务在跑。
+	 *
+	 * <p><b>迁移</b>：升级前的缓存是 {@code <id>.<ext>}（按探测出的扩展名命名）。
+	 * 新命名只有 {@code <id>.tmp} 一种，读取侧虽由 {@link #findAnyCachedFile} 兜底，
+	 * 但目录里两种名字并存没有必要——有 .proof（= 完整）的旧文件就地改名成
+	 * {@code .tmp}，从此目录里只有一种正式文件名。每份只迁一次，之后启动零成本。
 	 */
 	public static void sweepIncomplete() {
 		if (!SWEEP_DONE.compareAndSet(false, true)) {
@@ -481,26 +487,65 @@ public final class RemoteAudioCache {
 			SWEEP_DONE.set(false);
 			return;
 		}
-		try (java.util.stream.Stream<Path> files = Files.list(dir)) {
-			for (Path path : (Iterable<Path>) files::iterator) {
-				if (!Files.isRegularFile(path) || GROWING.containsKey(absolute(path))) {
-					continue;
-				}
-				String name = path.getFileName().toString();
-				// 校验包自己与元信息永远保留：它们是「完整」的判据来源
-				if (name.endsWith(".proof") || name.endsWith(".json")) {
-					continue;
-				}
-				int dot = name.lastIndexOf('.');
-				String stem = dot > 0 ? name.substring(0, dot) : name;
-				boolean hasProof = Files.isRegularFile(dir.resolve(stem + ".proof"));
-				// 没有 .proof 就是「没下完」：正式文件 <id>.tmp 与旧命名的半截都一样处理
-				if (!hasProof) {
-					Files.deleteIfExists(path);
-				}
-			}
+		// 先收齐列表再动文件：边遍历目录边改名/删除在 Windows 上可能
+		// 让枚举失效（抛 DirectoryIteratorException），逐条处理不可靠。
+		java.util.List<Path> files;
+		try (java.util.stream.Stream<Path> list = Files.list(dir)) {
+			files = list.filter(Files::isRegularFile).toList();
 		} catch (Throwable t) {
 			SmileSRadio.LOGGER.debug("清扫未完成的下载缓存失败：{}", t.toString());
+			return;
+		}
+		int migrated = 0;
+		for (Path path : files) {
+			if (GROWING.containsKey(absolute(path))) {
+				continue;
+			}
+			String name = path.getFileName().toString();
+			// 校验包自己与元信息永远保留：它们是「完整」的判据来源
+			if (name.endsWith(".proof") || name.endsWith(".json")) {
+				continue;
+			}
+			int dot = name.lastIndexOf('.');
+			String stem = dot > 0 ? name.substring(0, dot) : name;
+			String ext = dot > 0 && dot < name.length() - 1
+					? name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT) : "";
+			if (ext.equals("tmp")) {
+				continue;
+			}
+			boolean hasProof = Files.isRegularFile(dir.resolve(stem + ".proof"));
+			// 没有 .proof 就是「没下完」：正式文件 <id>.tmp 与旧命名的半截都一样处理
+			if (!hasProof) {
+				try {
+					Files.deleteIfExists(path);
+				} catch (IOException e) {
+					SmileSRadio.LOGGER.debug("清扫半截缓存失败 {}: {}", name, e.toString());
+				}
+				continue;
+			}
+			// 完整的旧命名缓存：统一迁移成 <id>.tmp
+			Path target = dir.resolve(stem + ".tmp");
+			try {
+				if (Files.isRegularFile(target)) {
+					// 同 id 已经有一份 .tmp（升级后的新缓存）：旧文件是残留，删掉
+					Files.deleteIfExists(path);
+					SmileSRadio.LOGGER.debug("旧命名缓存与新缓存并存，删除残留：{}", name);
+				} else {
+					try {
+						Files.move(path, target, StandardCopyOption.ATOMIC_MOVE);
+					} catch (java.nio.file.AtomicMoveNotSupportedException e) {
+						Files.move(path, target);
+					}
+					migrated++;
+					SmileSRadio.LOGGER.debug("旧命名缓存已统一为 .tmp：{}", name);
+				}
+			} catch (IOException e) {
+				// 改名失败不致命：findAnyCachedFile 的兜底还在，旧文件照常可播
+				SmileSRadio.LOGGER.debug("旧命名缓存迁移失败 {}: {}", name, e.toString());
+			}
+		}
+		if (migrated > 0) {
+			SmileSRadio.LOGGER.info("旧版网络缓存已统一为 .tmp 命名：{} 个文件", migrated);
 		}
 	}
 
