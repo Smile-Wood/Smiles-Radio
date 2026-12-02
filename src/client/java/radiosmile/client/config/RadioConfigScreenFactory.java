@@ -41,28 +41,28 @@ public final class RadioConfigScreenFactory {
 
 		stream.toggle("enableStreaming",
 				Ui.tr("config.radio-smile.enableStreaming"),
-				Ui.tr("config.radio-smile.enableStreaming.tip"),
+				"",
 				config.enableStreaming,
 				defaults.enableStreaming,
 				value -> config.enableStreaming = value);
 
 		stream.number("maxBandwidthKbps",
 				Ui.tr("config.radio-smile.maxBandwidth"),
-				Ui.tr("config.radio-smile.maxBandwidth.tip"),
+				"",
 				config.maxBandwidthKbps, 8, 1024,
 				defaults.maxBandwidthKbps,
 				value -> config.maxBandwidthKbps = value);
 
 		stream.number("maxChunkBytes",
 				Ui.tr("config.radio-smile.maxChunk"),
-				Ui.tr("config.radio-smile.maxChunk.tip"),
+				"",
 				config.maxChunkBytes, 512, 65536,
 				defaults.maxChunkBytes,
 				value -> config.maxChunkBytes = value);
 
 		stream.number("bufferMillis",
 				Ui.tr("config.radio-smile.buffer"),
-				Ui.tr("config.radio-smile.buffer.tip"),
+				"",
 				config.bufferMillis, 200, 5000,
 				defaults.bufferMillis,
 				value -> config.bufferMillis = value);
@@ -73,21 +73,17 @@ public final class RadioConfigScreenFactory {
 
 		beta.toggle("useHttpAudio",
 				Ui.tr("config.radio-smile.useHttpAudio"),
-				Ui.tr("config.radio-smile.useHttpAudio.tip"),
+				"",
 				config.useHttpAudio,
 				defaults.useHttpAudio,
 				value -> config.useHttpAudio = value);
 
 		beta.toggle("fastIcon",
 				Ui.tr("config.radio-smile.fastIcon"),
-				Ui.tr("config.radio-smile.fastIcon.tip"),
+				"",
 				config.fastIcon,
 				defaults.fastIcon,
-				value -> {
-					config.fastIcon = value;
-					// 从「直接请求整张」切到渐进式（或反过来）时不必作废已上屏的档位：
-					// 下次渲染会按新策略补齐剩余档位。
-				});
+				value -> config.fastIcon = value);
 
 		SmileSRadio.LOGGER.debug("配置界面已构建");
 		return Ui.config(parent, spec);

@@ -9,44 +9,26 @@
 	"gui.radio-smile.scan": "扫描",
 	"gui.radio-smile.confirm": "确认",
 	"gui.radio-smile.volume": "音量",
-
 	"config.radio-smile.title": "收音机设置",
 	"config.radio-smile.tab.stream": "音频流",
 	"config.radio-smile.tab.beta": "Beta",
-
 	"config.radio-smile.enableStreaming": "接收音频流",
-	"config.radio-smile.enableStreaming.tip": "关闭后收音机不会出声，仅保留界面操作",
-
 	"config.radio-smile.useHttpAudio": "使用更高质量音频服务（BETA）",
-	"config.radio-smile.useHttpAudio.tip": "使用 HTTP 协议传输更连续、高质量的数据，具体效果受服务端性能影响",
-
 	"config.radio-smile.maxBandwidth": "带宽上限",
-	"config.radio-smile.maxBandwidth.tip": "期望的音频流带宽。服务端据此决定分块大小，实际值会随网络状况自动调整",
-
 	"config.radio-smile.maxChunk": "单块上限",
-	"config.radio-smile.maxChunk.tip": "单个网络包的最大音频字节数。块越大开销越小，但延迟和内存占用越高",
-
 	"config.radio-smile.buffer": "缓冲时长",
-	"config.radio-smile.buffer.tip": "音频缓冲区目标时长。调大更抗网络抖动，但延迟更高",
-
 	"config.radio-smile.fastIcon": "快速图标（BETA）",
-	"config.radio-smile.fastIcon.tip": "使用 beta 版技术获取更加快速的图标",
-
 	"command.radio-smile.reloaded": "电台配置已重新加载：%s 个频道，播放进度已重置（计时基准 %s）",
 	"command.radio-smile.status": "当前 %s 个频道，计时基准 %s",
-
 	"command.radio-smile.status.http_on": "HTTP 高质量音频服务：已启用，端口 %s",
 	"command.radio-smile.status.http_failed": "HTTP 高质量音频服务：配置已开启但服务未运行（检查日志中的启动失败原因）",
 	"command.radio-smile.status.http_off": "HTTP 高质量音频服务：未启用（stations.json 的 http_audio.enabled=false，改 true 后 /radio reload）",
-
 	"command.radio-smile.reloaded_station": "频道 %s 已刷新，重建 %s 个订阅",
-
 	"command.radio-smile.play.started": "频道 %s：正在播放第 %s/%s 首（%s），重建 %s 个订阅",
 	"command.radio-smile.play.unknown": "频道不存在：%s",
 	"command.radio-smile.play.not_playlist": "频道 %s 不是播放列表（单文件或直播流），无法跳曲",
 	"command.radio-smile.play.no_audio": "频道 %s 没有可播曲目",
 	"command.radio-smile.play.bad_track": "曲目序号超出范围（1-%s）",
-
 	"gui.radio-smile.status.ok": "正常播放",
 	"gui.radio-smile.status.unknown_station": "频道不存在",
 	"gui.radio-smile.status.no_audio": "频道无音频",
@@ -55,5 +37,4 @@
 	"gui.radio-smile.status.stopped": "已停止推送",
 	"gui.radio-smile.status.timeout": "数据超时",
 	"gui.radio-smile.status.unknown": "未知错误"
-
 }
