@@ -115,6 +115,10 @@ public class RadioScreen extends Screen {
 	protected void init() {
 		int centerX = this.width / 2;
 
+		// 重新打开界面时给「上次没拿到图标」的频道一次重试机会：
+		// 服务端补了图标、或者刚才是网络抖动，这一次就能拿到。
+		radiosmile.client.radio.ClientIconLoader.resetMissing();
+
 		this.searchBox = new EditBox(this.font, centerX - 110, 26, 220, 18,
 				Component.translatable("gui.radio-smile.search"));
 		this.searchBox.setMaxLength(64);
@@ -303,7 +307,7 @@ public class RadioScreen extends Screen {
 					return;
 				}
 				ClientRadioNetwork.selectStation(this.selectedId, this.blockPos);
-				ClientRadioNetwork.requestIcon(this.selectedId);
+				radiosmile.client.radio.ClientIconLoader.request(this.selectedId);
 				// 换台了才立即开始拉流，不必等再次右键
 				ClientRadioNetwork.subscribeAudio(this.blockPos, this.selectedId);
 			} else {
@@ -365,6 +369,9 @@ public class RadioScreen extends Screen {
 				continue;
 			}
 			RadioStation station = this.shown.get(i);
+			// 只拉「即将画出来」的那几行：一屏十几行，滚动到哪拉到哪。
+			// 幂等，且已有足够大的图会直接返回，所以每帧调用没有代价。
+			radiosmile.client.radio.ClientIconLoader.request(station.id());
 			boolean selected = station.id().equals(this.selectedId);
 			boolean hoveredRow = mouseX >= this.listLeft && mouseX <= this.listRight
 					&& mouseY >= top && mouseY < top + ROW_HEIGHT;
@@ -378,8 +385,14 @@ public class RadioScreen extends Screen {
 			int textY = top + (ROW_HEIGHT - 8) / 2;
 			int nameX = this.listLeft + 8;
 			ResourceLocation icon = ClientRadioData.iconOf(station.id());
-			if (icon != null) {
-				graphics.blit(icon, nameX, top + 2, 0, 0, 16, 16, 16, 16);
+			ClientRadioData.IconSize iconSize = ClientRadioData.iconSize(station.id());
+			if (icon != null && iconSize != null) {
+				// 纹理是 32/64/128 档，要画成 16×16：
+				// 用「目标宽高 + 源矩形 + 纹理总尺寸」这组参数，
+				// 否则 uWidth 会被同时当成源宽度，64px 图只显示左上 1/4。
+				graphics.blit(icon, nameX, top + 2, 16, 16, 0.0f, 0.0f,
+						iconSize.width(), iconSize.height(),
+						iconSize.width(), iconSize.height());
 				nameX += 20;
 			}
 

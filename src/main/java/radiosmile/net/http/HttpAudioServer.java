@@ -84,6 +84,7 @@ public final class HttpAudioServer {
 					config.bind() == null || config.bind().isBlank() ? "0.0.0.0" : config.bind(),
 					config.port());
 			server = HttpServer.create(address, 0);
+			server.createContext("/icon", new IconHandler());
 			server.createContext("/statu", new StatusHandler());
 			server.createContext("/probe", new ProbeHandler());
 			server.createContext("/ack", new AckHandler());
@@ -215,6 +216,63 @@ public final class HttpAudioServer {
 		}
 
 		abstract void handleExchange(HttpExchange exchange) throws IOException;
+	}
+
+	private static final class IconHandler extends BaseHandler {
+		@Override
+		void handleExchange(HttpExchange exchange) throws IOException {
+			String method = exchange.getRequestMethod();
+			if (!"GET".equals(method) && !"HEAD".equals(method)) {
+				sendJson(exchange, 405, "{\"error\":\"method_not_allowed\"}");
+				return;
+			}
+			String path = exchange.getRequestURI().getRawPath();
+			IconRequest request = parseIconPath(path);
+			if (request == null) {
+				sendJson(exchange, 400, "{\"error\":\"bad_station\"}");
+				return;
+			}
+			String stationId = request.stationId();
+			int px = request.px();
+			RadioStation station = findStation(stationId);
+			if (station == null) {
+				sendJson(exchange, 404, "{\"error\":\"station_not_found\"}");
+				return;
+			}
+
+			// 图标不是敏感数据，也不依赖握手密钥：界面还没连上音频时也要能显示。
+			int size = radiosmile.radio.IconLibrary.snap(px);
+			String etag = radiosmile.radio.IconLibrary.etag(station, size);
+			String quoted = "\"" + etag + "\"";
+			if (matchesEtag(header(exchange, "If-None-Match"), quoted)) {
+				exchange.getResponseHeaders().set("ETag", quoted);
+				exchange.sendResponseHeaders(304, -1);
+				exchange.close();
+				return;
+			}
+
+			byte[] bytes = RadioStationRegistry.readIconBytes(station, size);
+			if (bytes.length == 0) {
+				sendJson(exchange, 404, "{\"error\":\"icon_not_found\"}");
+				return;
+			}
+			exchange.getResponseHeaders().set("Content-Type", "image/png");
+			exchange.getResponseHeaders().set("ETag", quoted);
+			exchange.getResponseHeaders().set("X-Radio-Icon-Size", Integer.toString(size));
+			// 远程图标的地址不变、内容却可能变：给一个短 max-age，
+			// 客户端重启后靠 ETag 重新校验一次就够。
+			exchange.getResponseHeaders().set("Cache-Control", "public, max-age=300");
+			if ("HEAD".equals(method)) {
+				exchange.getResponseHeaders().set("Content-Length", Integer.toString(bytes.length));
+				exchange.sendResponseHeaders(200, -1);
+				exchange.close();
+				return;
+			}
+			exchange.sendResponseHeaders(200, bytes.length);
+			try (OutputStream out = exchange.getResponseBody()) {
+				out.write(bytes);
+			}
+		}
 	}
 
 	private static final class StatusHandler extends BaseHandler {
@@ -435,9 +493,70 @@ public final class HttpAudioServer {
 		}
 	}
 
-	private static boolean stationExists(String stationId) {
+	/** 图标端点解析结果：频道 id + 期望像素（0 = 默认档）。 */
+	record IconRequest(String stationId, int px) {
+	}
+
+	/**
+	 * 解析 {@code /icon/<频道 id>[/<像素>]}。
+	 *
+	 * <p>频道 id 里允许出现斜杠，所以尺寸只能从<b>最后一段</b>认：
+	 * 只有它是纯数字时才当成尺寸，否则整段都是 id。
+	 *
+	 * @return 解析失败（空 id、编码异常）返回 {@code null}
+	 */
+	static IconRequest parseIconPath(String rawPath) {
+		// 必须正好是 /icon 或 /icon/...；否则 /iconfoo 会被当成 /icon/foo
+		if (rawPath == null || (!rawPath.equals("/icon") && !rawPath.startsWith("/icon/"))) {
+			return null;
+		}
+		String rest = rawPath.length() > 5 ? rawPath.substring(6) : "";
+		while (rest.endsWith("/")) {
+			rest = rest.substring(0, rest.length() - 1);
+		}
+		int px = 0;
+		int slash = rest.lastIndexOf('/');
+		if (slash >= 0) {
+			String tail = rest.substring(slash + 1);
+			if (tail.matches("\\d{1,3}")) {
+				px = Integer.parseInt(tail);
+				rest = rest.substring(0, slash);
+			}
+		}
+		if (rest.isEmpty()) {
+			return null;
+		}
+		try {
+			return new IconRequest(URLDecoder.decode(rest, StandardCharsets.UTF_8), px);
+		} catch (Exception e) {
+			return null;
+		}
+	}
+
+	private static RadioStation findStation(String stationId) {
 		for (RadioStation station : RadioStationRegistry.stations()) {
 			if (station.id().equals(stationId)) {
+				return station;
+			}
+		}
+		return null;
+	}
+
+	private static boolean stationExists(String stationId) {
+		return findStation(stationId) != null;
+	}
+
+	/** 处理 {@code If-None-Match}：兼容弱校验前缀与逗号分隔的多个值。 */
+	private static boolean matchesEtag(String header, String quoted) {
+		if (header == null || header.isBlank()) {
+			return false;
+		}
+		for (String part : header.split(",")) {
+			String value = part.trim();
+			if (value.startsWith("W/")) {
+				value = value.substring(2).trim();
+			}
+			if ("*".equals(value) || quoted.equals(value)) {
 				return true;
 			}
 		}

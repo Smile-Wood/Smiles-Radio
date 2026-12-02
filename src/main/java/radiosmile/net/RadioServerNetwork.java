@@ -42,7 +42,16 @@ public final class RadioServerNetwork {
 		ServerPlayNetworking.registerGlobalReceiver(RadioNetworking.C2S_REQUEST_ICON,
 				(server, player, handler, buf, sender) -> {
 					String stationId = buf.readUtf();
-					server.execute(() -> sendIcon(player, stationId));
+					// 客户端按自己的 GUI 缩放报需求；旧客户端不带这个字段，按默认档。
+					int px = buf.isReadable() ? buf.readVarInt() : 0;
+					// 图标可能是服务器上的文件，也可能是任意网络地址：
+					// 网络下载最长要等 8 秒，绝不能放在服务端主线程里做
+					// （主线程一停，所有玩家的音频与逻辑都跟着停）。
+					ICON_EXECUTOR.execute(() -> {
+						byte[] bytes = RadioStationRegistry.readIconBytes(findStation(stationId), px);
+						// 发包必须回主线程：Fabric 的网络发送要在服务端线程执行。
+						server.execute(() -> sendIcon(player, stationId, bytes));
+					});
 				});
 
 		// 音频订阅：客户端声明带宽期望与单块上限，服务端按自适应块大小推送
@@ -221,19 +230,33 @@ public final class RadioServerNetwork {
 		return Math.max(0L, System.currentTimeMillis() - epoch);
 	}
 
-	private static void sendIcon(ServerPlayer player, String stationId) {
-		if (!ServerPlayNetworking.canSend(player, RadioNetworking.S2C_ICON)) {
-			return;
-		}
-		RadioStation target = null;
+	/**
+	 * 图标准备线程：下载 + 解码 + 多档缩放 + ICO 组装。
+	 *
+	 * <p>只有 2 条线程：图标是低频请求，而且同一个频道的图会被缓存住，
+	 * 真正并发的情况只有「一群人同时打开界面、频道各不相同」。
+	 * 线程多反而会让同一时刻的上行全被图标吃掉，影响正在推的音频。
+	 */
+	private static final java.util.concurrent.ExecutorService ICON_EXECUTOR =
+			java.util.concurrent.Executors.newFixedThreadPool(2, runnable -> {
+				Thread thread = new Thread(runnable, "RadioSmile-Icon");
+				thread.setDaemon(true);
+				return thread;
+			});
+
+	private static RadioStation findStation(String stationId) {
 		for (RadioStation station : RadioStationRegistry.stations()) {
 			if (station.id().equals(stationId)) {
-				target = station;
-				break;
+				return station;
 			}
 		}
-		byte[] bytes = target == null ? new byte[0] : RadioStationRegistry.readIconBytes(target);
+		return null;
+	}
 
+	private static void sendIcon(ServerPlayer player, String stationId, byte[] bytes) {
+		if (player.hasDisconnected() || !ServerPlayNetworking.canSend(player, RadioNetworking.S2C_ICON)) {
+			return;
+		}
 		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
 		buf.writeUtf(stationId);
 		buf.writeByteArray(bytes);

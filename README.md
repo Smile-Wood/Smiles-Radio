@@ -125,7 +125,7 @@ sure it matches the game version.
 | `id` | Yes | Unique identifier. **`example` is reserved**: entries with that id are not loaded |
 | `name` | Yes | Display name |
 | `file` | Yes | Single file / folder (playlist) / `.txt` (redirect) / `http(s)` live stream |
-| `icon` | | Icon filename (placed in `icons/`) |
+| `icon` | | Icon source: a filename in `icons/`, or an `http(s)` image URL. The server scales it to the client UI size and always re-encodes to PNG; remote icons are cached in `icons/.remote/` and purged when the station is removed or its URL changes |
 | `mode` | | See the table below, defaults to single-track loop |
 | `rate` | | Frequency/slot shown on the LCD and at the right of the list, e.g. `FM90.7`, `Episode 1`. Empty shows `NETWORK` |
 | `seed` | | Seed for shuffling; derived from the id when omitted (keeps every player in sync) |

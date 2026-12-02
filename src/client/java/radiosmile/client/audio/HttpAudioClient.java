@@ -77,6 +77,23 @@ public final class HttpAudioClient {
 				&& handshakeKey != null;
 	}
 
+	/**
+	 * 图标的 HTTP 根地址；服务端没开 HTTP 时返回 {@code null}。
+	 *
+	 * <p>不要求握手密钥：{@code /icon} 是公开的图片端点，玩家界面还没连上音频、
+	 * 或者关掉了「高质量音频」开关时，图标照样可以走这条路，省下 MC 主通道的流量。
+	 */
+	public static String iconBase() {
+		if (!serverEnabled || serverPort <= 0) {
+			return null;
+		}
+		try {
+			return baseUrl();
+		} catch (IOException e) {
+			return null;
+		}
+	}
+
 	public static boolean isActive(BlockPos pos) {
 		return pos != null && (ACTIVE.containsKey(pos.asLong()) || MIGRATIONS.containsKey(pos.asLong()));
 	}

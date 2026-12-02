@@ -1,0 +1,278 @@
+package radiosmile.client.radio;
+
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+import javax.imageio.ImageIO;
+
+import net.minecraft.client.Minecraft;
+
+import radiosmile.client.audio.HttpAudioClient;
+import radiosmile.radio.IconLibrary;
+
+/**
+ * 频道图标的客户端拉取：<b>HTTP 优先，失败回退 S2C</b>。
+ *
+ * <h2>两条通道</h2>
+ * <ul>
+ *   <li>HTTP：{@code GET http://<host>:<port>/icon/<频道 id>/<像素>}，走服务端
+ *       已经开着的音频端口，不占 Minecraft 的主通道；</li>
+ *   <li>S2C：{@code C2S_REQUEST_ICON} → {@code S2C_ICON}，HTTP 不可用时用它，
+ *       服务端同样按请求的像素出图。</li>
+ * </ul>
+ * 两条路都只回<b>请求的那一档</b>，客户端不猜服务端会给什么。
+ *
+ * <h2>为什么用「已显示档位」驱动，而不是给每个请求配回调</h2>
+ * 请求与响应的对应关系在这里很难保持：HTTP 有同步返回值，S2C 没有；
+ * 玩家中途改 GUI 缩放会让目标档变化；切换频道还会让旧响应晚到。
+ * 这里只维护一个「这个频道已经显示到第几档」（{@link #SHOWN}），
+ * 每帧渲染时算「还差哪一档」并请求。响应晚到或错位最多让某一次
+ * 判断偏旧，下一帧就会自己纠正——不需要取消、不需要令牌、不会卡死。
+ *
+ * <h2>为什么按「可见行」懒加载</h2>
+ * 一屏十几行、频道多的时候有几十上百个。打开界面就把所有图标拉一遍，
+ * 是几十个请求、几百 KB；而玩家通常只看前几行。这里在渲染循环里对
+ * <b>即将画出来的行</b>调用 {@link #request(String)}，滚动到哪就拉到哪。
+ */
+public final class ClientIconLoader {
+	/**
+	 * 正在请求中的档位：频道 -> 像素。
+	 *
+	 * <p>存「档位」而不只是一个占位集合：响应回来时靠它知道
+	 * 「刚才那一次要的是多少像素」，从而正确推进 {@link #SHOWN}。
+	 * 每个频道同一时刻最多一个请求在飞，所以不会打架。
+	 */
+	private static final java.util.Map<String, Integer> IN_FLIGHT = new ConcurrentHashMap<>();
+
+	/**
+	 * 本次会话里确认「没有图标」的频道。
+	 *
+	 * <p>服务端对没有图标的频道回空字节；如果不记住这一点，渲染循环每帧
+	 * 都会再请求一次，等于把「一个不存在的图标」变成持续的网络风暴。
+	 * 重新打开界面时 {@link #resetMissing()} 会清掉，留一次重试机会。
+	 */
+	private static final Set<String> MISSING = ConcurrentHashMap.newKeySet();
+
+	/**
+	 * 已经上屏的<b>档位</b>（不是图片实际边长）。
+	 *
+	 * <p>两者可能不同：原图只有 24×24 时服务端不会放大，实际边长是 24，
+	 * 但它已经满足了 32 这一档的需求。用实际边长判断会导致「每帧都重请求」，
+	 * 所以这里记「曾经请求并成功上屏的档位」。
+	 */
+	private static final java.util.Map<String, Integer> SHOWN = new ConcurrentHashMap<>();
+
+	/**
+	 * 拉取线程。
+	 *
+	 * <p>用「调度」而不是普通线程池：S2C 兜底没有完成回调，
+	 * 得靠一个超时把 {@link #IN_FLIGHT} 里的占位清掉，否则一次丢包
+	 * 会让那个频道此后再也不重试。
+	 */
+	private static final ScheduledExecutorService EXECUTOR =
+			new ScheduledThreadPoolExecutor(2, runnable -> {
+				Thread thread = new Thread(runnable, "RadioSmile-IconClient");
+				thread.setDaemon(true);
+				return thread;
+			});
+
+	private ClientIconLoader() {
+	}
+
+	/**
+	 * 当前界面真正需要多少像素的图标。
+	 *
+	 * <p>列表里按 16×16 个 GUI 单位绘制，物理像素 = 16 × GUI 缩放。
+	 * 取不小于需求的最小档位：1 倍 16、2 倍 32、3 倍 48→64、4 倍 64。
+	 */
+	public static int wantedPixels() {
+		double scale;
+		try {
+			scale = Minecraft.getInstance().getWindow().getGuiScale();
+		} catch (Throwable t) {
+			scale = 2.0;
+		}
+		return snapUp((int) Math.ceil(16.0 * scale));
+	}
+
+	/**
+	 * 按需拉取某个频道的图标（幂等，可从渲染循环每帧调用）。
+	 *
+	 * <p>已经有足够大的图就直接返回；否则请求目标档位。
+	 * 目标档位随 GUI 缩放变化，每次进来都重新算，不需要额外通知。
+	 */
+	public static void request(String stationId) {
+		if (stationId == null || stationId.isBlank() || MISSING.contains(stationId)) {
+			return;
+		}
+		int target = wantedPixels();
+		int shown = SHOWN.getOrDefault(stationId, 0);
+		if (shown >= target) {
+			return;
+		}
+		if (IN_FLIGHT.containsKey(stationId)) {
+			// 上一次请求还在路上：等它回来再说，否则同时开一堆连接抢带宽
+			return;
+		}
+
+		int px = target;
+		IN_FLIGHT.put(stationId, px);
+
+		String base = HttpAudioClient.iconBase();
+		if (base == null) {
+			requestOverS2C(stationId, px);
+			return;
+		}
+		EXECUTOR.execute(() -> {
+			byte[] bytes = fetchHttp(base, stationId, px);
+			if (bytes == null) {
+				// HTTP 不通（服务端没开、端口被挡、或者服务端刚重启）：
+				// 退回原版通道，两条路至少能通一条。同一档，不丢进度。
+				requestOverS2C(stationId, px);
+				return;
+			}
+			// 空数组也在里面：acceptIcon 会当成「服务端确认没有图」处理
+			Minecraft.getInstance().execute(() -> ClientRadioData.acceptIcon(stationId, bytes));
+		});
+	}
+
+	private static void requestOverS2C(String stationId, int px) {
+		Minecraft.getInstance().execute(() -> {
+			radiosmile.client.radio.ClientRadioNetwork.requestIcon(stationId, px);
+			// 服务端不保证回包（玩家可能在下载途中退出），超时后放开重试。
+			// 用 (key, value) 形式删：万一下一档已经发起，别把新占位一起删了。
+			EXECUTOR.schedule(() -> IN_FLIGHT.remove(stationId, px), 8L, TimeUnit.SECONDS);
+		});
+	}
+
+	private static byte[] fetchHttp(String base, String stationId, int px) {
+		java.net.HttpURLConnection connection = null;
+		try {
+			// 端点写死尺寸：服务端只生成这一档，客户端不必下整张原图
+			String url = base + "/icon/"
+					+ java.net.URLEncoder.encode(stationId, StandardCharsets.UTF_8)
+					+ "/" + px;
+			connection = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+			connection.setRequestMethod("GET");
+			connection.setConnectTimeout(4000);
+			connection.setReadTimeout(6000);
+			connection.setUseCaches(false);
+			int code = connection.getResponseCode();
+			if (code == 404) {
+				// 服务端明确说「这个频道没有图标」：别再走 S2C 多问一遍
+				return new byte[0];
+			}
+			if (code != 200) {
+				return null;
+			}
+			try (java.io.InputStream in = connection.getInputStream()) {
+				byte[] data = in.readNBytes((1 << 20) + 1);
+				if (data.length == 0 || data.length > (1 << 20)) {
+					return null;
+				}
+				return data;
+			}
+		} catch (Throwable t) {
+			return null;
+		} finally {
+			if (connection != null) {
+				connection.disconnect();
+			}
+		}
+	}
+
+	// ------------------------------------------------------------------
+	// 档位
+	// ------------------------------------------------------------------
+
+	/**
+	 * 把任意像素需求向上吸附到档位（不超过最大档）。
+	 *
+	 * <p>服务端只会出 16/32/64/128/256，报别的数字它也得先吸附，
+	 * 不如在客户端就对齐，缓存键与服务端一一对应。
+	 */
+	private static int snapUp(int px) {
+		int need = Math.max(1, px);
+		for (int size : IconLibrary.SIZES) {
+			if (size >= need) {
+				return size;
+			}
+		}
+		return IconLibrary.SIZES[IconLibrary.SIZES.length - 1];
+	}
+
+	// ------------------------------------------------------------------
+	// 状态回调
+	// ------------------------------------------------------------------
+
+	/**
+	 * 收到图标后调用：放开该频道的重试占位，并把「已显示档位」推进到
+	 * 本次请求的那一档。
+	 */
+	public static void onIconReceived(String stationId) {
+		if (stationId == null) {
+			return;
+		}
+		MISSING.remove(stationId);
+		Integer px = IN_FLIGHT.remove(stationId);
+		if (px != null) {
+			SHOWN.merge(stationId, px, (a, b) -> Math.max(a, b));
+		}
+	}
+
+	/**
+	 * 服务端明确「这个频道没有图标」：本次会话不再重复请求。
+	 *
+	 * <p>只在收到空回复时调用；网络失败走的是超时重试，不进这里——
+	 * 偶发丢包与「真的没有图」必须区分开。
+	 */
+	public static void onIconMissing(String stationId) {
+		if (stationId != null) {
+			MISSING.add(stationId);
+			IN_FLIGHT.remove(stationId);
+			SHOWN.remove(stationId);
+		}
+	}
+
+	/** 重新打开界面时调用：给上次没拿到图标的频道一次重试机会。 */
+	public static void resetMissing() {
+		MISSING.clear();
+	}
+
+	/**
+	 * 某个频道的图标地址变了：作废已有结果，下次渲染会重新拉。
+	 *
+	 * <p>旧纹理保留到新图到达为止——中间不显示比显示一张旧图更糟。
+	 */
+	public static void invalidate(String stationId) {
+		if (stationId != null) {
+			MISSING.remove(stationId);
+			SHOWN.remove(stationId);
+			IN_FLIGHT.remove(stationId);
+		}
+	}
+
+	/** 断开/重连服务器时整体作废，避免把上一台服的同名频道当成本服的。 */
+	public static void resetAll() {
+		MISSING.clear();
+		SHOWN.clear();
+		IN_FLIGHT.clear();
+	}
+
+	/** 解码服务端下发的 PNG（也兼容直接给单张 JPEG/PNG 的情况）。 */
+	public static java.awt.image.BufferedImage decode(byte[] bytes) {
+		if (bytes == null || bytes.length == 0) {
+			return null;
+		}
+		try {
+			return ImageIO.read(new ByteArrayInputStream(bytes));
+		} catch (Throwable t) {
+			return null;
+		}
+	}
+}

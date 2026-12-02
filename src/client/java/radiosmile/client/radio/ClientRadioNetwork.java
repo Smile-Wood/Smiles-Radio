@@ -524,12 +524,18 @@ public final class ClientRadioNetwork {
 		ClientPlayNetworking.send(RadioNetworking.C2S_SELECT_STATION, buf);
 	}
 
-	public static void requestIcon(String stationId) {
+	/**
+	 * 请求图标。
+	 *
+	 * @param px 当前界面需要的长边像素；服务端会吸附到档位后出图
+	 */
+	public static void requestIcon(String stationId, int px) {
 		if (!ClientPlayNetworking.canSend(RadioNetworking.C2S_REQUEST_ICON)) {
 			return;
 		}
 		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
 		buf.writeUtf(stationId);
+		buf.writeVarInt(Math.max(0, px));
 		ClientPlayNetworking.send(RadioNetworking.C2S_REQUEST_ICON, buf);
 	}
 }

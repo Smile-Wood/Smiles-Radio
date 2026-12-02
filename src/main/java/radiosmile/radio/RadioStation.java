@@ -11,7 +11,8 @@ import com.google.gson.JsonObject;
  * <ul>
  *   <li>{@code id}   频道唯一标识</li>
  *   <li>{@code name} 显示名称</li>
- *   <li>{@code icon} 图标来源（服务端上的图片文件名）</li>
+ *   <li>{@code icon} 图标来源：{@code icons/} 下的图片文件名，或<b>直接写 http(s) 图片地址</b>。
+ *       两种来源都会由服务端自动缩放、统一转成 PNG 再下发。</li>
  *   <li>{@code file} 音频文件名、网络流地址，或<b>一个目录名</b>（相对 {@code audio/}）。
  *       当它指向目录时，目录内所有音频文件构成播放列表。</li>
  *   <li>{@code mode} 播放模式：
