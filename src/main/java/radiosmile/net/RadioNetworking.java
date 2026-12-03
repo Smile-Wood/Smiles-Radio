@@ -123,6 +123,11 @@ public final class RadioNetworking {
 	public static final ResourceLocation C2S_WALKMAN_VOLUME = SmileSRadio.id("c2s_walkman_volume");
 	/** 客户端 -> 服务端：请求与某台收音机配对。载荷：BlockPos。 */
 	public static final ResourceLocation C2S_WALKMAN_PAIR = SmileSRadio.id("c2s_walkman_pair");
+	/**
+	 * 客户端 -> 服务端：Magiclink——把那台收音机的频道与音量搬进随身听，机器静音。
+	 * 载荷：BlockPos。
+	 */
+	public static final ResourceLocation C2S_WALKMAN_MAGICLINK = SmileSRadio.id("c2s_walkman_magiclink");
 	/** 客户端 -> 服务端：主动断开与已配对收音机的连接（随身听界面上的按钮）。载荷为空。 */
 	public static final ResourceLocation C2S_WALKMAN_UNPAIR = SmileSRadio.id("c2s_walkman_unpair");
 	/**

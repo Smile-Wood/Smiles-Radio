@@ -112,6 +112,13 @@ public final class RadioServerNetwork {
 					server.execute(() -> WalkmanRegistry.pair(player, pos));
 				});
 
+		// 收音机界面上的「Magiclink」：把频道与音量搬进随身听，机器静音
+		ServerPlayNetworking.registerGlobalReceiver(RadioNetworking.C2S_WALKMAN_MAGICLINK,
+				(server, player, handler, buf, sender) -> {
+					net.minecraft.core.BlockPos pos = buf.readBlockPos();
+					server.execute(() -> WalkmanRegistry.magicLink(player, pos));
+				});
+
 		// 随身听界面上的「断开连接」：不认方块，只清自己这条配对
 		ServerPlayNetworking.registerGlobalReceiver(RadioNetworking.C2S_WALKMAN_UNPAIR,
 				(server, player, handler, buf, sender) ->

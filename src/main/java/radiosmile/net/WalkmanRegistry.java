@@ -325,9 +325,11 @@ public final class WalkmanRegistry {
 	 * <b>副作用</b>（换台 = 接管这台机器，所以配对必须断），必须先有换台动作；
 	 * 这里则是玩家<b>就是要断开</b>，不需要任何别的理由。
 	 *
-	 * <p><b>不动频道</b>：机器保留它此刻正在放的台，只是不再有 owner ——
-	 * 断开的语义是「这台不归我管了」，不是「把它关掉」。这样玩家自己听着
-	 * 不会因为点了一下按钮而突然静音，别人也能马上配过去。
+	 * <p><b>收音机同时进入待机（空选静音）</b>——与走远自动断开、下线是同一个收尾。
+	 * 早期这里刻意不清频道（「这台不归我管了，不是把它关掉」），在当时是对的：
+	 * 那时随身听自己不出声，清了频道玩家身边就彻底静了。但现在耳机接手了：
+	 * 断开后音频本来就该回到耳机里，方块再继续放就变成「耳边和机器各响一遍」，
+	 * 而且玩家刚把随身听从这台机器上摘下来，机器却还替他放着同一首歌，很怪。
 	 *
 	 * <p>幂等：本来就没配对时只回推一次状态（让界面按钮置灰），不做任何事。
 	 */
@@ -341,15 +343,86 @@ public final class WalkmanRegistry {
 			return;
 		}
 		BlockPos pos = state.pos;
-		// 只清占用标记；alsoEmptyChannel = false —— 见上面「不动频道」
-		releaseBlock(player, state, pos, false);
+		// alsoEmptyChannel = true：机器回到待机，与自动断开一致
+		releaseBlock(player, state, pos, true);
 		state.pos = null;
 		state.connected = true;
 		state.dimension = "";
-		SmileSRadio.LOGGER.info("玩家 {} 主动断开了随身听与收音机 @{} 的配对",
+		SmileSRadio.LOGGER.info("玩家 {} 主动断开了随身听与收音机 @{} 的配对（机器回到待机）",
 				player.getName().getString(), pos);
 		message(player, "msg.radio-smile.walkman.unpaired_by_player");
 		queryState(player);
+	}
+
+	/**
+	 * 收音机界面上的「Magiclink」：把这台收音机<b>正在放的频道与音量</b>
+	 * 整份搬进随身听，然后让这台机器静音。
+	 *
+	 * <p>与 {@link #pair} 的区别：配对是「随身听借用这台机器的喇叭」，
+	 * 机器替随身听出声；Magiclink 是「把节目取下来带走」，
+	 * 搬运完成后两端各归各的——随身听自己播，机器回待机。
+	 *
+	 * <p>因此这里必须<b>解除配对</b>（如果本来配着）：耳机判定用的是
+	 * 「配对且连得上就把音频让给方块」（{@link #isLinkActive}），
+	 * 留着配对会让耳机继续哑着，搬过去的台就只有方块在响，等于白搬。
+	 *
+	 * <p>取值的时机在解绑<b>之前</b>：解绑会把方块频道清空。
+	 *
+	 * <p>被别人的随身听占着的机器拒绝搬运——那台机器此刻归别人控制，
+	 * 抢走会把人家的播放一起掐掉。
+	 *
+	 * @return 是否执行成功（失败时已经给玩家发了提示）
+	 */
+	public static boolean magicLink(ServerPlayer player, BlockPos pos) {
+		if (player == null || pos == null) {
+			return false;
+		}
+		if (!(player.level().getBlockEntity(pos) instanceof RadioBlockEntity be)) {
+			message(player, "msg.radio-smile.walkman.no_radio");
+			return false;
+		}
+		if (!withinRange(player, pos)) {
+			message(player, "msg.radio-smile.walkman.far");
+			return false;
+		}
+		String owner = be.getWalkmanOwner();
+		String myId = player.getUUID().toString();
+		if (!owner.isBlank() && !owner.equals(myId)) {
+			message(player, "msg.radio-smile.walkman.busy");
+			return false;
+		}
+		String station = be.getStation();
+		if (station == null || station.isBlank()) {
+			// 机器空着，没有可搬的东西
+			message(player, "msg.radio-smile.walkman.magiclink_empty");
+			return false;
+		}
+		float volume = be.getVolume();
+
+		State state = stateOf(player);
+		if (state.pos != null) {
+			// 先把旧的绑定解掉（可能正是这台，也可能是别的机器）：
+			// 音频要跟着人走，配对留着会让耳机继续哑着。
+			releaseBlock(player, state, state.pos, true);
+		}
+		state.pos = null;
+		state.connected = true;
+		state.dimension = "";
+		state.station = station;
+		state.volume = Math.max(0.0F, Math.min(1.0F, volume));
+
+		// 收音机静音：与待机同一条路径（先拆订阅，再清 NBT）。
+		// 上面若已因解绑清过，这里是幂等的空操作。
+		AudioStreamManager.rebuildBlock(pos, "");
+		if (!be.getStation().isBlank()) {
+			be.setStation("");
+		}
+		SmileSRadio.LOGGER.info("玩家 {} 对收音机 @{} 执行 Magiclink：频道 {}（音量 {}）转移到随身听，机器静音",
+				player.getName().getString(), pos, station, state.volume);
+		message(player, "msg.radio-smile.walkman.magiclinked");
+		// 回推：界面据此把配对按钮恢复、耳机那边拿到新频道立刻起播
+		queryState(player);
+		return true;
 	}
 
 	/**
@@ -712,10 +785,14 @@ public final class WalkmanRegistry {
 		if (be == null || !isOwner(be, player)) {
 			return;
 		}
-		be.setWalkmanOwner("");
+		// <b>顺序不能反</b>：{@link #clearChannel} 自己也要校验归属，
+		// 先摘 owner 会让它立刻返回、频道永远清不掉。
+		// 这正是「主动断开随身听，收音机却还在放」的根因——那时候
+		// alsoEmptyChannel 传了 true 却一直是空操作（换绑那处也一样）。
 		if (alsoEmptyChannel) {
 			clearChannel(player, state, pos);
 		}
+		be.setWalkmanOwner("");
 	}
 
 	/** 接管配对时，把原 owner 玩家侧的绑定清掉。主线程调用。 */

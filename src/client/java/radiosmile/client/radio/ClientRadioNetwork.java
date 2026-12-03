@@ -751,6 +751,21 @@ public final class ClientRadioNetwork {
 	}
 
 	/**
+	 * Magiclink：把这台收音机的频道与音量搬进随身听，并让机器静音。
+	 *
+	 * <p>带坐标——搬运的目标是「你打开的这台机器」，服务端据此读它的频道，
+	 * 同时负责后续的解绑、清频道与回推状态。
+	 */
+	public static void magicLink(net.minecraft.core.BlockPos pos) {
+		if (pos == null || !ClientPlayNetworking.canSend(RadioNetworking.C2S_WALKMAN_MAGICLINK)) {
+			return;
+		}
+		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+		buf.writeBlockPos(pos);
+		ClientPlayNetworking.send(RadioNetworking.C2S_WALKMAN_MAGICLINK, buf);
+	}
+
+	/**
 	 * 主动断开随身听与收音机的连接（随身听界面上的按钮）。
 	 *
 	 * <p>不带坐标：服务端只认「这个玩家自己那条配对」，

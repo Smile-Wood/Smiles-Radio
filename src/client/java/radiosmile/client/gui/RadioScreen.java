@@ -78,6 +78,8 @@ public class RadioScreen extends Screen {
 	private Button confirmButton;
 	/** 左上角「配对随身听」按钮；无方块界面（随身听）为 {@code null}。 */
 	private Button pairButton;
+	/** 搜索框右侧的「Magiclink」按钮；只有收音机界面（有方块）才有。 */
+	private Button magicLinkButton;
 	/** 左上角「断开连接」按钮；只有随身听界面（无方块）才有，其余为 {@code null}。 */
 	private Button unpairButton;
 
@@ -207,6 +209,25 @@ public class RadioScreen extends Screen {
 					.bounds(pairX, 25, pairWidth, 18).build();
 			this.addRenderableWidget(this.pairButton);
 			this.refreshPairButton();
+
+			// 「Magiclink」：紧贴搜索框<b>右侧</b>。
+			//
+			// 放在这里而不是和「配对随身听」挤左边，是因为两者方向相反：
+			// 配对是「随身听借用这台机器的喇叭」，Magiclink 是「把节目取走、
+			// 机器让位」。一左一右，动作方向一目了然。
+			//
+			// 搜索框右边缘在 centerX + 110，留 4px 间隙；宽度自适应窄窗口
+			// （GUI 缩放很大时右侧空间会被挤没）。
+			int magicX = centerX + 114;
+			int magicWidth = Math.max(40, Math.min(76, this.width - 4 - magicX));
+			this.magicLinkButton = Button.builder(
+					Component.translatable("gui.radio-smile.magiclink"),
+					b -> this.onMagicLink())
+					.bounds(magicX, 25, magicWidth, 18).build();
+			this.magicLinkButton.setTooltip(net.minecraft.client.gui.components.Tooltip.create(
+					Component.translatable("gui.radio-smile.magiclink.tip")));
+			this.addRenderableWidget(this.magicLinkButton);
+			this.refreshMagicLinkButton();
 		} else {
 			// 随身听界面：同一个位置（左上角，与搜索框同一行）放「断开连接」。
 			//
@@ -357,6 +378,62 @@ public class RadioScreen extends Screen {
 	}
 
 	/**
+	 * 这台机器现在能不能把节目交出去。
+	 *
+	 * <p>两条都满足才可点：
+	 * <ul>
+	 *   <li>机器上有频道——空机器没有可搬的东西；</li>
+	 *   <li>没被<b>别人的</b>随身听占着——那台机器此刻归别人控制，
+	 *       搬走会把人家的播放一起掐掉（服务端也会拒绝）。</li>
+	 * </ul>
+	 *
+	 * <p>按钮灰着本身就在说明「现在没东西可拿」，比点下去再弹一句失败提示好。
+	 */
+	private boolean canMagicLink() {
+		if (this.blockPos == null) {
+			return false;
+		}
+		net.minecraft.client.Minecraft client = net.minecraft.client.Minecraft.getInstance();
+		if (client.level == null || !client.level.isLoaded(this.blockPos)) {
+			return false;
+		}
+		if (!(client.level.getBlockEntity(this.blockPos)
+				instanceof radiosmile.block.entity.RadioBlockEntity be)) {
+			return false;
+		}
+		if (be.getStation().isBlank()) {
+			return false;
+		}
+		String owner = be.getWalkmanOwner();
+		return owner.isBlank()
+				|| (client.player != null && owner.equals(client.player.getUUID().toString()));
+	}
+
+	/** 按「机器上有没有台 / 归不归我」刷新 Magiclink 的可用状态。幂等。 */
+	private void refreshMagicLinkButton() {
+		if (this.magicLinkButton == null) {
+			return;
+		}
+		this.magicLinkButton.active = this.canMagicLink();
+	}
+
+	/**
+	 * Magiclink：把当前机器的频道与音量交给随身听，机器静音。
+	 *
+	 * <p>点完就关界面：台已经搬走了，留在这台空机器上只会看到一个
+	 * 不再播放的频道名，容易误以为还在放。
+	 * 服务端处理完会回推随身听状态，耳机那边随即起播（见
+	 * {@code HeadphoneAudio#refresh}）。
+	 */
+	private void onMagicLink() {
+		if (this.blockPos == null) {
+			return;
+		}
+		ClientRadioNetwork.magicLink(this.blockPos);
+		this.onClose();
+	}
+
+	/**
 	 * 刷新「断开连接」的可用状态：<b>有配对才可点</b>。
 	 *
 	 * <p>判的是「配过对没有」（{@code isWalkmanPaired}，不看维度、不看距离）：
@@ -458,6 +535,7 @@ public class RadioScreen extends Screen {
 		}
 		// 方块同步包随时可能到达（手动操作断开配对、随身听调音量/换台）
 		this.refreshPairButton();
+		this.refreshMagicLinkButton();
 		this.syncVolumeFromPairedWalkman();
 		this.syncStationFromPairedBlock();
 	}
