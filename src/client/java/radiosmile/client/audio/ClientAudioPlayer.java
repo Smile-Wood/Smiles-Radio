@@ -177,6 +177,15 @@ public final class ClientAudioPlayer {
 		long blockPosKey;
 
 		/**
+		 * 首块是否已对齐到 MP3 帧边界。
+		 *
+		 * <p>只对客户端直连的网络台有意义：上游连上的瞬间几乎必然切在帧中间，
+		 * 残帧会让 JLayer 搜到假同步字、解出一帧满量程噪声（切台时「炸」的那一下）。
+		 * 服务端推流（本地台）由服务端自己从曲首切，不需要这一步。
+		 */
+		boolean aligned;
+
+		/**
 		 * 喂一个音频块。
 		 *
 		 * @return {@code false} 表示这一块客户端拒绝解码（非 MP3），调用方应静音并停掉本实例；
@@ -1146,8 +1155,7 @@ public final class ClientAudioPlayer {
 						Thread.sleep(20L);
 						continue;
 					}
-					handleUpstreamChunk(this.pos, this.stationId,
-						Integer.toString(source.sessionId()), data);
+					handleUpstreamChunk(this, Integer.toString(source.sessionId()), data);
 				}
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
@@ -1166,11 +1174,34 @@ public final class ClientAudioPlayer {
 	 *
 	 * <p>与 {@link #handleChunk} 的换台/重建逻辑对齐，但数据来源是本线程自己的
 	 * 上游连接而不是 S2C_AUDIO_CHUNK——没有服务端心跳/空包，也不需要配速。
+	 *
+	 * <p><b>只接受「当前那一条」拉流的字节</b>：换台时 {@link #startStreamFeed}
+	 * 会替换 {@code FEEDS} 里的实例，而旧线程手里可能还攥着几块已经读出来的字节。
+	 * 早期这些字节照样被喂进同一个 key 的解码器——而这个 key 此刻已经是新台了，
+	 * 于是新旧字节在同一个解码器里打架：会话号来回跳 → 解码器反复重建 →
+	 * 每次重建都从半帧开始解 → 听感就是切台时「炸」的一下。
 	 */
-	private static void handleUpstreamChunk(BlockPos pos, String stationId,
-			String sessionId, byte[] data) {
+	private static void handleUpstreamChunk(StreamFeed feed, String sessionId, byte[] data) {
+		BlockPos pos = feed.pos;
+		String stationId = feed.stationId;
 		long key = pos.asLong();
+		if (FEEDS.get(key) != feed) {
+			// 本线程已被替换或停止：晚到的块一律丢弃，绝不喂进别人的解码器
+			return;
+		}
 		Stream stream = STREAMS.get(key);
+		// <b>频道对不上 = 换台</b>。这个 key 上此刻挂着的多半是上一台
+		// （本地台，走服务端推流）的解码器，新台的字节绝不能喂进去——
+		// JLayer 拿到不连续的字节流会解出满量程噪声。
+		// 处理方式与 handleChunk 的换台分支一致：整条流拆掉，下面重建。
+		if (stream != null && !stationId.equals(stream.stationId)) {
+			SmileSRadio.debug("网络台换台 @{}：{} -> {}，重建解码器",
+					pos, stream.stationId, stationId);
+			stream.close();
+			STREAMS.remove(key);
+			PcmSink.INSTANCE.flush();
+			stream = null;
+		}
 		// 会话号变化 = 上游断过又重连：字节流不连续，必须重建解码器。
 		// 重连空窗用过渡静音窗声明（不响调台噪——重连不是换台）。
 		if (stream != null && stream.sessionId != null && !stream.sessionId.equals(sessionId)) {
@@ -1254,6 +1285,19 @@ public final class ClientAudioPlayer {
 		// clearClientFaultOnResume 内部自带 faultShown 门（没亮灯直接 return，
 		// 不会每块都往主线程塞任务）、主线程 hop 与代际保护，从拉流线程调用是安全的。
 		clearClientFaultOnResume(pos);
+		// <b>首块对齐到帧边界</b>：上游是直播流，连上的第一个字节几乎必然落在
+		// 某一帧中间。不去管它，JLayer 会在压缩数据里搜到一个假同步字，
+		// 按错误的码率/采样率解出一帧<b>满量程噪声</b>——听感就是切台时「炸」的一下。
+		// 只在每条新流的<b>第一块</b>做：之后字节是连续的，再对齐反而会丢有效数据。
+		if (!stream.aligned) {
+			stream.aligned = true;
+			int start = radiosmile.radio.Mp3FrameAligner
+					.findFirstSyncedFrame(data, data.length);
+			if (start > 0) {
+				SmileSRadio.debug("网络流起播对齐 @{}：丢弃 {} 字节残帧", pos, start);
+				data = java.util.Arrays.copyOfRange(data, start, data.length);
+			}
+		}
 		if (!stream.feed(radiosmile.radio.AudioFormat.MP3, data)) {
 			// 数据不可解码：保留 rejected 流（防止重建风暴），只把混音器里的残留清掉
 			PcmSink.INSTANCE.removeSource(key);
