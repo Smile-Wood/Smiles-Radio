@@ -33,7 +33,16 @@ public class RadioBlockEntity extends BlockEntity {
 
 	private String station = "";
 	private float volume = 1.0F;
-	private String walkmanOwner = "";
+	/**
+	 * 占用这台收音机的随身听主人（玩家 UUID 字符串）；空串 = 未配对。
+	 *
+	 * <p><b>{@code volatile} 不是可选项</b>：这个字段会被<b>推送线程</b>
+	 * （{@code WalkmanRegistry.sweep} 的旧实现）读取，而写入发生在主线程。
+	 * 没有 volatile 就没有 happens-before，推送线程可能一直读到旧值 {@code ""}，
+	 * 把刚配对好的机器判成「不归自己」——实测就是这么解除配对的。
+	 * 现在判定已全部搬回主线程，这个修饰符作为双保险保留。
+	 */
+	private volatile String walkmanOwner = "";
 
 	/**
 	 * 客户端专用的「故障」显示状态：非 0 表示当前放不出来，值就是

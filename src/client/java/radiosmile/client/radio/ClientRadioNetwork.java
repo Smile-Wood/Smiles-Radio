@@ -254,15 +254,22 @@ public final class ClientRadioNetwork {
 					});
 				});
 
-		// 随身听自身状态（选台 + 音量）：来自玩家 NBT。
+		// 随身听自身状态（选台 + 音量 + 配对方块）：来自玩家 NBT。
 		// 界面打开时会主动查询一次；这里负责回填缓存并刷新已打开的随身听界面。
 		ClientPlayNetworking.registerGlobalReceiver(RadioNetworking.S2C_WALKMAN_STATE,
 				(Minecraft client, ClientPacketListener handler, FriendlyByteBuf buf, PacketSender sender) -> {
 					String station = buf.readUtf(256);
 					float volume = buf.readFloat();
+					// 尾随字段（新服务端才有）：配对坐标 + 维度。旧服务端读到这就没了，
+					// 缓存保持 null，界面回退到读方块的 walkman_owner。
+					net.minecraft.core.BlockPos paired =
+							buf.isReadable() ? buf.readBlockPos() : null;
+					String pairedDimension = buf.isReadable() ? buf.readUtf(256) : "";
 					client.execute(() -> {
 						walkmanSelection = station;
 						walkmanVolume = volume;
+						walkmanPairedPos = paired;
+						walkmanPairedDimension = pairedDimension;
 						if (client.screen instanceof radiosmile.client.gui.WalkmanScreen screen) {
 							screen.applyServerState(station, volume);
 						}
@@ -550,6 +557,38 @@ public final class ClientRadioNetwork {
 
 	// ---------------------------------------------------------------- 随身听
 
+	/**
+	 * 服务端告知的「我的随身听配对了哪台机器」。
+	 *
+	 * <p>{@code null} = 还不知道（旧服务端没下发这个字段，或者包还没到）；
+	 * {@link net.minecraft.core.BlockPos#ZERO} = 未配对；其它 = 配对的坐标。
+	 *
+	 * <p>为什么不读方块上的 {@code walkman_owner}：那是服务端内部标记，
+	 * 一旦方块上残留一条孤儿 owner（例如服务端曾经误判「方块已失效」而
+	 * 解除配对、却没清方块标记），按钮就会永久变灰且点不动。走服务端权威
+	 * 状态后，界面的「已配对」严格等于「服务端认为我配对的就是这台」。
+	 */
+	private static volatile net.minecraft.core.BlockPos walkmanPairedPos = null;
+
+	/** 配对坐标所在维度（仅用于展示/排查，界面判定仍按坐标）。 */
+	private static volatile String walkmanPairedDimension = "";
+
+	/** 是否已拿到过服务端下发的配对状态（旧服务端为 {@code false}）。 */
+	public static boolean walkmanPairStateKnown() {
+		return walkmanPairedPos != null;
+	}
+
+	/** 本玩家的随身听是否正配对着这台收音机。 */
+	public static boolean isWalkmanPairedTo(net.minecraft.core.BlockPos pos) {
+		if (pos == null) {
+			return false;
+		}
+		net.minecraft.core.BlockPos paired = walkmanPairedPos;
+		return paired != null
+				&& !paired.equals(net.minecraft.core.BlockPos.ZERO)
+				&& paired.equals(pos);
+	}
+
 	/** 随身听音量（客户端缓存，供界面回显玩家 NBT 里的值）。 */
 	private static volatile float walkmanVolume = 1.0F;
 
@@ -579,6 +618,9 @@ public final class ClientRadioNetwork {
 	public static void resetWalkmanState() {
 		walkmanSelection = "";
 		walkmanVolume = 1.0F;
+		// 回到「未知」：新服务器的首个 S2C_WALKMAN_STATE 会重新填上
+		walkmanPairedPos = null;
+		walkmanPairedDimension = "";
 	}
 
 	/** 随身听当前选择的频道（纯客户端缓存，供界面回显上次选择）。 */

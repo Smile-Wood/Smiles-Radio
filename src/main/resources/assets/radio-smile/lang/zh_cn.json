@@ -18,7 +18,7 @@
 	"msg.radio-smile.walkman.paired": "已配对随身听",
 	"msg.radio-smile.walkman.far": "配对失败：距离超过 15 格",
 	"msg.radio-smile.walkman.no_radio": "配对失败：目标不是收音机",
-	"msg.radio-smile.walkman.disconnected": "超出 15 格，随身听连接已断开（走回范围内自动重连）",
+	"msg.radio-smile.walkman.disconnected": "离收音机过远或不在同一维度，随身听连接已断开（回到旁边自动重连）",
 	"msg.radio-smile.walkman.reconnected": "随身听已重新连接",
 	"msg.radio-smile.walkman.lost": "随身听已断开配对（收音机已失效）",
 	"msg.radio-smile.walkman.unpaired_manual": "在收音机上换台，随身听已断开配对",

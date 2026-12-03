@@ -94,12 +94,20 @@ public class RadioScreen extends Screen {
 	private final net.minecraft.core.BlockPos blockPos;
 
 	/**
-	 * 打开界面时该方块原本的频道。
+	 * 打开界面时该方块原本的频道（会被「已配对时跟随方块」刷新）。
 	 *
 	 * <p>用于判断「用户到底有没有换台」：确认时如果选择与原频道一致，
 	 * 就什么都不做，避免无谓地拆掉正在播的流重连（网络流重连要 1 秒）。
 	 */
-	private final String originalStationId;
+	private String originalStationId;
+
+	/**
+	 * 玩家是否在列表里动过选择（点选 / 滚轮 / 方向键）。
+	 *
+	 * <p>动过之后就不能再被「跟随方块频道」「服务端回填」拉回去——
+	 * 那是他正在进行的换台操作；确认时也据此判断是否真的换了台。
+	 */
+	private boolean selectionDirty;
 
 	public RadioScreen(String currentStationId, net.minecraft.core.BlockPos blockPos) {
 		this(currentStationId, blockPos, Component.translatable("gui.radio-smile.radio.title"));
@@ -291,6 +299,16 @@ public class RadioScreen extends Screen {
 		if (this.blockPos == null) {
 			return false;
 		}
+		// <b>服务端权威状态优先</b>：界面的「已配对」严格等于
+		// 「服务端认为我的随身听配对的就是这台」。
+		//
+		// 早期直接读方块的 walkman_owner：一旦方块上残留一条孤儿 owner
+		// （服务端曾把刚配好的机器误判成「已失效」而解除配对，却没清方块标记），
+		// 按钮就会永久变灰、连点都点不了，退出重进也一样。
+		if (radiosmile.client.radio.ClientRadioNetwork.walkmanPairStateKnown()) {
+			return radiosmile.client.radio.ClientRadioNetwork.isWalkmanPairedTo(this.blockPos);
+		}
+		// 旧服务端（没有下发配对状态）：退化为读方块上的 owner 标记
 		net.minecraft.client.Minecraft client = net.minecraft.client.Minecraft.getInstance();
 		if (client.player == null || client.level == null) {
 			return false;
@@ -344,6 +362,41 @@ public class RadioScreen extends Screen {
 	}
 
 	/**
+	 * 已配对时跟随方块的频道。
+	 *
+	 * <p>配对会把随身听选中的台写进方块；界面必须跟着变，否则会出现两个毛病：
+	 * <ol>
+	 *   <li>配对完成后界面还显示旧的台，看不到随身听到底选了哪个；</li>
+	 *   <li>更糟的是点确认时客户端用「selectedId vs originalStationId」判断，
+	 *       两者不一致就被当成换台发出去，服务端随即解除配对——
+	 *       玩家只是点了个确认，配对就没了。</li>
+	 * </ol>
+	 *
+	 * <p>玩家一旦在列表里点选（{@link #selectionDirty}），就不再拉回：
+	 * 那正是他准备换台的操作。
+	 */
+	private void syncStationFromPairedBlock() {
+		if (this.blockPos == null || this.selectionDirty || !this.isPairedWithMe()) {
+			return;
+		}
+		net.minecraft.client.Minecraft client = net.minecraft.client.Minecraft.getInstance();
+		if (client.level == null || !client.level.isLoaded(this.blockPos)
+				|| !(client.level.getBlockEntity(this.blockPos)
+						instanceof radiosmile.block.entity.RadioBlockEntity be)) {
+			return;
+		}
+		String station = be.getStation();
+		if (station.equals(this.selectedId)) {
+			// 始终让基准追上真相：确认时的「有没有换台」以它为准
+			this.originalStationId = station;
+			return;
+		}
+		this.selectedId = station;
+		this.originalStationId = station;
+		this.ensureSelectedVisible();
+	}
+
+	/**
 	 * 界面标题。
 	 *
 	 * <p>收音机被自己的随身听配对后，标题追加「（@玩家名 的随身听）」，
@@ -368,9 +421,10 @@ public class RadioScreen extends Screen {
 				|| (this.shown.isEmpty() && ClientRadioData.isLoaded())) {
 			this.rebuild();
 		}
-		// 方块同步包随时可能到达（手动操作断开配对、随身听调音量）
+		// 方块同步包随时可能到达（手动操作断开配对、随身听调音量/换台）
 		this.refreshPairButton();
 		this.syncVolumeFromPairedWalkman();
+		this.syncStationFromPairedBlock();
 	}
 
 	/**
@@ -454,9 +508,16 @@ public class RadioScreen extends Screen {
 
 	/**
 	 * 用服务端返回的值刷新当前高亮的频道（随身听界面回填玩家 NBT 里的选择）。
+	 *
+	 * <p>玩家已经在列表里动过选择时不覆盖：服务端会因为「收音机侧的调音量」
+	 * 回推状态，那不应该把用户正在挑选的项打回去。
 	 */
 	protected void applySelectedStation(String stationId) {
+		if (this.selectionDirty) {
+			return;
+		}
 		this.selectedId = stationId == null ? "" : stationId;
+		this.originalStationId = this.selectedId;
 		this.ensureSelectedVisible();
 	}
 
@@ -641,6 +702,7 @@ public class RadioScreen extends Screen {
 					String clicked = this.shown.get(index).id();
 					// 再次点击已选中的项 = 取消选择（空置），便于「不选任何台」
 					this.selectedId = clicked.equals(this.selectedId) ? "" : clicked;
+					this.selectionDirty = true;
 					return true;
 				}
 			}
@@ -691,6 +753,7 @@ public class RadioScreen extends Screen {
 			index = Math.floorMod(index + delta, this.shown.size());
 		}
 		this.selectedId = this.shown.get(index).id();
+		this.selectionDirty = true;
 		this.ensureSelectedVisible();
 	}
 

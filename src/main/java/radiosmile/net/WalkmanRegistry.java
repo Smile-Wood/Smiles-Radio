@@ -6,10 +6,15 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.Level;
 
 import radiosmile.SmileSRadio;
 import radiosmile.block.entity.RadioBlockEntity;
@@ -65,6 +70,8 @@ public final class WalkmanRegistry {
 	/** 玩家 NBT 上的随身听根标签。 */
 	public static final String TAG_ROOT = "Walkman";
 	private static final String TAG_POS = "Pos";
+	/** 配对方块所在维度（{@code ResourceLocation} 字符串）。旧存档没有这个键。 */
+	private static final String TAG_DIMENSION = "Dimension";
 	private static final String TAG_STATION = "Station";
 	private static final String TAG_VOLUME = "Volume";
 
@@ -82,6 +89,15 @@ public final class WalkmanRegistry {
 	private static final class State {
 		/** 已配对的收音机坐标；{@code null} = 未绑定。 */
 		volatile BlockPos pos;
+		/**
+		 * 配对方块所在维度（{@code "minecraft:overworld"} 这种 id）。
+		 *
+		 * <p><b>必须记</b>：方块坐标只在维度内唯一，而玩家会跨维度走动。
+		 * 没有它就无法区分「方块被拆了」和「玩家正在别的维度」——前者要解除配对，
+		 * 后者只该断开连接（待机），回到这个维度时还要自动接上。
+		 * 空串 = 旧存档没记过，按玩家当前维度处理。
+		 */
+		volatile String dimension = "";
 		/** 当前选台（空串 = 未选择）。 */
 		volatile String station = "";
 		/** 随身听侧的音量（配对后同步给收音机）。 */
@@ -121,6 +137,7 @@ public final class WalkmanRegistry {
 			int[] xyz = root.getIntArray(TAG_POS);
 			if (xyz.length == 3) {
 				state.pos = new BlockPos(xyz[0], xyz[1], xyz[2]);
+				state.dimension = root.contains(TAG_DIMENSION) ? root.getString(TAG_DIMENSION) : "";
 				// 刚读档 = 连接还没建立：上次下线已经把收音机复位成待机了，
 				// 必须由上线后的重连把它切回去，不能默认「已连接」跳过同步。
 				state.connected = false;
@@ -144,6 +161,9 @@ public final class WalkmanRegistry {
 		if (state.pos != null) {
 			root.putIntArray(TAG_POS,
 					new int[]{state.pos.getX(), state.pos.getY(), state.pos.getZ()});
+			if (state.dimension != null && !state.dimension.isBlank()) {
+				root.putString(TAG_DIMENSION, state.dimension);
+			}
 		}
 		if (!state.station.isBlank()) {
 			root.putString(TAG_STATION, state.station);
@@ -155,12 +175,19 @@ public final class WalkmanRegistry {
 	// ---------------------------------------------------------------- 操作入口
 
 	/**
-	 * 回随身听自身状态（选台 + 音量）。主线程调用。
+	 * 回随身听自身状态（选台 + 音量 + <b>配对方块</b>）。主线程调用。
 	 *
 	 * <p>随身听的选择存在玩家 NBT 里，客户端进世界时一无所知：
 	 * <b>进世界时就响应客户端的查询</b>（头戴耳机等「不需要打开界面」的
 	 * 功能也依赖这两个值），打开界面时再对齐一次。
-	 * 配对关系<b>不</b>走这条通道：它从方块实体的 {@code walkman_owner} 直接读。
+	 *
+	 * <p><b>配对关系也在这里下发</b>（末尾追加的 {@code pos + dimension}）：
+	 * 界面据此判断「这台机器是不是我的随身听配对的」。早期它直接读方块的
+	 * {@code walkman_owner}，一旦方块上留下一条孤儿 owner（服务端曾经误判
+	 * 「方块已失效」而未清方块标记），按钮就会永久灰掉、点不动——
+	 * 走服务端权威状态就不会被方块上的脏数据困住。
+	 * 追加在既有字段之后、客户端按「还有没有可读字节」判断，
+	 * 因此新客户端连旧服务端仍然正常（退化为读 owner）。
 	 */
 	public static void queryState(ServerPlayer player) {
 		if (player == null || player.hasDisconnected()) {
@@ -175,6 +202,9 @@ public final class WalkmanRegistry {
 				new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
 		buf.writeUtf(state.station);
 		buf.writeFloat(state.volume);
+		BlockPos pos = state.pos;
+		buf.writeBlockPos(pos == null ? BlockPos.ZERO : pos);
+		buf.writeUtf(state.dimension == null ? "" : state.dimension);
 		net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking
 				.send(player, RadioNetworking.S2C_WALKMAN_STATE, buf);
 	}
@@ -195,7 +225,7 @@ public final class WalkmanRegistry {
 		State state = stateOf(player);
 		state.volume = Math.max(0.0F, Math.min(1.0F, volume));
 		if (state.pos != null) {
-			applyVolume(player, state.pos, state.volume);
+			applyVolume(player, state, state.volume);
 		}
 	}
 
@@ -223,24 +253,27 @@ public final class WalkmanRegistry {
 		String myId = player.getUUID().toString();
 		// 换绑：先把旧方块上的 owner 清掉，否则旧机器会一直显示"已配对"
 		if (state.pos != null && !state.pos.equals(pos)) {
-			releaseBlock(player, state.pos, true);
+			releaseBlock(player, state, state.pos, true);
 		}
 		// 接管：这台机器如果被别人的随身听占着，把对方的玩家侧绑定清掉
 		if (player.level().getBlockEntity(pos) instanceof RadioBlockEntity be) {
 			String owner = be.getWalkmanOwner();
 			if (!owner.isBlank() && !owner.equals(myId)) {
-				releasePlayerByOwner(player.getServer(), owner, pos);
+				releasePlayerByOwner(player.getServer(), owner, pos, player.level().dimension());
 			}
 			be.setWalkmanOwner(myId);
 		}
 		state.pos = pos.immutable();
+		state.dimension = dimensionOf(player);
 		state.connected = true;
 		SmileSRadio.LOGGER.info("玩家 {} 的随身听已配对收音机 @{}",
 				player.getName().getString(), pos);
 		message(player, "msg.radio-smile.walkman.paired");
 		// 配对即同步一次随身听的全部数据：频道 + 音量（两者与方块 NBT 同构）
 		applyStation(player, state);
-		applyVolume(player, state.pos, state.volume);
+		applyVolume(player, state, state.volume);
+		// 回推配对状态：界面据此把按钮置灰、标题加上归属
+		queryState(player);
 		return true;
 	}
 
@@ -265,7 +298,8 @@ public final class WalkmanRegistry {
 			// 没配对，或者配的是另一台：这次操作与随身听无关
 			return;
 		}
-		if (!(player.level().getBlockEntity(pos) instanceof RadioBlockEntity be)) {
+		RadioBlockEntity be = blockEntityAt(player, state, pos);
+		if (be == null) {
 			return;
 		}
 		String next = stationId == null ? "" : stationId;
@@ -273,12 +307,15 @@ public final class WalkmanRegistry {
 			// 没换台：不动配对（否则点开界面确认一下就把配对弄丢了）
 			return;
 		}
+		releaseBlock(player, state, pos, false);
 		state.pos = null;
 		state.connected = true;
-		releaseBlock(player, pos, false);
+		state.dimension = "";
 		SmileSRadio.LOGGER.info("玩家 {} 在收音机 @{} 上换台，随身听配对已断开",
 				player.getName().getString(), pos);
 		message(player, "msg.radio-smile.walkman.unpaired_manual");
+		// 回推：界面把按钮恢复成「配对随身听」、去掉标题后缀
+		queryState(player);
 	}
 
 	/**
@@ -343,10 +380,11 @@ public final class WalkmanRegistry {
 		}
 		BlockPos pos = state.pos;
 		state.connected = false;
-		// 只让收音机空选（先拆订阅再清 NBT），owner 留给主人回来时认领
-		clearChannel(player, pos);
-		SmileSRadio.LOGGER.info("玩家 {} 下线，收音机 @{} 进入待机（配对保留）",
-				player.getName().getString(), pos);
+		// 只让收音机空选（先拆订阅再清 NBT），owner 留给主人回来时认领。
+		// 用<b>记录维度</b>找方块：玩家可能是在别的维度下线/上线的。
+		clearChannel(player, state, pos);
+		SmileSRadio.LOGGER.info("玩家 {} 下线，收音机 @{}（{}）进入待机（配对保留）",
+				player.getName().getString(), pos, state.dimension);
 	}
 
 	/**
@@ -370,11 +408,17 @@ public final class WalkmanRegistry {
 			BlockPos pos = state.pos;
 			// 新会话：先按「未连接」算，由下面的判定决定立刻接上还是继续待机
 			state.connected = false;
-			if (!(player.level().getBlockEntity(pos) instanceof RadioBlockEntity be)
-					|| !isOwner(be, player)) {
-				unpairLost(player, pos);
-			} else if (withinRange(player, pos)) {
-				reconnect(player, pos);
+			ServerLevel level = levelOf(player, state);
+			// 只有「维度存在且区块已加载」才是确定信息；否则一律保持待机，
+			// 等玩家走近 / 区块加载后由巡检接上（绝不能把"看不到"当成"被拆了"）。
+			if (level != null && level.isLoaded(pos)) {
+				boolean stillOwner = level.getBlockEntity(pos) instanceof RadioBlockEntity be
+						&& isOwner(be, player);
+				if (!stillOwner) {
+					unpairLost(player, pos);
+				} else if (reachable(player, state)) {
+					reconnect(player, pos);
+				}
 			}
 		}
 		queryState(player);
@@ -385,18 +429,17 @@ public final class WalkmanRegistry {
 	/**
 	 * 巡检连接状态（推送线程周期调用，约 2 秒一次）。
 	 *
-	 * <p>判定按蓝牙的两层语义分三种情况：
-	 * <ol>
-	 *   <li><b>方块不再归自己</b>（被拆 / 被接管）→ 解除配对，只清玩家侧；</li>
-	 *   <li><b>超出 15 格</b> → 只<b>断开连接</b>：收音机空选，配对与两端 NBT
-	 *       都保留。这正是蓝牙的 supervision timeout：走出范围掉连接，
-	 *       但设备仍是"已配对"；</li>
-	 *   <li><b>回到范围内</b> → <b>自动重连</b>：把随身听的选台与音量重新写回
-	 *       那台收音机，玩家不需要再按一次配对。</li>
-	 * </ol>
-	 *
-	 * <p>只做只读判定，写操作全部回主线程；回主线程后<b>重新校验</b>一次，
-	 * 避免「判定时超距、执行前又走回来」被误处理。
+	 * <p><b>只做一件只读的事：把「需要检查的玩家 + 坐标」丢回主线程。</b>
+	 * 世界读取（区块、方块实体）一律在主线程做——这里曾经直接在推送线程
+	 * 调 {@code level.getBlockEntity(pos)} 并读 {@code walkman_owner}，
+	 * 结果是<b>刚配对好的机器在 1 秒内被判成「方块已失效」并解除配对</b>
+	 * （日志实锤：配对与「配对已失效」是同一秒的两行）。原因有两层：
+	 * <ul>
+	 *   <li>{@code LevelChunk} 的方块实体表不是并发结构，跨线程读不可靠；</li>
+	 *   <li>{@code walkman_owner} 当时不是 {@code volatile}，没有 happens-before，
+	 *       推送线程可能一直看到旧值 {@code ""}。</li>
+	 * </ul>
+	 * 每 2 秒每位在线玩家一次 {@code execute}，开销可以忽略。
 	 */
 	public static void sweep() {
 		MinecraftServer current = server;
@@ -416,24 +459,50 @@ public final class WalkmanRegistry {
 				continue;
 			}
 			BlockPos pos = state.pos;
-			if (player.hasDisconnected() || !player.level().isLoaded(pos)) {
-				continue;
+			try {
+				current.execute(() -> checkConnection(player, pos));
+			} catch (Throwable t) {
+				// 服务端正在关闭：下一轮也没了，忽略
+				return;
 			}
-			boolean stillOwner = player.level().getBlockEntity(pos) instanceof RadioBlockEntity be
-					&& isOwner(be, player);
-			if (!stillOwner) {
-				current.execute(() -> unpairLost(player, pos));
-				continue;
-			}
-			boolean inRange = withinRange(player, pos);
-			if (inRange == state.connected) {
-				continue;
-			}
-			if (inRange) {
-				current.execute(() -> reconnect(player, pos));
-			} else {
-				current.execute(() -> disconnect(player, pos));
-			}
+		}
+	}
+
+	/**
+	 * 检查一条配对是否仍然成立，并按需重连 / 断开 / 解绑。<b>主线程调用。</b>
+	 *
+	 * <p>判定顺序：
+	 * <ol>
+	 *   <li>维度取不到、或方块所在区块没加载 → <b>状态未知，保持现状</b>
+	 *       （绝不能把「看不到」当成「被拆了」——那会白白解除配对）；</li>
+	 *   <li>方块已不是收音机 / 已归别人 → 解除配对（玩家侧）；</li>
+	 *   <li>够得着（同维度且 15 格内）↔ {@code connected} 不一致 → 重连或断开。</li>
+	 * </ol>
+	 */
+	private static void checkConnection(ServerPlayer player, BlockPos pos) {
+		State state = STATES.get(player.getUUID());
+		if (state == null || state.pos == null || !state.pos.equals(pos)) {
+			return;
+		}
+		if (player.hasDisconnected()) {
+			return;
+		}
+		ServerLevel level = levelOf(player, state);
+		if (level == null || !level.isLoaded(pos)) {
+			return;
+		}
+		if (!(level.getBlockEntity(pos) instanceof RadioBlockEntity be) || !isOwner(be, player)) {
+			unpairLost(player, pos);
+			return;
+		}
+		boolean reachable = reachable(player, state);
+		if (reachable == state.connected) {
+			return;
+		}
+		if (reachable) {
+			reconnect(player, pos);
+		} else {
+			disconnect(player, pos);
 		}
 	}
 
@@ -445,15 +514,17 @@ public final class WalkmanRegistry {
 		}
 		state.pos = null;
 		state.connected = true;
+		state.dimension = "";
 		SmileSRadio.LOGGER.info("玩家 {} 的随身听与收音机 @{} 的配对已失效（方块变更或已被接管）",
 				player.getName().getString(), pos);
 		message(player, "msg.radio-smile.walkman.lost");
+		queryState(player);
 	}
 
 	/**
-	 * 超出连接距离：断开连接，收音机空选，<b>配对保留</b>。主线程调用。
+	 * 够不着（超距 / <b>跨维度</b>）：断开连接，收音机空选，<b>配对保留</b>。主线程调用。
 	 *
-	 * <p>与蓝牙一致：掉的是链路，不是绑定。玩家走回来时
+	 * <p>与蓝牙一致：掉的是链路，不是绑定。玩家走回来（或回到这个维度）时
 	 * {@link #reconnect} 会把频道与音量重新同步过去。
 	 */
 	private static void disconnect(ServerPlayer player, BlockPos pos) {
@@ -461,15 +532,15 @@ public final class WalkmanRegistry {
 		if (state == null || state.pos == null || !state.pos.equals(pos) || !state.connected) {
 			return;
 		}
-		if (withinRange(player, pos)) {
+		if (reachable(player, state)) {
 			// 判定与执行之间走回来了：保持连接
 			return;
 		}
 		state.connected = false;
-		SmileSRadio.LOGGER.info("玩家 {} 超出 {} 格，随身听连接断开 @{}（配对保留）",
-				player.getName().getString(), PAIR_RANGE_S, pos);
+		SmileSRadio.LOGGER.info("玩家 {} 离配对收音机 @{} 过远（或不在同一维度），随身听连接断开（配对保留）",
+				player.getName().getString(), pos);
 		// 镜像源已经不在身边：收音机空选，但不动 walkman_owner
-		clearChannel(player, pos);
+		clearChannel(player, state, pos);
 		message(player, "msg.radio-smile.walkman.disconnected");
 	}
 
@@ -479,26 +550,32 @@ public final class WalkmanRegistry {
 		if (state == null || state.pos == null || !state.pos.equals(pos) || state.connected) {
 			return;
 		}
-		if (!withinRange(player, pos)) {
+		if (!reachable(player, state)) {
 			return;
 		}
 		state.connected = true;
-		SmileSRadio.LOGGER.info("玩家 {} 回到 {} 格内，随身听自动重连 @{}",
-				player.getName().getString(), PAIR_RANGE_S, pos);
+		SmileSRadio.LOGGER.info("玩家 {} 回到配对收音机 @{} 的连接范围，随身听自动重连",
+				player.getName().getString(), pos);
 		applyStation(player, state);
-		applyVolume(player, pos, state.volume);
+		applyVolume(player, state, state.volume);
 		message(player, "msg.radio-smile.walkman.reconnected");
 	}
 
 	// ---------------------------------------------------------------- 同步实现
 
-	/** 把随身听的选台同步给配对的收音机。主线程调用。 */
+	/**
+	 * 把随身听的选台同步给配对的收音机。主线程调用。
+	 *
+	 * <p>方块按<b>配对时的维度</b>取：只要这个维度还在、区块已加载就能写，
+	 * 不需要玩家正站在那里（配对动作本身已经校验过距离）。
+	 */
 	private static void applyStation(ServerPlayer player, State state) {
 		BlockPos pos = state.pos;
-		if (pos == null || !withinRange(player, pos)) {
+		if (pos == null) {
 			return;
 		}
-		if (!(player.level().getBlockEntity(pos) instanceof RadioBlockEntity be) || !isOwner(be, player)) {
+		RadioBlockEntity be = blockEntityAt(player, state, pos);
+		if (be == null || !isOwner(be, player)) {
 			return;
 		}
 		String selection = state.station;
@@ -521,11 +598,9 @@ public final class WalkmanRegistry {
 	}
 
 	/** 把音量写进配对收音机的 NBT（客户端经方块同步自动应用）。主线程调用。 */
-	private static void applyVolume(ServerPlayer player, BlockPos pos, float volume) {
-		if (!withinRange(player, pos)) {
-			return;
-		}
-		if (player.level().getBlockEntity(pos) instanceof RadioBlockEntity be && isOwner(be, player)) {
+	private static void applyVolume(ServerPlayer player, State state, float volume) {
+		RadioBlockEntity be = blockEntityAt(player, state, state.pos);
+		if (be != null && isOwner(be, player)) {
 			be.setVolume(volume);
 		}
 	}
@@ -533,17 +608,13 @@ public final class WalkmanRegistry {
 	/**
 	 * 只让收音机空选（先拆订阅再清 NBT 频道），<b>不动占用标记</b>。
 	 *
-	 * <p>超距断开专用：链路断了要停播，但配对还在，owner 必须保留
-	 * 才能在走回来时自动重连。主线程调用。
+	 * <p>断开（超距 / 跨维度）与下线待机专用：链路断了要停播，但配对还在，
+	 * owner 必须保留才能在回去时自动重连。
+	 * 方块按<b>配对维度</b>取，因此玩家在别的维度下线也能把机器停掉。主线程调用。
 	 */
-	private static void clearChannel(ServerPlayer player, BlockPos pos) {
-		if (pos == null || !player.level().isLoaded(pos)) {
-			return;
-		}
-		if (!(player.level().getBlockEntity(pos) instanceof RadioBlockEntity be)) {
-			return;
-		}
-		if (!isOwner(be, player)) {
+	private static void clearChannel(ServerPlayer player, State state, BlockPos pos) {
+		RadioBlockEntity be = blockEntityAt(player, state, pos);
+		if (be == null || !isOwner(be, player)) {
 			return;
 		}
 		// 先拆订阅（防止推送线程把旧频道写回 NBT），再清 NBT
@@ -560,24 +631,21 @@ public final class WalkmanRegistry {
 	 * 否则超距判断的滞后窗口会把别人刚接管的收音机空选掉。
 	 * 主线程调用。
 	 */
-	private static void releaseBlock(ServerPlayer player, BlockPos pos, boolean alsoEmptyChannel) {
-		if (pos == null || !player.level().isLoaded(pos)) {
-			return;
-		}
-		if (!(player.level().getBlockEntity(pos) instanceof RadioBlockEntity be)) {
-			return;
-		}
-		if (!isOwner(be, player)) {
+	private static void releaseBlock(ServerPlayer player, State state, BlockPos pos,
+			boolean alsoEmptyChannel) {
+		RadioBlockEntity be = blockEntityAt(player, state, pos);
+		if (be == null || !isOwner(be, player)) {
 			return;
 		}
 		be.setWalkmanOwner("");
 		if (alsoEmptyChannel) {
-			clearChannel(player, pos);
+			clearChannel(player, state, pos);
 		}
 	}
 
 	/** 接管配对时，把原 owner 玩家侧的绑定清掉。主线程调用。 */
-	private static void releasePlayerByOwner(MinecraftServer current, String ownerId, BlockPos pos) {
+	private static void releasePlayerByOwner(MinecraftServer current, String ownerId, BlockPos pos,
+			ResourceKey<Level> dimension) {
 		UUID ownerUuid;
 		try {
 			ownerUuid = UUID.fromString(ownerId);
@@ -589,16 +657,98 @@ public final class WalkmanRegistry {
 		if (ownerState == null || ownerState.pos == null || !ownerState.pos.equals(pos)) {
 			return;
 		}
+		// 同坐标不同维度是另一台机器：别把别人的配对清掉
+		String dimId = dimension == null ? "" : dimension.location().toString();
+		if (ownerState.dimension != null && !ownerState.dimension.isBlank()
+				&& !ownerState.dimension.equals(dimId)) {
+			return;
+		}
 		ownerState.pos = null;
-		SmileSRadio.LOGGER.info("收音机 @{} 被接管，已断开原配对玩家 {}",
-				pos, ownerId);
+		ownerState.dimension = "";
+		SmileSRadio.LOGGER.info("收音机 @{}（{}）被接管，已断开原配对玩家 {}",
+				pos, dimId, ownerId);
 		if (current == null) {
 			return;
 		}
 		ServerPlayer other = current.getPlayerList().getPlayer(ownerUuid);
 		if (other != null) {
 			message(other, "msg.radio-smile.walkman.taken");
+			// 他的配对已被顶掉：回推一次，界面按钮立刻恢复可点
+			queryState(other);
 		}
+	}
+
+	// ---------------------------------------------------------------- 维度与位置
+
+	/** 玩家当前所在维度的 id（{@code "minecraft:overworld"} 这种形式）。 */
+	private static String dimensionOf(ServerPlayer player) {
+		return player.level().dimension().location().toString();
+	}
+
+	/**
+	 * 配对坐标所在的维度。
+	 *
+	 * <p>{@link State#dimension} 为空（旧存档没记过）时退回玩家当前维度——
+	 * 那正是旧版本唯一可能的语义，行为保持不变。
+	 *
+	 * @return 维度 id；解析不出来时返回 {@code null}
+	 */
+	private static ResourceKey<Level> dimensionKey(State state) {
+		if (state.dimension == null || state.dimension.isBlank()) {
+			return null;
+		}
+		try {
+			return ResourceKey.create(Registries.DIMENSION,
+					new ResourceLocation(state.dimension));
+		} catch (RuntimeException e) {
+			// 脏数据（存档被手改过）：当作没记，退回玩家当前维度
+			return null;
+		}
+	}
+
+	/** 配对坐标所在的 {@link ServerLevel}；取不到返回 {@code null}。 */
+	private static ServerLevel levelOf(ServerPlayer player, State state) {
+		ResourceKey<Level> key = dimensionKey(state);
+		if (key == null) {
+			return player.serverLevel();
+		}
+		MinecraftServer current = player.getServer();
+		return current == null ? null : current.getLevel(key);
+	}
+
+	/**
+	 * 取出配对坐标上的方块实体。
+	 *
+	 * <p><b>只认配对维度里的方块</b>：坐标跨维度会撞车（各维度都有 (0,64,0)），
+	 * 用玩家当前维度去找会找到别人家的收音机。维度不可用或区块没加载时返回
+	 * {@code null}——调用方必须把它当「暂时看不到」，不能当「已被拆掉」。
+	 */
+	private static RadioBlockEntity blockEntityAt(ServerPlayer player, State state, BlockPos pos) {
+		if (pos == null) {
+			return null;
+		}
+		ServerLevel level = levelOf(player, state);
+		if (level == null || !level.isLoaded(pos)) {
+			return null;
+		}
+		return level.getBlockEntity(pos) instanceof RadioBlockEntity be ? be : null;
+	}
+
+	/**
+	 * 是否「够得着」配对的那台机器：<b>同一维度 且</b> 在 15 格内。
+	 *
+	 * <p>跨维度时距离没有意义（不同维度的坐标系互相独立），一律按够不着处理：
+	 * 连接断开、机器进入待机，配对保留。
+	 */
+	private static boolean reachable(ServerPlayer player, State state) {
+		if (state.pos == null) {
+			return false;
+		}
+		if (state.dimension != null && !state.dimension.isBlank()
+				&& !state.dimension.equals(dimensionOf(player))) {
+			return false;
+		}
+		return withinRange(player, state.pos);
 	}
 
 	// ---------------------------------------------------------------- 工具
