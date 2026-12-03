@@ -487,12 +487,14 @@ public final class ClientRadioNetwork {
 		if (client.level == null) {
 			return;
 		}
-		// <b>网络电台真没信号了：左下角闪一条红色「找不到信号源！」（最多 2 秒）。</b>
+		// <b>网络电台没信号：弹一条红色「与电台的信号丢失」。</b>
 		//
-		// 判据就用这里拿到的「显示状态」：TIMEOUT 在 {@link #displayStatusFor}
-		// 里已经收窄成「网络电台 + 数据超时」，本地文件/自定义电台不会走到这。
+		// 判据与屏幕 NOSIGNAL 完全同一份：走到这里的 status 已经是
+		// {@link #displayStatusFor} 收窄后的「显示状态」——非 OK 就意味着
+		// 方块屏幕此刻会亮 NOSIGNAL（TIMEOUT 断流 / UNKNOWN_STATION 频道失效）。
+		// 「能显示就弹消息」：屏幕亮与消息弹，永远同进退。
 		// 耳机通道（虚拟坐标）不报——那不是"信号源"，只是没戴上/没配对。
-		if (status == radiosmile.net.AudioStatus.TIMEOUT
+		if (status != radiosmile.net.AudioStatus.OK
 				&& !radiosmile.net.RadioNetworking.isHeadphonesPos(pos)) {
 			radiosmile.client.hud.WalkmanHud.showSignalLost();
 		}

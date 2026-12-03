@@ -69,7 +69,7 @@ public final class WalkmanHud {
 		HudBridge.show(text, durationMs);
 	}
 
-	/** 网络电台收不到上游：红色「找不到信号源！」。本地文件不该报这个。 */
+	/** 网络电台收不到上游：红色「与电台的信号丢失」。本地文件不该报这个。 */
 	public static void showSignalLost() {
 		long now = System.currentTimeMillis();
 		if (now - signalLostAt < SIGNAL_LOST_COOLDOWN_MS) {
@@ -77,7 +77,7 @@ public final class WalkmanHud {
 		}
 		signalLostAt = now;
 		show(HudIcon.NONE,
-				Component.translatable("hud.radio-smile.no_signal").withStyle(ChatFormatting.RED),
+				Component.translatable("hud.radio-smile.signal_lost").withStyle(ChatFormatting.RED),
 				(int) DWELL_MS);
 	}
 

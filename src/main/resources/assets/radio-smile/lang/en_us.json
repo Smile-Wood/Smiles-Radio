@@ -35,7 +35,7 @@
 	"hud.radio-smile.weak": "Weak connection to the radio",
 	"hud.radio-smile.reconnected": "Reconnected to the radio",
 	"hud.radio-smile.lost": "Connection lost",
-	"hud.radio-smile.no_signal": "No signal source!",
+	"hud.radio-smile.signal_lost": "Radio signal lost",
 	"hud.radio-smile.magiclink": "MagicLinked %s config(s)",
 	"config.radio-smile.title": "Radio Settings",
 	"config.radio-smile.tab.stream": "Audio Stream",

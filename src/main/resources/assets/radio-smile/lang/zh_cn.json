@@ -35,7 +35,7 @@
 	"hud.radio-smile.weak": "与收音机的信号连接较弱",
 	"hud.radio-smile.reconnected": "已自动连接配对的收音机",
 	"hud.radio-smile.lost": "连接丢失",
-	"hud.radio-smile.no_signal": "找不到信号源！",
+	"hud.radio-smile.signal_lost": "与电台的信号丢失",
 	"hud.radio-smile.magiclink": "MagicLink了 %s 个配置",
 	"config.radio-smile.title": "收音机设置",
 	"config.radio-smile.tab.stream": "音频流",
