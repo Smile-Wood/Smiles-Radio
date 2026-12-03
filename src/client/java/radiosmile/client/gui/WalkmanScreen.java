@@ -34,6 +34,9 @@ public class WalkmanScreen extends RadioScreen {
 	public void applyServerState(String stationId, float volume) {
 		this.applySelectedStation(stationId);
 		this.applyVolumeValue(volume);
+		// 配对关系可能在这一包里变了（自己点了断开 / 被别的机器接管 / 走远断连），
+		// 按钮的可用状态要跟着走——否则断开成功了按钮还亮着，会让人以为没生效。
+		this.refreshUnpairButton();
 	}
 
 	/** 当前玩家名；进世界前不会打开本界面，取不到时给空串兜底。 */

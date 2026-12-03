@@ -78,6 +78,8 @@ public class RadioScreen extends Screen {
 	private Button confirmButton;
 	/** 左上角「配对随身听」按钮；无方块界面（随身听）为 {@code null}。 */
 	private Button pairButton;
+	/** 左上角「断开连接」按钮；只有随身听界面（无方块）才有，其余为 {@code null}。 */
+	private Button unpairButton;
 
 	private String selectedId = "";
 	private int scroll;
@@ -205,6 +207,22 @@ public class RadioScreen extends Screen {
 					.bounds(pairX, 25, pairWidth, 18).build();
 			this.addRenderableWidget(this.pairButton);
 			this.refreshPairButton();
+		} else {
+			// 随身听界面：同一个位置（左上角，与搜索框同一行）放「断开连接」。
+			//
+			// 位置是刻意的——收音机界面那里是「配对随身听」，两个界面共用同一套
+			// 布局，同一个位置放「配对 / 断开」这对相反动作，玩家不用重新找。
+			//
+			// 未配对时置灰而不是隐藏：按钮消失会让人以为界面坏了；
+			// 灰着的按钮本身就在说明「现在没有连接可断」。
+			int unpairWidth = 80;
+			int unpairX = Math.max(4, this.listLeft - unpairWidth - 4);
+			this.unpairButton = Button.builder(
+					Component.translatable("gui.radio-smile.walkman.disconnect"),
+					b -> radiosmile.client.radio.ClientRadioNetwork.unpairWalkman())
+					.bounds(unpairX, 25, unpairWidth, 18).build();
+			this.addRenderableWidget(this.unpairButton);
+			this.refreshUnpairButton();
 		}
 
 		// 频道完全取自本方块：方块没设频道就是空置。
@@ -336,6 +354,23 @@ public class RadioScreen extends Screen {
 		boolean paired = this.isPairedWithMe();
 		this.pairButton.active = !paired;
 		this.pairButton.setMessage(this.pairButtonLabel());
+	}
+
+	/**
+	 * 刷新「断开连接」的可用状态：<b>有配对才可点</b>。
+	 *
+	 * <p>判的是「配过对没有」（{@code isWalkmanPaired}，不看维度、不看距离）：
+	 * 走出 15 格只是连接断了，配对还在——那种状态下按一下照样该能解绑，
+	 * 否则玩家得先走回去才能断开，正是这个按钮要解决的问题。
+	 *
+	 * <p>服务端每次回推 {@code S2C_WALKMAN_STATE} 后都会走到这里
+	 * （见 {@code WalkmanScreen#applyServerState}），所以断开成功后按钮会立刻变灰。
+	 */
+	protected void refreshUnpairButton() {
+		if (this.unpairButton == null) {
+			return;
+		}
+		this.unpairButton.active = radiosmile.client.radio.ClientRadioNetwork.isWalkmanPaired();
 	}
 
 	/**

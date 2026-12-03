@@ -750,6 +750,20 @@ public final class ClientRadioNetwork {
 		ClientPlayNetworking.send(RadioNetworking.C2S_WALKMAN_PAIR, buf);
 	}
 
+	/**
+	 * 主动断开随身听与收音机的连接（随身听界面上的按钮）。
+	 *
+	 * <p>不带坐标：服务端只认「这个玩家自己那条配对」，
+	 * 客户端不需要、也不该告诉它该断哪一台。
+	 */
+	public static void unpairWalkman() {
+		if (!ClientPlayNetworking.canSend(RadioNetworking.C2S_WALKMAN_UNPAIR)) {
+			return;
+		}
+		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+		ClientPlayNetworking.send(RadioNetworking.C2S_WALKMAN_UNPAIR, buf);
+	}
+
 	public static void selectStation(String stationId, net.minecraft.core.BlockPos pos) {
 		if (!ClientPlayNetworking.canSend(RadioNetworking.C2S_SELECT_STATION)) {
 			return;

@@ -1,0 +1,22 @@
+{
+	"type": "radio-smile:headphones_nc",
+	"category": "redstone",
+	"pattern": [
+		"=#=",
+		"#W#"
+	],
+	"key": {
+		"=": {
+			"item": "minecraft:iron_ingot"
+		},
+		"#": {
+			"item": "minecraft:redstone"
+		},
+		"W": {
+			"tag": "minecraft:wool"
+		}
+	},
+	"result": {
+		"item": "radio-smile:headphones_nc"
+	}
+}

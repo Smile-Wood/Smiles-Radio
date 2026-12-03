@@ -40,12 +40,17 @@ public class NoiseCancellingHeadphonesItem extends DyeableArmorItem implements H
 	 * <p>不用「染色时写一次自定义名」的做法：那样玩家用铁砧改名后就再也
 	 * 回不到配色名，而且染第二次还得记得同步改。这里由颜色实时算出来，
 	 * 颜色变名字就变。
+	 *
+	 * <p><b>未染色也算「银白款」</b>：没有 {@code display.color} 时
+	 * {@link #getColor} 返回白色，贴图原样显示灰度底图，看起来就是银白。
+	 * 刚合成出来和在炼药锅里洗掉颜色都是这个状态，名字若退回不带款名的
+	 * 裸「头戴式降噪耳机」，会和「银白」对不上号。
 	 */
 	@Override
 	public Component getName(ItemStack stack) {
 		net.minecraft.world.item.DyeColor color = HeadphonesColors.colorOf(stack);
 		if (color == null) {
-			return super.getName(stack);
+			color = net.minecraft.world.item.DyeColor.WHITE;
 		}
 		return Component.translatable("item.radio-smile.headphones_nc.named",
 				HeadphonesColors.displayName(color));

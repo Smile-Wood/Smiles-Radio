@@ -112,6 +112,11 @@ public final class RadioServerNetwork {
 					server.execute(() -> WalkmanRegistry.pair(player, pos));
 				});
 
+		// 随身听界面上的「断开连接」：不认方块，只清自己这条配对
+		ServerPlayNetworking.registerGlobalReceiver(RadioNetworking.C2S_WALKMAN_UNPAIR,
+				(server, player, handler, buf, sender) ->
+						server.execute(() -> WalkmanRegistry.disconnect(player)));
+
 		// 打开随身听界面时回一次自身状态（选台 + 音量来自玩家 NBT）
 		ServerPlayNetworking.registerGlobalReceiver(RadioNetworking.C2S_WALKMAN_QUERY,
 				(server, player, handler, buf, sender) ->

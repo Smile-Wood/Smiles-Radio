@@ -14,6 +14,7 @@ import radiosmile.net.http.HttpAudioServer;
 import radiosmile.radio.RadioStationRegistry;
 import radiosmile.registry.ModBlockEntities;
 import radiosmile.registry.ModBlocks;
+import radiosmile.registry.ModCauldronInteractions;
 import radiosmile.registry.ModItemGroups;
 import radiosmile.registry.ModItems;
 import radiosmile.registry.ModRecipes;
@@ -55,6 +56,8 @@ public class SmileSRadio implements ModInitializer {
 		ModBlocks.register();
 		ModBlockEntities.register();
 		ModItems.register();
+		// 必须在物品注册之后：要拿 HEADPHONES_NC 实例往炼药锅的水交互表里塞
+		ModCauldronInteractions.register();
 		ModRecipes.register();
 		ModItemGroups.register();
 		RadioNetworking.registerServer();

@@ -1,20 +1,18 @@
 {
-	"type": "minecraft:crafting_shapeless",
-	"category": "equipment",
-	"ingredients": [
-		{
+	"type": "minecraft:crafting_shaped",
+	"category": "redstone",
+	"pattern": [
+		"=#=",
+		"# #"
+	],
+	"key": {
+		"=": {
 			"item": "minecraft:iron_ingot"
 		},
-		{
-			"item": "minecraft:leather"
-		},
-		{
-			"item": "minecraft:leather"
-		},
-		{
-			"item": "minecraft:string"
+		"#": {
+			"item": "minecraft:redstone"
 		}
-	],
+	},
 	"result": {
 		"item": "radio-smile:headphones"
 	}

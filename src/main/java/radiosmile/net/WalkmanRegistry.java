@@ -319,6 +319,40 @@ public final class WalkmanRegistry {
 	}
 
 	/**
+	 * 玩家在<b>随身听界面</b>上主动点「断开连接」。
+	 *
+	 * <p>与 {@link #onManualStation} 的分工：那一个是「在收音机上换台」带来的
+	 * <b>副作用</b>（换台 = 接管这台机器，所以配对必须断），必须先有换台动作；
+	 * 这里则是玩家<b>就是要断开</b>，不需要任何别的理由。
+	 *
+	 * <p><b>不动频道</b>：机器保留它此刻正在放的台，只是不再有 owner ——
+	 * 断开的语义是「这台不归我管了」，不是「把它关掉」。这样玩家自己听着
+	 * 不会因为点了一下按钮而突然静音，别人也能马上配过去。
+	 *
+	 * <p>幂等：本来就没配对时只回推一次状态（让界面按钮置灰），不做任何事。
+	 */
+	public static void disconnect(ServerPlayer player) {
+		if (player == null) {
+			return;
+		}
+		State state = STATES.get(player.getUUID());
+		if (state == null || state.pos == null) {
+			queryState(player);
+			return;
+		}
+		BlockPos pos = state.pos;
+		// 只清占用标记；alsoEmptyChannel = false —— 见上面「不动频道」
+		releaseBlock(player, state, pos, false);
+		state.pos = null;
+		state.connected = true;
+		state.dimension = "";
+		SmileSRadio.LOGGER.info("玩家 {} 主动断开了随身听与收音机 @{} 的配对",
+				player.getName().getString(), pos);
+		message(player, "msg.radio-smile.walkman.unpaired_by_player");
+		queryState(player);
+	}
+
+	/**
 	 * 玩家在<b>收音机界面</b>上换台。
 	 *
 	 * <p>换台意味着「玩家接管了这台收音机」，与蓝牙音箱被直接拧旋钮
