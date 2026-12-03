@@ -67,6 +67,7 @@
 	"gui.radio-smile.status.stopped": "已停止推送",
 	"gui.radio-smile.status.timeout": "数据超时",
 	"gui.radio-smile.status.unknown": "未知错误",
+	"tooltip.radio-smile.radio.style": "样式#1（宏山科学院）",
 	"item.radio-smile.headphones": "头戴式耳机",
 	"item.radio-smile.headphones_nc": "头戴式降噪耳机",
 	"item.radio-smile.headphones_nc.named": "头戴式降噪耳机（%s款）",

@@ -67,6 +67,7 @@
 	"gui.radio-smile.status.stopped": "Stopped",
 	"gui.radio-smile.status.timeout": "Data timeout",
 	"gui.radio-smile.status.unknown": "Unknown error",
+	"tooltip.radio-smile.radio.style": "Style #1 (Hongshan Academy of Sciences)",
 	"item.radio-smile.headphones": "Headphones",
 	"item.radio-smile.headphones_nc": "Noise-Cancelling Headphones",
 	"item.radio-smile.headphones_nc.named": "Noise-Cancelling Headphones (%s)",
