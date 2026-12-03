@@ -33,7 +33,7 @@
 	"msg.radio-smile.walkman.magiclink_empty": "No data to transfer from this radio",
 	"hud.radio-smile.connected": "Connected to %s",
 	"hud.radio-smile.weak": "Weak connection to the radio",
-	"hud.radio-smile.reconnected": "Automatically reconnected to the paired radio",
+	"hud.radio-smile.reconnected": "Reconnected to the radio",
 	"hud.radio-smile.lost": "Connection lost",
 	"hud.radio-smile.no_signal": "No signal source!",
 	"hud.radio-smile.magiclink": "MagicLinked %s config(s)",
