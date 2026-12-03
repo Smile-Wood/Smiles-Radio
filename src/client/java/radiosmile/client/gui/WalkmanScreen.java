@@ -47,11 +47,15 @@ public class WalkmanScreen extends RadioScreen {
 	 *
 	 * <p>除了发给服务端，这里还要<b>立刻让本机的音频跟上</b>：
 	 * <ul>
-	 *   <li>已配对：换台后马上订阅那台收音机，不等 {@code AutoSubscriber} 的 0.5 秒扫描；</li>
-	 *   <li>未配对：耳机戴着的话，耳机那条个人音源要换成新频道
-	 *       （见 {@code HeadphoneAudio#refresh}）。</li>
+	 *   <li>已配对<b>且此刻连得上</b>：换台后马上订阅那台收音机，不等
+	 *       {@code AutoSubscriber} 的 0.5 秒扫描；</li>
+	 *   <li>没配对 / 配对着但够不着（走出 15 格、换了维度）：耳机戴着的话，
+	 *       耳机那条个人音源要换成新频道（见 {@code HeadphoneAudio#refresh}）。</li>
 	 * </ul>
-	 * 服务端 {@code subscribe()} 是幂等的：即便它已经随
+	 * 「够不着」时不去订阅方块：服务端反正会回 {@code TOO_FAR} 并把本条订阅停掉，
+	 * 发了只是白跑一趟、还多一条故障状态。
+	 *
+	 * <p>服务端 {@code subscribe()} 是幂等的：即便它已经随
 	 * {@code rebuildBlock} 重建过这条订阅，这里再发一次也只是回一个 OK，
 	 * 不会把正在建连的流拆掉。
 	 */
@@ -61,7 +65,7 @@ public class WalkmanScreen extends RadioScreen {
 		boolean changed = !next.equals(ClientRadioNetwork.walkmanSelection());
 		ClientRadioNetwork.setWalkmanStation(next);
 		net.minecraft.core.BlockPos pos = ClientRadioNetwork.walkmanPairedPosHere();
-		if (pos != null) {
+		if (pos != null && ClientRadioNetwork.isWalkmanLinkedToHere()) {
 			if (next.isBlank()) {
 				// 空选：本机立刻停掉这条流，不等扫描把方块看空
 				ClientRadioNetwork.unsubscribeAudio(pos);
@@ -70,7 +74,7 @@ public class WalkmanScreen extends RadioScreen {
 				ClientRadioNetwork.subscribeAudio(pos, next);
 			}
 		}
-		// 未配对时音频在耳机里：换台要立刻生效（已配对时这一步是空操作）
+		// 音频在耳机里时（没配对，或配对着但断连）：换台要立刻生效
 		radiosmile.client.radio.HeadphoneAudio.refresh();
 	}
 

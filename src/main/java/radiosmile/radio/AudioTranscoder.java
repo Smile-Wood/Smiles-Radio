@@ -470,8 +470,22 @@ public final class AudioTranscoder {
 					} catch (IOException ignored) {
 						// 忽略
 					}
-					if (result.corruptSource()) {
-						recycleRemoteCache(source);
+					// <b>先分辨「加密」和「损坏」</b>：两者在 ffmpeg 的报错里长得一样
+					// （都是 AAC 解码错），但处理方式完全相反。
+					if (RemoteAudioCache.looksDrmProtected(source)) {
+						// 加密源（Spotify / Apple Music 之类的 CDN 直链）：文件是完整的，
+						// 只是载荷是密文。当成「损坏」删掉只会导致每次解析都整份重下、
+						// 再失败一次。这里打标 + 删掉本体，以后既不重下也不重试。
+						if (RemoteAudioCache.markDrmForFile(source, result.output())) {
+							SmileSRadio.LOGGER.error(
+									"「{}」是 DRM 加密音频（Spotify / Apple Music 等受保护直链），"
+											+ "无法解码播放；已标记为不可用，不会重复下载。"
+											+ "请换成未加密的直链（mp3 / m4a / flac）或本地文件。",
+									source.getFileName());
+							recycleRemoteCache(source, true);
+						}
+					} else if (result.corruptSource()) {
+						recycleRemoteCache(source, false);
 					}
 				}
 				// 每转完一首就尝试压回预算：空间紧张时，「一边转一边删旧的」
@@ -635,15 +649,21 @@ public final class AudioTranscoder {
 	/**
 	 * 回收转码失败的<b>远程缓存</b>原件（删音频本体与校验包）。
 	 *
-	 * <p>远程缓存是可重建的派生数据：ffmpeg 明确报了解码错误（非超时、非无法启动），
-	 * 基本可以断定这份文件坏了——下载中途出错、上游分片错位、磁盘损坏都有可能。
-	 * 留着它只会每次启动预热都失败一遍，永远自愈不了。删掉后，下次解析播放列表
-	 * 会按缓存 id 重新下载。
+	 * <p>远程缓存是可重建的派生数据。两种来源都会走到这里：
+	 * <ul>
+	 *   <li><b>{@code drm == false}（缓存损坏）</b>：ffmpeg 明确报了解码错误
+	 *       （非超时、非无法启动），基本可以断定这份文件坏了——下载中途出错、
+	 *       上游分片错位、磁盘损坏都有可能。留着它只会每次启动预热都失败一遍，
+	 *       永远自愈不了。删掉后，下次解析播放列表会按缓存 id 重新下载。</li>
+	 *   <li><b>{@code drm == true}（DRM 加密）</b>：文件本身是好的，只是载荷加密，
+	 *       重新下载也没用。此时调用方已经写过 {@code .drm} 标记，
+	 *       删文件纯粹为了省磁盘——<b>标记在，就不会重下</b>。</li>
+	 * </ul>
 	 *
 	 * <p><b>只动 cache/remote 里的文件</b>：audio/ 下服主自己的本地文件不是缓存，
 	 * 转码失败也绝不能删。判定用路径前缀，简单可靠。
 	 */
-	private static void recycleRemoteCache(Path source) {
+	private static void recycleRemoteCache(Path source, boolean drm) {
 		try {
 			Path remote = RemoteAudioCache.remoteDir();
 			if (remote == null) {
@@ -658,10 +678,14 @@ public final class AudioTranscoder {
 			String stem = dot > 0 ? name.substring(0, dot) : name;
 			Files.deleteIfExists(abs);
 			Files.deleteIfExists(remote.resolve(stem + ".proof"));
-			SmileSRadio.LOGGER.warn("已回收损坏的远程缓存 {}（含校验包），下次解析播放列表时会重新下载", name);
+			if (!drm) {
+				SmileSRadio.LOGGER.warn("已回收损坏的远程缓存 {}（含校验包），下次解析播放列表时会重新下载", name);
+			} else {
+				SmileSRadio.LOGGER.warn("已删除 DRM 加密的远程缓存 {}（含校验包），标记保留，不会重复下载", name);
+			}
 		} catch (Throwable t) {
 			// 回收失败（如文件正被播放占用）不致命：下次启动预热会再试
-			SmileSRadio.LOGGER.debug("回收损坏的远程缓存失败：{}", t.toString());
+			SmileSRadio.LOGGER.debug("回收远程缓存失败：{}", t.toString());
 		}
 	}
 

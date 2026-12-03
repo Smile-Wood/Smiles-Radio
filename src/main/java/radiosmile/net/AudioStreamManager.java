@@ -1297,19 +1297,22 @@ public final class AudioStreamManager {
 	}
 
 	/**
-	 * 耳机订阅是否仍然成立：<b>人还戴着耳机，且随身听没有配对</b>。
+	 * 耳机订阅是否仍然成立：<b>人还戴着耳机，且随身听这会儿没有连着那台方块收音机</b>。
 	 *
-	 * <p>「配对」意味着音频归那台收音机，耳机不该再收自己的一份——
-	 * 否则同一段音乐会在耳边和机器上各响一遍。
+	 * <p>注意判的是<b>连接</b>而不是<b>配对</b>（{@code WalkmanRegistry#isLinkActive}）：
+	 * 蓝牙的两层语义里，走远了掉的是链路、不是绑定。配对着但够不着时方块已经空选待机，
+	 * 此时耳机必须能自己出声——否则玩家一走出 15 格就彻底没声音了。
+	 * 走得回来时 {@code reconnect} 恢复方块，这条订阅会在下一次 {@code pump} 里被踢掉，
+	 * 音频自然交还给方块。
 	 *
-	 * <p>这两个条件都由服务端<b>自己看玩家装备与随身听状态</b>，不信任客户端：
+	 * <p>这些条件都由服务端<b>自己看玩家装备与随身听状态</b>，不信任客户端：
 	 * 否则摘掉耳机（或者干脆发个假订阅包）就能继续白听。
 	 */
 	private static boolean canUseHeadphones(ServerPlayer player) {
 		net.minecraft.world.item.ItemStack head =
 				player.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.HEAD);
 		return head.getItem() instanceof radiosmile.item.HeadphonesWearable
-				&& !WalkmanRegistry.isPaired(player);
+				&& !WalkmanRegistry.isLinkActive(player);
 	}
 
 	/**

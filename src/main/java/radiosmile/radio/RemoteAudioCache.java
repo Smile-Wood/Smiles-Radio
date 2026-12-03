@@ -82,6 +82,226 @@ public final class RemoteAudioCache {
 		return RadioStationRegistry.sha256Text(url).substring(0, 16);
 	}
 
+	// ---------------------------------------------------------------- DRM 守卫
+
+	/**
+	 * 「受 DRM 保护、放不出来」的标记后缀：{@code <urlHash>.drm}。
+	 *
+	 * <h2>为什么需要这个标记</h2>
+	 * 有些链（Spotify / Apple Music 的 CDN 直链）给的是 <b>CENC 加密的 fMP4</b>：
+	 * 文件本身完整（MD5 与 ETag 一致、长度一致），但音频载荷是密文，
+	 * 任何解码器都只能报 {@code invalid band type} 之类的错。
+	 *
+	 * <p>没有标记的话会形成死循环：转码失败 → 当成"缓存损坏"删掉 →
+	 * 下次解析播放列表又整份重下（实测 4.7&nbsp;MB）→ 再失败一次。
+	 * 一首歌 4~8&nbsp;MB、每次 reload 都来一遍，纯属白烧流量和 CPU。
+	 *
+	 * <p>标记文件本身很小（一行原因），过期后自动失效，给"同一 URL 换了内容"
+	 * 留一条自愈的路。
+	 */
+	private static final String DRM_SUFFIX = ".drm";
+
+	/** 标记有效期：30 天。到期后允许再试一次，避免永久性误判。 */
+	private static final long DRM_TTL_MILLIS = 30L * 24 * 60 * 60 * 1000;
+
+	/** 检测加密特征时最多读取的头部字节数（moov / 首个 moof 都在这个范围内）。 */
+	private static final int DRM_SCAN_BYTES = 256 * 1024;
+
+	/** 该 URL 的缓存是否已被判定为「DRM 加密、无法播放」（标记未过期）。 */
+	public static boolean isDrmBlocked(String url) {
+		if (url == null || url.isBlank()) {
+			return false;
+		}
+		Path marker = drmMarkerFor(cacheIdFor(url));
+		if (marker == null || !Files.isRegularFile(marker)) {
+			return false;
+		}
+		try {
+			long age = System.currentTimeMillis() - Files.getLastModifiedTime(marker).toMillis();
+			return age >= 0 && age < DRM_TTL_MILLIS;
+		} catch (IOException e) {
+			// 读不到时间就保守当作仍被标记：重下一次的代价比反复失败更大
+			return true;
+		}
+	}
+
+	private static Path drmMarkerFor(String id) {
+		Path dir = remoteDir();
+		return dir == null ? null : dir.resolve(id + DRM_SUFFIX);
+	}
+
+	/**
+	 * 给某个缓存文件打上「DRM 加密」标记（按文件名反推缓存 id，不需要原始 URL）。
+	 *
+	 * <p>打标记的调用方随后应当把音频本体与校验包删掉：既省磁盘，也不留一个
+	 * 每次都被当成"可播候选"的坏文件。以后解析播放列表时 {@link #cachedFileIfValid}
+	 * 与 {@link #requestDownload} 都会直接跳过它，不再重下。
+	 *
+	 * @return 是否成功写入标记（失败时调用方不该删文件，否则下次又是一轮重下）
+	 */
+	public static boolean markDrmForFile(Path audioFile, String reason) {
+		if (audioFile == null) {
+			return false;
+		}
+		String name = audioFile.getFileName().toString();
+		int dot = name.lastIndexOf('.');
+		String id = dot > 0 ? name.substring(0, dot) : name;
+		Path marker = drmMarkerFor(id);
+		if (marker == null) {
+			return false;
+		}
+		try {
+			String text = (reason == null ? "" : reason.replace('\r', ' ').replace('\n', ' ')).trim();
+			Files.writeString(marker, text.isEmpty() ? "DRM protected" : text,
+					java.nio.charset.StandardCharsets.UTF_8);
+			return true;
+		} catch (IOException e) {
+			SmileSRadio.LOGGER.debug("写 DRM 标记失败：{}", e.toString());
+			return false;
+		}
+	}
+
+	/**
+	 * 这个文件是不是 <b>CENC 加密的 MP4</b>（DRM）。
+	 *
+	 * <p>判据来自文件结构，不靠 ffmpeg 的报错文本：加密的 fMP4 会在
+	 * {@code moov} 里带 <b>{@code pssh}</b>（保护系统头），在每段
+	 * {@code moof/traf} 里带 <b>{@code senc}</b>（样本加密表）。
+	 * 实测 Spotify 的 CDN 直链正是这个形态，ffmpeg 只会报 AAC 解码错，
+	 * 看不出是加密——那就会被误当成"下载损坏"无限重下。
+	 *
+	 * <p>实现是一段标准的 MP4 box 遍历：只认结构合法、大小自洽的 box，
+	 * 不在字节流里瞎搜，避免把音频载荷里的随机 4 字节当成 box 名。
+	 * 头部没有 {@code moov}（非 faststart 的 mp4 放在文件尾）时再扫一次尾部。
+	 */
+	public static boolean looksDrmProtected(Path file) {
+		if (file == null || !Files.isRegularFile(file)) {
+			return false;
+		}
+		byte[] head = readPrefix(file, DRM_SCAN_BYTES);
+		if (head.length < 16) {
+			return false;
+		}
+		if (scanCencBoxes(head, 0, head.length, 0)) {
+			return true;
+		}
+		// 头部扫完没结论：若连 moov 都不在头部，说明它可能被放到文件尾
+		if (indexOfBoxType(head, "moov")) {
+			return false;
+		}
+		byte[] tail = readSuffix(file, DRM_SCAN_BYTES);
+		return tail.length > 0 && containsCencSignature(tail);
+	}
+
+	/** MP4 box 遍历：命中加密相关 box 返回 true；结构不完整（头部被截断）返回 false。 */
+	private static boolean scanCencBoxes(byte[] buf, int start, int end, int depth) {
+		if (depth > 6) {
+			return false;
+		}
+		int pos = start;
+		while (pos + 8 <= end) {
+			long size = readU32(buf, pos);
+			String type = boxType(buf, pos + 4);
+			int header = 8;
+			if (size == 1) {
+				if (pos + 16 > end) {
+					return false;
+				}
+				size = readU64(buf, pos + 8);
+				header = 16;
+			} else if (size == 0) {
+				size = end - pos;
+			}
+			if (size < header || size > end - pos) {
+				// 这一段被读取窗口截断了：当作"没有结论"
+				return false;
+			}
+			if (isEncryptionBox(type)) {
+				return true;
+			}
+			if (isContainerBox(type)
+					&& scanCencBoxes(buf, pos + header, pos + (int) size, depth + 1)) {
+				return true;
+			}
+			pos += (int) size;
+		}
+		return false;
+	}
+
+	/** 在字节流里找加密盒签名（仅用于"moov 在尾部"的兜底扫描，带大小字段校验）。 */
+	private static boolean containsCencSignature(byte[] buf) {
+		for (int i = 4; i + 4 <= buf.length; i++) {
+			if (!isEncryptionBox(boxType(buf, i))) {
+				continue;
+			}
+			long size = readU32(buf, i - 4);
+			if (size >= 8 && size <= (64L << 20)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean indexOfBoxType(byte[] buf, String type) {
+		for (int i = 4; i + 4 <= buf.length; i++) {
+			if (boxType(buf, i).equals(type)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** 加密相关的 box：保护系统头 / 样本加密表 / 轨道加密参数。 */
+	private static boolean isEncryptionBox(String type) {
+		return "pssh".equals(type) || "senc".equals(type) || "tenc".equals(type);
+	}
+
+	/** 需要往里递归的容器 box（只列音频文件里会遇到的）。 */
+	private static boolean isContainerBox(String type) {
+		return switch (type) {
+			case "moov", "trak", "mdia", "minf", "stbl", "moof", "traf", "mvex",
+					"edts", "dinf", "sinf", "schi", "meta", "udta" -> true;
+			default -> false;
+		};
+	}
+
+	private static String boxType(byte[] buf, int at) {
+		if (at < 0 || at + 4 > buf.length) {
+			return "";
+		}
+		return new String(buf, at, 4, java.nio.charset.StandardCharsets.ISO_8859_1);
+	}
+
+	private static long readU32(byte[] buf, int at) {
+		return ((long) (buf[at] & 0xFF) << 24) | ((buf[at + 1] & 0xFF) << 16)
+				| ((buf[at + 2] & 0xFF) << 8) | (buf[at + 3] & 0xFF);
+	}
+
+	private static long readU64(byte[] buf, int at) {
+		return (readU32(buf, at) << 32) | readU32(buf, at + 4);
+	}
+
+	private static byte[] readPrefix(Path file, int max) {
+		try (InputStream in = Files.newInputStream(file)) {
+			return in.readNBytes(max);
+		} catch (IOException e) {
+			return new byte[0];
+		}
+	}
+
+	private static byte[] readSuffix(Path file, int max) {
+		try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
+				file, java.nio.file.StandardOpenOption.READ)) {
+			long size = ch.size();
+			int len = (int) Math.min(size, max);
+			java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(len);
+			ch.read(buf, size - len);
+			return buf.array();
+		} catch (IOException e) {
+			return new byte[0];
+		}
+	}
+
 	/** 已排队/正在下载的 URL（避免同一地址被反复提交）。 */
 	private static final java.util.Set<String> QUEUED =
 			java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -180,6 +400,10 @@ public final class RemoteAudioCache {
 		// 不在这里打日志：解析是高频调用，说明由 localFileFor 那条节流后的 WARN 承担。
 		// 空间恢复后不需要手动干预——下一次解析走到这里就会正常排队。
 		if (!CacheBudget.writable()) {
+			return;
+		}
+		// DRM 加密的源永远转不出可播产物，重下多少次都一样：直接不排队
+		if (isDrmBlocked(url)) {
 			return;
 		}
 		if (!QUEUED.add(url)) {
@@ -814,6 +1038,10 @@ public final class RemoteAudioCache {
 			return null;
 		}
 		String id = cacheIdFor(url);
+		// 已判定为 DRM 加密的条目：连排队都不必，它永远转不出可播的 MP3
+		if (isDrmBlocked(url)) {
+			return null;
+		}
 		// <b>下载中的临时文件就是正式文件</b>（不再重命名，见 GrowingDownload 的类注释）：
 		// 最终形态是 <code>&lt;id&gt;.tmp</code>；老版本缓存的 <code>&lt;id&gt;.&lt;ext&gt;</code>
 		// 由 findAnyCachedFile 兜底，两者共用同一份 .proof。
@@ -927,6 +1155,11 @@ public final class RemoteAudioCache {
 		String id = cacheIdFor(url);
 		Path audio = dir.resolve(id + ".tmp");
 		Path proof = dir.resolve(id + ".proof");
+
+		// 已判定为 DRM 加密：本地就算还留着文件也放不出来，直接当"没有"
+		if (isDrmBlocked(url)) {
+			return null;
+		}
 
 		if (Files.isRegularFile(audio) && matchesProof(url, proof)) {
 			// 校验通过：完全不下载，直接复用

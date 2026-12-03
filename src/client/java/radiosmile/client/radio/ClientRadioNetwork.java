@@ -600,10 +600,44 @@ public final class ClientRadioNetwork {
 		return walkmanPairedPos != null;
 	}
 
-	/** 本玩家的随身听是否与<b>任何</b>一台收音机处于配对状态（不论在哪个维度）。 */
+	/** 本玩家的随身听是否与<b>任何</b>一台收音机处于配对状态（不论在哪个维度、连不连得上）。 */
 	public static boolean isWalkmanPaired() {
 		net.minecraft.core.BlockPos paired = walkmanPairedPos;
 		return paired != null && !paired.equals(net.minecraft.core.BlockPos.ZERO);
+	}
+
+	/**
+	 * 与随身听配对的连接距离（格），必须与服务端 {@code WalkmanRegistry#PAIR_RANGE} 一致。
+	 *
+	 * <p>两边算的是同一件事，判据一定要同源：客户端判早了会白发一次订阅
+	 * （服务端回 STOPPED、白等一轮退避），判晚了耳机就不接管、出现空窗。
+	 */
+	private static final double WALKMAN_LINK_RANGE = 15.0;
+
+	/**
+	 * 配对的收音机<b>此刻连得上</b>吗（同维度且在 {@value #WALKMAN_LINK_RANGE} 格内）。
+	 *
+	 * <p>与 {@link #isWalkmanPaired()} 的区别就是蓝牙的两层语义：
+	 * 走远 / 跨维度掉的是连接，配对还在。耳机要靠这个值决定音频归谁——
+	 * 连得上就听方块，连不上就自己接过来放。
+	 *
+	 * <p>为什么在客户端现算，不等服务端下发：服务端的连接状态由巡检
+	 * （约 2 秒一轮）维护，等它下发会让耳机在「已经走远」时还哑着最多 2 秒。
+	 * 客户端每 0.5 秒有一轮兜底刷新，用自己脚下的坐标算，一走出 15 格就能接上。
+	 * 若恰好与服务端判定差一拍，服务端会回 STOPPED（{@code canUseHeadphones}），
+	 * 权威结果永远以服务端为准。
+	 */
+	public static boolean isWalkmanLinkedToHere() {
+		net.minecraft.core.BlockPos paired = walkmanPairedPosHere();
+		if (paired == null) {
+			return false;
+		}
+		net.minecraft.client.Minecraft client = net.minecraft.client.Minecraft.getInstance();
+		if (client.player == null) {
+			return false;
+		}
+		return client.player.distanceToSqr(paired.getX() + 0.5, paired.getY() + 0.5, paired.getZ() + 0.5)
+				<= WALKMAN_LINK_RANGE * WALKMAN_LINK_RANGE;
 	}
 
 	/** 本玩家的随身听是否正配对着这台收音机。 */

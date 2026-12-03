@@ -11,10 +11,18 @@ import radiosmile.net.RadioNetworking;
  * 耳机音频：把「随身听选的频道」当作<b>个人音源</b>播放。
  *
  * <h2>什么时候响</h2>
- * <b>戴着耳机 且 随身听没有配对</b>：此时随身听是独立的播放器，
- * 频道在玩家自己耳边响（不衰减、不参与声像）。
- * 一旦配对，音频归那台收音机（{@link #stop()} 会把耳机这条订阅退掉），
- * 玩家听到的是方块位置传来的声音——这正是「订阅转移到收音机上」。
+ * <b>戴着耳机 且 随身听的音频没有归到某台方块收音机</b>：此时随身听是独立的播放器，
+ * 频道在玩家自己耳边响（不衰减、不参与声像）。"没有归到方块" 包含两种情形：
+ * <ul>
+ *   <li><b>没配对</b>——随身听本来就是播放器；</li>
+ *   <li><b>配对了但够不着</b>（走出 15 格 / 换了维度 / 那台机器在待机）——
+ *       配对还在（蓝牙语义：掉的是链路不是绑定），但方块那边已经空选，
+ *       耳机得<b>接管</b>接着放。</li>
+ * </ul>
+ * 只有「配对着且真的连得上」时耳机才停播，音频走那台收音机
+ * （{@link #stop()} 会把耳机这条订阅退掉），玩家听到的是方块位置传来的声音
+ * ——这正是「订阅转移到收音机上」。走得回来时服务端 {@code reconnect} 恢复方块，
+ * 耳机这条订阅被服务端踢掉，音频又自然交还。
  *
  * <h2>为什么复用收音机的订阅通道</h2>
  * 服务端/客户端整条链路（带宽协商、分包、解码器、抖动缓冲、故障显示）
@@ -94,14 +102,19 @@ public final class HeadphoneAudio {
 			stop();
 			return;
 		}
-		// 没戴耳机 / 已配对 / 随身听没选台：三种情况都不该有耳机音频。
+		// 没戴耳机 / 音频归方块收音机 / 随身听没选台：三种情况都不该有耳机音频。
 		//
-		// 「已配对」判的是<b>是否存在配对关系</b>，不看那台机器在不在当前维度：
-		// 配对就是「音频归那台收音机」，跨维度只是连接断了（机器待机），
-		// 耳机这边也不该抢先开一份。服务端的判据与此完全一致，
-		// 两边不一致会让服务端一直回 STOPPED、客户端一直重试。
+		// 判的是「配对的那台机器<b>此刻连得上</b>」，不是「配过对」（isWalkmanLinkedToHere）。
+		// 这是修用户实测反馈的那个 bug：走出 15 格后服务端只断<b>连接</b>、
+		// 配对保留（蓝牙语义），早期这里拿 isWalkmanPaired 判，于是配对状态一直为真
+		// → 耳机永远停播，而方块那边已经空选待机 → 走远了就彻底没声音。
+		// 现在只有真的连得上才把音频让给方块：连不上（走远 / 跨维度 / 机器待机）就耳机接管。
+		//
+		// 边界与服务端 canUseHeadphones 用的是同一个 15 格判据（isWalkmanLinkedToHere
+		// 与服务端 reachable 一致）。两边一旦不一致，服务端会一直回 STOPPED、
+		// 客户端一直退避重试，表现为「怎么都不响」。
 		if (!HeadphonesItem.isWearing(client.player)
-				|| ClientRadioNetwork.isWalkmanPaired()) {
+				|| ClientRadioNetwork.isWalkmanLinkedToHere()) {
 			stop();
 			return;
 		}
@@ -128,6 +141,13 @@ public final class HeadphoneAudio {
 		failures = sameStation ? failures + 1 : 0;
 		subscribedStation = station;
 		lastRequestAt = now;
+		if (!sameStation && ClientRadioNetwork.isWalkmanPaired()) {
+			// 配对着却要耳机自己出声 = 断连接管。打一行日志，玩家反馈
+			// 「走远了耳机不接上」时能直接看出是不是走到了这条分支。
+			radiosmile.SmileSRadio.LOGGER.info(
+					"耳机接管播放：随身听与方块收音机已断连（超出 15 格或跨维度），频道 {} 改由耳机播放",
+					station);
+		}
 		// 固定走 S2C：耳机只有一个听众，走包通道最直接；HTTP 那条路是给
 		// 「多个听众共享一路编码」设计的，为它引入虚拟坐标反而要改状态机。
 		ClientRadioNetwork.subscribeAudioS2C(RadioNetworking.HEADPHONES_POS, station);

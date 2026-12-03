@@ -212,8 +212,8 @@ public final class WalkmanRegistry {
 	/**
 	 * 该玩家的随身听是否<b>已配对</b>某台收音机（不论此刻连不连得上）。
 	 *
-	 * <p>耳机（{@code HeadphonesItem}）要靠它决定「现在该不该自己出声」：
-	 * 配对 = 音频归那台收音机，耳机停播。
+	 * <p>这是「配对（bond）」那一层：走远了、换了维度、下线过，绑定的坐标都还在。
+	 * 想知道「音频这会儿该归谁」，用 {@link #isLinkActive}。
 	 */
 	public static boolean isPaired(ServerPlayer player) {
 		if (player == null) {
@@ -221,6 +221,33 @@ public final class WalkmanRegistry {
 		}
 		State state = STATES.get(player.getUUID());
 		return state != null && state.pos != null;
+	}
+
+	/**
+	 * 该玩家的随身听<b>此刻连得上</b>那台配对的收音机吗（配对 + 同维度 + {@value #PAIR_RANGE_S} 格内）。
+	 *
+	 * <p>这是「连接（connection）」那一层，与 {@link #isPaired} 一起构成蓝牙的两层语义：
+	 * 走远 / 跨维度只断连接、不解配对，所以会出现「配对着、但连不上」的中间态。
+	 *
+	 * <p>耳机（{@code AudioStreamManager#canUseHeadphones}）用它决定音频归谁：
+	 * <ul>
+	 *   <li>未配对 → 耳机播（随身听就是播放器）；</li>
+	 *   <li>配对着且连得上 → 耳机停，音频走那台收音机；</li>
+	 *   <li><b>配对着但连不上</b> → 耳机<b>接管</b>（方块那边已空选待机，
+	 *       耳机不接过来玩家就彻底没声音了）。</li>
+	 * </ul>
+	 *
+	 * <p><b>为什么不直接读 {@link State#connected}</b>：那个字段由 {@link #sweep()}
+	 * 维护（约 2 秒一轮），读它会滞后最多 2 秒。而耳机每 0.5 秒就要判一次，
+	 * 滞后会表现成「已经走出老远了耳机还没接上」。这里改成用当前位置<b>现算</b>
+	 * ——{@link #reachable} 只读玩家坐标和登记的维度，不碰世界，主线程与推送线程都能调。
+	 */
+	public static boolean isLinkActive(ServerPlayer player) {
+		if (player == null) {
+			return false;
+		}
+		State state = STATES.get(player.getUUID());
+		return state != null && state.pos != null && reachable(player, state);
 	}
 
 	/** 更新随身听选择的频道，并即时同步给已配对的收音机。主线程调用。 */
