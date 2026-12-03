@@ -561,8 +561,10 @@ public final class ClientRadioNetwork {
 	/**
 	 * 请求随身听自身状态（选台 + 音量）。
 	 *
-	 * <p>打开界面时调一次：这些值存在<b>玩家 NBT</b> 里，客户端进世界时是空的，
-	 * 必须问服务端要一次，否则界面显示「未选择」，玩家点确认就把记录清空了。
+	 * <p><b>进世界时就请求一次</b>（{@code ClientPlayConnectionEvents.JOIN}）：
+	 * 这两个值存在<b>玩家 NBT</b> 里，客户端进世界时是空的，而后续要做的是
+	 * 头戴耳机这类「不用打开界面」的功能，不能等到玩家按 Insert 才拿到。
+	 * 打开随身听界面时会再对齐一次。
 	 * 配对关系不走这条通道——它从方块实体的 {@code walkman_owner} 直接读。
 	 */
 	public static void requestWalkmanState() {
@@ -571,6 +573,12 @@ public final class ClientRadioNetwork {
 		}
 		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
 		ClientPlayNetworking.send(RadioNetworking.C2S_WALKMAN_QUERY, buf);
+	}
+
+	/** 断开连接时清掉随身听缓存：下一个服务器 / 存档是另一份玩家 NBT。 */
+	public static void resetWalkmanState() {
+		walkmanSelection = "";
+		walkmanVolume = 1.0F;
 	}
 
 	/** 随身听当前选择的频道（纯客户端缓存，供界面回显上次选择）。 */

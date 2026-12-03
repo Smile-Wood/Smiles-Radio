@@ -2,6 +2,7 @@ package radiosmile.client;
 
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
@@ -33,6 +34,14 @@ public final class RadioClientHooks {
 			client.setScreen(new RadioScreen(currentStationId, blockPos));
 		};
 		RadioClientBridge.onSelectAck = radiosmile.client.radio.ClientRadioPlayback::onAck;
+
+		// <b>进世界就请求随身听的选台与音量</b>：这两个值只存在玩家 NBT 里，
+		// 客户端本身拿不到；后续的头戴耳机等功能不打开界面也要用。
+		ClientPlayConnectionEvents.JOIN.register((handler, sender, client) ->
+				radiosmile.client.radio.ClientRadioNetwork.requestWalkmanState());
+		// 换服务器 / 存档：缓存属于上一个玩家的 NBT，必须清掉
+		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) ->
+				radiosmile.client.radio.ClientRadioNetwork.resetWalkmanState());
 
 		// Insert：打开随身听界面（无方块，选台/音量走随身听登记）
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {

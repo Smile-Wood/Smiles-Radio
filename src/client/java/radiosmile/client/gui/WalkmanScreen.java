@@ -22,8 +22,11 @@ public class WalkmanScreen extends RadioScreen {
 	public WalkmanScreen() {
 		super(ClientRadioNetwork.walkmanSelection(), null,
 				Component.translatable("gui.radio-smile.walkman.title", playerName()));
-		// 选择与音量存在玩家 NBT 里，客户端进世界时是空的：打开界面要一次，
-		// 否则界面显示「未选择」，玩家点确认就把服务端记录清空了。
+		// 进世界时已经请求过状态（见 RadioClientHooks），先用缓存把音量条填上，
+		// 避免打开界面先闪一下 100% 再跳回真实值。
+		this.applyVolumeValue(ClientRadioNetwork.walkmanVolume());
+		// 再对齐一次：缓存可能是「断开前」的值，或进世界请求还没回来。
+		// 不请求的话，界面显示「未选择」时点确认会把服务端记录清空。
 		ClientRadioNetwork.requestWalkmanState();
 	}
 

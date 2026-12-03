@@ -36,12 +36,18 @@ import radiosmile.radio.RadioStationRegistry;
  * 读档填充、存档写回。
  *
  * <h2>断开规则</h2>
+ * <p>配对（bond）与连接（connection）是两层：<b>断开连接不等于解除配对</b>。
+ * 断开后收音机进入「等待连接」的待机状态（保持空选、owner 不动），
+ * 玩家回到范围内会自动切回去。
  * <ul>
- *   <li><b>手动操作</b>（在收音机界面选台 / 调音量）→ 断开，<b>不空选</b>：
+ *   <li><b>在收音机上换台</b> → 解除配对（设备被本地接管），<b>不空选</b>：
  *       那次操作本身就是玩家意图，清理会把它抹掉；</li>
- *   <li><b>超出 {@value #PAIR_RANGE_S} 格</b>（仿蓝牙）→ 断开，收音机随之<b>空选</b>；
- *       镜像源已经不在身边，继续放旧频道与「已断开」的体感矛盾；</li>
- *   <li><b>方块消失 / 被他人接管</b> → 只清玩家绑定，不动世界。</li>
+ *   <li><b>在收音机上只调音量</b> → <b>不解配</b>：音量只是两端对齐，
+ *       顺手把新音量同步回随身听（下次打开随身听看到的就是它）；</li>
+ *   <li><b>超出 {@value #PAIR_RANGE_S} 格</b>（仿蓝牙）→ 只断连接，收音机<b>空选</b>；</li>
+ *   <li><b>玩家下线</b> → 只断连接，收音机复位成<b>待机</b>（空选、owner 保留），
+ *       玩家重新上线回到范围内自动重连并切回去；</li>
+ *   <li><b>方块消失 / 被他人接管</b> → 解除配对，只清玩家绑定，不动世界。</li>
  * </ul>
  *
  * <h2>线程纪律</h2>
@@ -115,6 +121,9 @@ public final class WalkmanRegistry {
 			int[] xyz = root.getIntArray(TAG_POS);
 			if (xyz.length == 3) {
 				state.pos = new BlockPos(xyz[0], xyz[1], xyz[2]);
+				// 刚读档 = 连接还没建立：上次下线已经把收音机复位成待机了，
+				// 必须由上线后的重连把它切回去，不能默认「已连接」跳过同步。
+				state.connected = false;
 			}
 		}
 		STATES.put(player.getUUID(), state);
@@ -148,8 +157,9 @@ public final class WalkmanRegistry {
 	/**
 	 * 回随身听自身状态（选台 + 音量）。主线程调用。
 	 *
-	 * <p>随身听的选择存在玩家 NBT 里，客户端进世界时一无所知；
-	 * 打开界面时问一次，避免「界面显示未选择、点确认就把记录清空」。
+	 * <p>随身听的选择存在玩家 NBT 里，客户端进世界时一无所知：
+	 * <b>进世界时就响应客户端的查询</b>（头戴耳机等「不需要打开界面」的
+	 * 功能也依赖这两个值），打开界面时再对齐一次。
 	 * 配对关系<b>不</b>走这条通道：它从方块实体的 {@code walkman_owner} 直接读。
 	 */
 	public static void queryState(ServerPlayer player) {
@@ -235,15 +245,18 @@ public final class WalkmanRegistry {
 	}
 
 	/**
-	 * 玩家在<b>收音机界面</b>上手动操作了这台机器（选台 / 调音量）。
+	 * 玩家在<b>收音机界面</b>上换台。
 	 *
-	 * <p>手动操作意味着「玩家接管了这台收音机」，与蓝牙音箱被直接拧旋钮
-	 * 会断开手机连接是同一件事：随身听<b>断开配对</b>，此后在随身听里的
+	 * <p>换台意味着「玩家接管了这台收音机」，与蓝牙音箱被直接拧旋钮
+	 * 会断开手机连接是同一件事：随身听<b>解除配对</b>，此后在随身听里的
 	 * 改动不再同步到这台机器。
 	 *
-	 * <p><b>不空选</b>：刚刚这次操作本身就是玩家的意图，任何清理都会把它抹掉。
+	 * <p><b>不空选</b>：刚刚这次换台本身就是玩家的意图，任何清理都会把它抹掉。
+	 * 频道没变（同一台的确认、或本来就是空选再清一次）什么都不做。
+	 *
+	 * @param stationId 玩家新选的频道；空串 = 空选
 	 */
-	public static void onManualControl(ServerPlayer player, BlockPos pos) {
+	public static void onManualStation(ServerPlayer player, BlockPos pos, String stationId) {
 		if (player == null || pos == null) {
 			return;
 		}
@@ -252,42 +265,119 @@ public final class WalkmanRegistry {
 			// 没配对，或者配的是另一台：这次操作与随身听无关
 			return;
 		}
+		if (!(player.level().getBlockEntity(pos) instanceof RadioBlockEntity be)) {
+			return;
+		}
+		String next = stationId == null ? "" : stationId;
+		if (next.equals(be.getStation())) {
+			// 没换台：不动配对（否则点开界面确认一下就把配对弄丢了）
+			return;
+		}
 		state.pos = null;
 		state.connected = true;
 		releaseBlock(player, pos, false);
-		SmileSRadio.LOGGER.info("玩家 {} 手动操作了收音机 @{}，随身听配对已断开",
+		SmileSRadio.LOGGER.info("玩家 {} 在收音机 @{} 上换台，随身听配对已断开",
 				player.getName().getString(), pos);
 		message(player, "msg.radio-smile.walkman.unpaired_manual");
 	}
 
 	/**
-	 * 玩家下线：<b>断开连接并解除配对</b>。
+	 * 玩家在<b>收音机界面</b>上只调了音量。
 	 *
-	 * <p>蓝牙里下线只该断连接、保留配对；但这里的"人离开服务器"等于设备被带走，
-	 * 方块侧留着一个永远连不上的 owner 没有意义，所以按用户要求两端一起清：
+	 * <p>与换台不同，音量不该断开配对：它只是两端对齐同一个旋钮，
+	 * 所以这里反过来把新音量<b>写回随身听</b>——下次打开随身听界面看到的
+	 * 就是这台机器当前的音量，而不是它上次离开时的旧值。
+	 *
+	 * <p>未配对（或配的是别的机器）时什么都不做：随身听自己的音量只归它自己管。
+	 */
+	public static void onManualVolume(ServerPlayer player, BlockPos pos, float volume) {
+		if (player == null || pos == null) {
+			return;
+		}
+		State state = STATES.get(player.getUUID());
+		if (state == null || state.pos == null || !state.pos.equals(pos)) {
+			return;
+		}
+		float clamped = Math.max(0.0F, Math.min(1.0F, volume));
+		if (Math.abs(clamped - state.volume) < 0.001F) {
+			return;
+		}
+		state.volume = clamped;
+		// 拖动时这条通道每秒最多 10 次；回推给客户端同样要节流。
+		// 用「每人」的时间戳，多个玩家同时调旋钮不会互相吞掉最后一次。
+		long now = System.currentTimeMillis();
+		Long last = VOLUME_ECHO_AT.get(player.getUUID());
+		if (last == null || now - last >= VOLUME_ECHO_INTERVAL_MS) {
+			VOLUME_ECHO_AT.put(player.getUUID(), now);
+			queryState(player);
+		}
+	}
+
+	/** 音量回推节流（拖动时的进度同步：松手后的最终值会在下一次回推里补上）。 */
+	private static final long VOLUME_ECHO_INTERVAL_MS = 250L;
+	private static final Map<UUID, Long> VOLUME_ECHO_AT = new ConcurrentHashMap<>();
+
+	/**
+	 * 玩家下线：<b>断开连接，收音机复位成待机</b>，配对保留。
+	 *
+	 * <p>这正是蓝牙的「人带着手机走开了」：链路断了，绑定还在。
+	 * 所以两端 NBT 都<b>不动</b>（{@code Walkman.Pos} 与 {@code walkman_owner}），
+	 * 只把收音机复位成待机：
 	 * <ul>
-	 *   <li>方块 NBT：清 {@code walkman_owner}，并让收音机空选；</li>
-	 *   <li>玩家 NBT：清 {@code Walkman.Pos}（选台与音量<b>保留</b>——
-	 *       那是随身听自己的设置，下次配对还会带过去）。</li>
+	 *   <li>停掉订阅并空选——没人在控制的机器不该继续放；</li>
+	 *   <li>owner 保留——它要等着主人回来；</li>
 	 * </ul>
+	 * 玩家重新上线时 {@link #onPlayerJoin} 会把它切回去。
 	 *
 	 * <p><b>时机</b>：Fabric 的 DISCONNECT 在 {@code PlayerList.remove} 保存玩家数据
-	 * <b>之前</b>触发，所以这里改的内存副本会被写进存档。
+	 * <b>之前</b>触发，所以这里改的内存副本会被写进存档（虽然本方法已不改 NBT）。
 	 */
 	public static void onPlayerQuit(ServerPlayer player) {
 		if (player == null) {
 			return;
 		}
+		VOLUME_ECHO_AT.remove(player.getUUID());
 		State state = STATES.get(player.getUUID());
 		if (state == null || state.pos == null) {
 			return;
 		}
 		BlockPos pos = state.pos;
-		state.pos = null;
-		state.connected = true;
-		releaseBlock(player, pos, true);
-		SmileSRadio.LOGGER.info("玩家 {} 下线，随身听与收音机 @{} 的配对已解除（两端 NBT 已清）",
+		state.connected = false;
+		// 只让收音机空选（先拆订阅再清 NBT），owner 留给主人回来时认领
+		clearChannel(player, pos);
+		SmileSRadio.LOGGER.info("玩家 {} 下线，收音机 @{} 进入待机（配对保留）",
 				player.getName().getString(), pos);
+	}
+
+	/**
+	 * 玩家上线：把上次下线时停在待机的收音机<b>切回去</b>。
+	 *
+	 * <p>下线只断连接不解除配对，所以这里要主动补上「重新连接」这一步：
+	 * <ol>
+	 *   <li>方块已经不归自己（被拆 / 被接管）→ 解除配对；</li>
+	 *   <li>在 {@value #PAIR_RANGE_S} 格内 → 立即重连，把随身听当前选台与音量写回；</li>
+	 *   <li>够不着（在别处上线、方块区块还没加载）→ 继续待机，
+	 *       由 {@link #sweep()} 在走近 / 区块加载后自动接上。</li>
+	 * </ol>
+	 * 最后回一次自身状态，客户端进世界时就能拿到选台与音量（头戴耳机要用）。
+	 */
+	public static void onPlayerJoin(ServerPlayer player) {
+		if (player == null) {
+			return;
+		}
+		State state = STATES.get(player.getUUID());
+		if (state != null && state.pos != null) {
+			BlockPos pos = state.pos;
+			// 新会话：先按「未连接」算，由下面的判定决定立刻接上还是继续待机
+			state.connected = false;
+			if (!(player.level().getBlockEntity(pos) instanceof RadioBlockEntity be)
+					|| !isOwner(be, player)) {
+				unpairLost(player, pos);
+			} else if (withinRange(player, pos)) {
+				reconnect(player, pos);
+			}
+		}
+		queryState(player);
 	}
 
 	// ---------------------------------------------------------------- 巡检
@@ -415,6 +505,9 @@ public final class WalkmanRegistry {
 		// 频道无效（不在服务端电台清单里）按空选处理：写进 NBT 会亮「未知频道」故障音
 		if (!selection.isBlank() && findStation(selection) == null) {
 			selection = "";
+			// 随身听侧也一起清掉：否则它记着一个永远放不出来的频道，
+			// 下次打开界面回显的还是它，玩家会以为"选了但没声音"。
+			state.station = "";
 		}
 		if (selection.equals(be.getStation())) {
 			return;

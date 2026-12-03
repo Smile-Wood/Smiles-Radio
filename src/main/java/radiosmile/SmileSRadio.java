@@ -106,9 +106,9 @@ public class SmileSRadio implements ModInitializer {
 					}
 					// 上来就全清：包括音频源（网络流会 close 掉那条 HTTP 连接）。
 					radiosmile.net.AudioStreamManager.unsubscribeAll(player);
-					// 随身听：下线 = 设备被带走 → 断开连接并<b>解除配对</b>，
-					// 方块 NBT（walkman_owner）与玩家 NBT（Walkman.Pos）两端一起清。
-					// 本事件在玩家存档保存之前触发，因此这里改的状态会被写进磁盘。
+					// 随身听：下线 = 人带着设备走开 → <b>只断连接</b>，
+					// 收音机复位成待机（空选 + 保留 owner），两端 NBT 都不动；
+					// 玩家重新上线时 onPlayerJoin 会把它切回去。
 					radiosmile.net.WalkmanRegistry.onPlayerQuit(player);
 					LOGGER.info("玩家 {} 已下线，已清理其全部音频订阅", player.getName().getString());
 				});
@@ -125,6 +125,9 @@ public class SmileSRadio implements ModInitializer {
 						return;
 					}
 					radiosmile.net.AudioStreamManager.unsubscribeAll(player);
+					// 随身听：上次下线把配对的收音机停在了待机，这里重新接上
+					// （在范围内立刻切回去，够不着就等巡检），并回一次自身状态。
+					radiosmile.net.WalkmanRegistry.onPlayerJoin(player);
 					LOGGER.info("玩家 {} 已上线，音频订阅从零开始", player.getName().getString());
 				});
 
