@@ -123,6 +123,16 @@ public final class RadioNetworking {
 	public static final ResourceLocation C2S_WALKMAN_VOLUME = SmileSRadio.id("c2s_walkman_volume");
 	/** 客户端 -> 服务端：请求与某台收音机配对。载荷：BlockPos。 */
 	public static final ResourceLocation C2S_WALKMAN_PAIR = SmileSRadio.id("c2s_walkman_pair");
+	/**
+	 * 客户端 -> 服务端：查询随身听自身状态（打开随身听界面时）。载荷为空。
+	 *
+	 * <p>随身听的选择与音量存在<b>玩家 NBT</b> 里，客户端每次进世界都是空的；
+	 * 界面打开时问一次，拿回上次的选择回显——否则界面显示"未选择"，
+	 * 玩家点一下确认就把服务端的记录清空了。
+	 */
+	public static final ResourceLocation C2S_WALKMAN_QUERY = SmileSRadio.id("c2s_walkman_query");
+	/** 服务端 -> 客户端：随身听自身状态。载荷：utf(stationId) + float(volume)。 */
+	public static final ResourceLocation S2C_WALKMAN_STATE = SmileSRadio.id("s2c_walkman_state");
 
 	private RadioNetworking() {
 	}

@@ -76,6 +76,8 @@ public class RadioScreen extends Screen {
 	private Button exitButton;
 	private Button scanButton;
 	private Button confirmButton;
+	/** 左上角「配对随身听」按钮；无方块界面（随身听）为 {@code null}。 */
+	private Button pairButton;
 
 	private String selectedId = "";
 	private int scroll;
@@ -183,15 +185,18 @@ public class RadioScreen extends Screen {
 
 		// 「配对随身听」：放在页面<b>左上角</b>（用户指定位置在左边），
 		// 与搜索框同一行。只有收音机界面有它——随身听界面自己不需要配对自己。
-		// 点击后把本机随身听当前选择的频道同步到这台收音机（服务端校验 15 格）。
+		//
+		// 配对状态<b>不经过网络包</b>：方块实体把 {@code walkman_owner} 随 NBT
+		// 同步给客户端，这里直接读。已配对时按钮置灰、文字改为「已配对随身听」，
+		// 标题也会追加「（@某人 的随身听）」（见 displayTitle）。
 		if (this.blockPos != null) {
-			int pairWidth = 64;
+			int pairWidth = 80;
 			int pairX = Math.max(4, this.listLeft - pairWidth - 4);
-			Button pairButton = Button.builder(
-					Component.translatable("gui.radio-smile.pair_walkman"),
+			this.pairButton = Button.builder(this.pairButtonLabel(),
 					b -> radiosmile.client.radio.ClientRadioNetwork.pairWalkman(this.blockPos))
 					.bounds(pairX, 25, pairWidth, 18).build();
-			this.addRenderableWidget(pairButton);
+			this.addRenderableWidget(this.pairButton);
+			this.refreshPairButton();
 		}
 
 		// 频道完全取自本方块：方块没设频道就是空置。
@@ -202,8 +207,12 @@ public class RadioScreen extends Screen {
 
 		// 音量优先取方块实体 NBT 里的权威值（跨客户端一致），
 		// 其次取本机缓存，都没有则 100%。绝不回退到其它方块的值。
-		float own = 1.0F;
+		//
+		// <b>无方块界面（随身听）不覆盖</b>：那里的音量由服务端随
+		// {@code S2C_WALKMAN_STATE} 回填（玩家 NBT 里的值），init 再写 1.0
+		// 会把刚回填的值抹掉。
 		if (this.blockPos != null) {
+			float own = 1.0F;
 			boolean fromBlock = false;
 			var level = net.minecraft.client.Minecraft.getInstance().level;
 			if (level != null
@@ -217,10 +226,10 @@ public class RadioScreen extends Screen {
 			}
 			// 同步到本机缓存，供混音使用
 			radiosmile.client.audio.PcmSink.INSTANCE.setVolumeFor(this.blockPos.asLong(), own);
+			// 界面自己保存一份：之后音量条只认这个值，不再逐帧反查混音器缓存
+			this.currentVolume = own;
+			ClientRadioPlayback.setBlockVolume(own);
 		}
-		// 界面自己保存一份：之后音量条只认这个值，不再逐帧反查混音器缓存
-		this.currentVolume = own;
-		ClientRadioPlayback.setBlockVolume(own);
 
 		this.rebuild();
 		this.requestStationsThrottled();
@@ -229,6 +238,10 @@ public class RadioScreen extends Screen {
 
 	/** 让当前选中项在滚动区域内可见（进入界面时默认高亮并滚动到它）。 */
 	private void ensureSelectedVisible() {
+		if (this.listBottom <= this.listTop) {
+			// 尚未布局（init 之前）：只记选择，init 末尾会重新对齐
+			return;
+		}
 		int index = indexOf(this.selectedId);
 		if (index < 0) {
 			return;
@@ -265,6 +278,86 @@ public class RadioScreen extends Screen {
 		ClientRadioNetwork.requestStations();
 	}
 
+	// ---------------------------------------------------------------- 随身听配对
+
+	/**
+	 * 这台收音机是否已被<b>本玩家</b>的随身听占用。
+	 *
+	 * <p>判据直接读方块实体的 {@code walkman_owner}：方块实体本来就会把 NBT
+	 * 同步给客户端，所以配对状态是「世界数据」而不是需要额外通道维持的会话状态。
+	 * 读不到方块（区块未加载）时保守返回 {@code false}。
+	 */
+	protected boolean isPairedWithMe() {
+		if (this.blockPos == null) {
+			return false;
+		}
+		net.minecraft.client.Minecraft client = net.minecraft.client.Minecraft.getInstance();
+		if (client.player == null || client.level == null) {
+			return false;
+		}
+		if (!client.level.isLoaded(this.blockPos)
+				|| !(client.level.getBlockEntity(this.blockPos)
+						instanceof radiosmile.block.entity.RadioBlockEntity be)) {
+			return false;
+		}
+		return client.player.getUUID().toString().equals(be.getWalkmanOwner());
+	}
+
+	/** 「配对随身听」按钮的文字：已配对时改为状态说明。 */
+	private Component pairButtonLabel() {
+		return Component.translatable(isPairedWithMe()
+				? "gui.radio-smile.pair_walkman.paired"
+				: "gui.radio-smile.pair_walkman");
+	}
+
+	/** 按当前配对状态刷新按钮（置灰 + 换文案）。幂等，可每 tick 调用。 */
+	private void refreshPairButton() {
+		if (this.pairButton == null) {
+			return;
+		}
+		boolean paired = this.isPairedWithMe();
+		this.pairButton.active = !paired;
+		this.pairButton.setMessage(this.pairButtonLabel());
+	}
+
+	/**
+	 * 已配对时跟随方块音量：随身听那边调音量会写进方块 NBT，
+	 * 界面应当立刻反映出来（拖动中除外——那时界面是权威值）。
+	 */
+	private void syncVolumeFromPairedWalkman() {
+		if (this.blockPos == null || this.draggingVolume || !this.isPairedWithMe()) {
+			return;
+		}
+		net.minecraft.client.Minecraft client = net.minecraft.client.Minecraft.getInstance();
+		if (client.level == null || !client.level.isLoaded(this.blockPos)
+				|| !(client.level.getBlockEntity(this.blockPos)
+						instanceof radiosmile.block.entity.RadioBlockEntity be)) {
+			return;
+		}
+		float volume = be.getVolume();
+		if (Math.abs(volume - this.currentVolume) < 0.001F) {
+			return;
+		}
+		this.currentVolume = volume;
+		radiosmile.client.radio.ClientRadioPlayback.setBlockVolume(volume);
+		radiosmile.client.audio.ClientAudioPlayer.setVolume(this.blockPos, volume);
+	}
+
+	/**
+	 * 界面标题。
+	 *
+	 * <p>收音机被自己的随身听配对后，标题追加「（@玩家名 的随身听）」，
+	 * 让玩家一眼看出这台机器当前归谁控制；随身听界面覆写前由基类返回原名。
+	 */
+	protected Component displayTitle() {
+		if (this.blockPos != null && this.isPairedWithMe()) {
+			net.minecraft.client.Minecraft client = net.minecraft.client.Minecraft.getInstance();
+			String name = client.player != null ? client.player.getName().getString() : "";
+			return Component.translatable("gui.radio-smile.radio.title.paired", name);
+		}
+		return this.title;
+	}
+
 	@Override
 	public void tick() {
 		super.tick();
@@ -275,6 +368,9 @@ public class RadioScreen extends Screen {
 				|| (this.shown.isEmpty() && ClientRadioData.isLoaded())) {
 			this.rebuild();
 		}
+		// 方块同步包随时可能到达（手动操作断开配对、随身听调音量）
+		this.refreshPairButton();
+		this.syncVolumeFromPairedWalkman();
 	}
 
 	/**
@@ -356,6 +452,20 @@ public class RadioScreen extends Screen {
 	protected void onConfirmNoBlock(String selectionId) {
 	}
 
+	/**
+	 * 用服务端返回的值刷新当前高亮的频道（随身听界面回填玩家 NBT 里的选择）。
+	 */
+	protected void applySelectedStation(String stationId) {
+		this.selectedId = stationId == null ? "" : stationId;
+		this.ensureSelectedVisible();
+	}
+
+	/** 用服务端返回的值刷新音量条并立即生效（随身听界面回填玩家 NBT 里的音量）。 */
+	protected void applyVolumeValue(float volume) {
+		this.currentVolume = Math.max(0.0F, Math.min(1.0F, volume));
+		radiosmile.client.radio.ClientRadioPlayback.setBlockVolume(this.currentVolume);
+	}
+
 	private void rebuild() {
 		String query = this.searchBox == null ? "" : this.searchBox.getValue().trim().toLowerCase(Locale.ROOT);
 		List<RadioStation> result = new ArrayList<>();
@@ -376,7 +486,7 @@ public class RadioScreen extends Screen {
 	@Override
 	public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
 		this.renderBackground(graphics);
-		graphics.drawCenteredString(this.font, this.title, this.width / 2, 10, 0xFFFFFF);
+		graphics.drawCenteredString(this.font, this.displayTitle(), this.width / 2, 10, 0xFFFFFF);
 
 		this.renderList(graphics, mouseX, mouseY);
 		this.renderVolume(graphics);

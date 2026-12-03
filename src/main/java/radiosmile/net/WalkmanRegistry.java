@@ -1,14 +1,14 @@
 package radiosmile.net;
 
-import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 
 import radiosmile.SmileSRadio;
@@ -17,29 +17,38 @@ import radiosmile.radio.RadioStation;
 import radiosmile.radio.RadioStationRegistry;
 
 /**
- * 随身听登记表（服务端）。
+ * 随身听登记（服务端）。
  *
- * <p>随身听是<b>玩家身上</b>的选台器：它自己不出声（为后续功能预留），
- * 但可以与一台收音机<b>配对</b>——配对后收音机镜像随身听的选台与音量，
- * 就像手机连上蓝牙音箱。
- *
- * <h2>两条登记</h2>
+ * <h2>存储模型：两端各记一半</h2>
+ * 配对关系<b>不是内存表</b>，而是写进真正拥有它的一方：
  * <ul>
- *   <li>{@link #SELECTIONS}：每个玩家随身听当前选的频道（配对与否都保存，
- *       先选台后配对的顺序也能成立）；</li>
- *   <li>{@link #PAIRINGS}：配对关系（玩家 -> 收音机方块）。</li>
+ *   <li><b>玩家 NBT</b>（根标签 {@value #TAG_ROOT}）保存随身听自己的状态：
+ *       {@code Pos}（已配对的收音机坐标，<b>缺失 = 未绑定</b>）、
+ *       {@code Station}（当前选台）、{@code Volume}；</li>
+ *   <li><b>方块 NBT</b>（{@code walkman_owner}）保存占用者的玩家 UUID。</li>
+ * </ul>
+ * 这样配对关系跟着玩家存档走、跟着方块存档走，服务端重启与玩家重连都不会丢；
+ * 方块实体本来就会把 NBT 同步给客户端，界面<b>不需要任何额外的状态推送包</b>
+ * ——它直接读方块上的 owner 就知道这台机器归谁。
+ *
+ * <p>{@link #STATES} 只是玩家 NBT 的<b>运行时副本</b>（避免每次操作都去翻
+ * 玩家存档），由 {@code ServerPlayerWalkmanMixin} 在存/读档时同步：
+ * 读档填充、存档写回。
+ *
+ * <h2>断开规则</h2>
+ * <ul>
+ *   <li><b>手动操作</b>（在收音机界面选台 / 调音量）→ 断开，<b>不空选</b>：
+ *       那次操作本身就是玩家意图，清理会把它抹掉；</li>
+ *   <li><b>超出 {@value #PAIR_RANGE_S} 格</b>（仿蓝牙）→ 断开，收音机随之<b>空选</b>；
+ *       镜像源已经不在身边，继续放旧频道与「已断开」的体感矛盾；</li>
+ *   <li><b>方块消失 / 被他人接管</b> → 只清玩家绑定，不动世界。</li>
  * </ul>
  *
- * <h2>距离规则（仿蓝牙）</h2>
- * 连接距离 {@value #PAIR_RANGE_S} 格：配对动作要求在范围内；建立配对后由
- * {@link #sweep()} 巡检，超出范围自动断开，<b>收音机随之空选</b>（镜像源没了，
- * 继续播旧频道反而与「已断开」的体感矛盾）。断开后重新走进范围需要再按一次配对。
- *
  * <h2>线程纪律</h2>
- * {@code setSelection / setVolume / pair} 由网络处理器经 {@code server.execute}
- * 调到主线程；{@link #sweep()} 在推送线程跑，需要碰世界的动作全部
- * {@code server.execute} 回主线程——与 {@code AudioStreamManager#sweepStreamingSubs}
- * 同一套纪律。
+ * 除 {@link #sweep()} 以外的方法都在服务端主线程调用（网络处理器经
+ * {@code server.execute} 进来）。{@code sweep()} 跑在推送线程，只做只读判定，
+ * 任何写操作都 {@code server.execute} 回主线程，并在主线程<b>重新校验</b>
+ * 一次状态——判定与执行之间玩家可能已经重新配对。
  */
 public final class WalkmanRegistry {
 	/** 连接距离（格）：仿蓝牙日常最大连接距离。 */
@@ -47,173 +56,363 @@ public final class WalkmanRegistry {
 	/** 仅用于文本展示的整数格数。 */
 	public static final String PAIR_RANGE_S = "15";
 
-	/** 每个玩家随身听当前选择的频道（空白 = 未选择/已清空）。 */
-	private static final Map<UUID, String> SELECTIONS = new ConcurrentHashMap<>();
+	/** 玩家 NBT 上的随身听根标签。 */
+	public static final String TAG_ROOT = "Walkman";
+	private static final String TAG_POS = "Pos";
+	private static final String TAG_STATION = "Station";
+	private static final String TAG_VOLUME = "Volume";
 
-	/** 一条配对：玩家 + 收音机方块。玩家引用同时用于距离巡检与下线判定。 */
-	private record Pairing(ServerPlayer player, BlockPos pos) {
+	/**
+	 * 随身听的持久化状态（玩家 NBT 的内存副本）。
+	 *
+	 * <p>字段按蓝牙的两层语义分开：
+	 * <ul>
+	 *   <li>{@link #pos} = <b>配对（bond）</b>：写进两端 NBT，重启/重连都在；</li>
+	 *   <li>{@link #connected} = <b>连接（connection）</b>：纯运行时，
+	 *       超距断开、回来自动重连，不影响配对。</li>
+	 * </ul>
+	 * 字段被巡检线程读、主线程写，必须 {@code volatile}。
+	 */
+	private static final class State {
+		/** 已配对的收音机坐标；{@code null} = 未绑定。 */
+		volatile BlockPos pos;
+		/** 当前选台（空串 = 未选择）。 */
+		volatile String station = "";
+		/** 随身听侧的音量（配对后同步给收音机）。 */
+		volatile float volume = 1.0F;
+		/** 连接是否建立（超距为 {@code false}，但配对仍保留）。 */
+		volatile boolean connected = true;
 	}
 
-	/** 配对关系：玩家 -> 收音机方块。 */
-	private static final Map<UUID, Pairing> PAIRINGS = new ConcurrentHashMap<>();
+	private static final Map<UUID, State> STATES = new ConcurrentHashMap<>();
+
+	/** 巡检需要玩家列表；由主类在服务端启动/停止时设置。 */
+	private static volatile MinecraftServer server;
 
 	private WalkmanRegistry() {
 	}
 
-	/** 更新随身听选择的频道，并即时同步给已配对的收音机。主线程调用。 */
-	public static void setSelection(ServerPlayer player, String stationId) {
-		String selection = stationId == null ? "" : stationId;
-		String previous = SELECTIONS.put(player.getUUID(), selection);
-		if (selection.equals(previous)) {
+	public static void setServer(MinecraftServer instance) {
+		server = instance;
+	}
+
+	// ---------------------------------------------------------------- NBT 读写
+
+	/** 读档（由 mixin 在 {@code ServerPlayer#readAdditionalSaveData} 尾部调用）。 */
+	public static void readPlayerTag(ServerPlayer player, CompoundTag tag) {
+		if (player == null) {
 			return;
 		}
-		applyToPaired(player);
+		if (!tag.contains(TAG_ROOT)) {
+			STATES.remove(player.getUUID());
+			return;
+		}
+		CompoundTag root = tag.getCompound(TAG_ROOT);
+		State state = new State();
+		state.station = root.getString(TAG_STATION);
+		state.volume = root.contains(TAG_VOLUME) ? root.getFloat(TAG_VOLUME) : 1.0F;
+		if (root.contains(TAG_POS)) {
+			int[] xyz = root.getIntArray(TAG_POS);
+			if (xyz.length == 3) {
+				state.pos = new BlockPos(xyz[0], xyz[1], xyz[2]);
+			}
+		}
+		STATES.put(player.getUUID(), state);
+	}
+
+	/** 存档（由 mixin 在 {@code ServerPlayer#addAdditionalSaveData} 尾部调用）。 */
+	public static void writePlayerTag(ServerPlayer player, CompoundTag tag) {
+		if (player == null) {
+			return;
+		}
+		State state = STATES.get(player.getUUID());
+		if (state == null || (state.pos == null && state.station.isBlank())) {
+			// 什么都没选、也没配对：不写这个标签，避免存档里堆空壳
+			tag.remove(TAG_ROOT);
+			return;
+		}
+		CompoundTag root = new CompoundTag();
+		if (state.pos != null) {
+			root.putIntArray(TAG_POS,
+					new int[]{state.pos.getX(), state.pos.getY(), state.pos.getZ()});
+		}
+		if (!state.station.isBlank()) {
+			root.putString(TAG_STATION, state.station);
+		}
+		root.putFloat(TAG_VOLUME, state.volume);
+		tag.put(TAG_ROOT, root);
+	}
+
+	// ---------------------------------------------------------------- 操作入口
+
+	/**
+	 * 回随身听自身状态（选台 + 音量）。主线程调用。
+	 *
+	 * <p>随身听的选择存在玩家 NBT 里，客户端进世界时一无所知；
+	 * 打开界面时问一次，避免「界面显示未选择、点确认就把记录清空」。
+	 * 配对关系<b>不</b>走这条通道：它从方块实体的 {@code walkman_owner} 直接读。
+	 */
+	public static void queryState(ServerPlayer player) {
+		if (player == null || player.hasDisconnected()) {
+			return;
+		}
+		if (!net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking
+				.canSend(player, RadioNetworking.S2C_WALKMAN_STATE)) {
+			return;
+		}
+		State state = stateOf(player);
+		net.minecraft.network.FriendlyByteBuf buf =
+				new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+		buf.writeUtf(state.station);
+		buf.writeFloat(state.volume);
+		net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking
+				.send(player, RadioNetworking.S2C_WALKMAN_STATE, buf);
+	}
+
+	/** 更新随身听选择的频道，并即时同步给已配对的收音机。主线程调用。 */
+	public static void setSelection(ServerPlayer player, String stationId) {
+		State state = stateOf(player);
+		String selection = stationId == null ? "" : stationId;
+		if (selection.equals(state.station)) {
+			return;
+		}
+		state.station = selection;
+		applyStation(player, state);
 	}
 
 	/** 更新随身听音量：只作用于配对的收音机（随身听自己不出声）。主线程调用。 */
 	public static void setVolume(ServerPlayer player, float volume) {
-		Pairing pairing = PAIRINGS.get(player.getUUID());
-		if (pairing == null) {
-			return;
+		State state = stateOf(player);
+		state.volume = Math.max(0.0F, Math.min(1.0F, volume));
+		if (state.pos != null) {
+			applyVolume(player, state.pos, state.volume);
 		}
-		float clamped = Math.max(0.0F, Math.min(1.0F, volume));
-		applyVolume(player, pairing.pos(), clamped);
 	}
 
 	/**
-	 * 与某台收音机配对，并立即把随身听的频道同步过去。主线程调用。
+	 * 与某台收音机配对：写两端 NBT，并立即把随身听的选台同步过去。主线程调用。
 	 *
-	 * <p>校验顺序刻意是「先方块、后距离」：两种失败给不同的提示，
+	 * <p>校验顺序刻意是「先方块、后距离」：两种失败给不同提示，
 	 * 玩家一眼分清是走远了还是点错了方块。
 	 *
 	 * @return 是否配对成功
 	 */
 	public static boolean pair(ServerPlayer player, BlockPos pos) {
-		if (pos == null) {
+		if (player == null || pos == null) {
 			return false;
 		}
 		if (!(player.level().getBlockEntity(pos) instanceof RadioBlockEntity)) {
 			message(player, "msg.radio-smile.walkman.no_radio");
 			return false;
 		}
-		double distSq = player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
-		if (distSq > PAIR_RANGE * PAIR_RANGE) {
+		if (!withinRange(player, pos)) {
 			message(player, "msg.radio-smile.walkman.far");
 			return false;
 		}
-		PAIRINGS.put(player.getUUID(), new Pairing(player, pos.immutable()));
+		State state = stateOf(player);
+		String myId = player.getUUID().toString();
+		// 换绑：先把旧方块上的 owner 清掉，否则旧机器会一直显示"已配对"
+		if (state.pos != null && !state.pos.equals(pos)) {
+			releaseBlock(player, state.pos, true);
+		}
+		// 接管：这台机器如果被别人的随身听占着，把对方的玩家侧绑定清掉
+		if (player.level().getBlockEntity(pos) instanceof RadioBlockEntity be) {
+			String owner = be.getWalkmanOwner();
+			if (!owner.isBlank() && !owner.equals(myId)) {
+				releasePlayerByOwner(player.getServer(), owner, pos);
+			}
+			be.setWalkmanOwner(myId);
+		}
+		state.pos = pos.immutable();
+		state.connected = true;
 		SmileSRadio.LOGGER.info("玩家 {} 的随身听已配对收音机 @{}",
 				player.getName().getString(), pos);
 		message(player, "msg.radio-smile.walkman.paired");
-		applyToPaired(player);
+		// 配对即同步一次随身听的全部数据：频道 + 音量（两者与方块 NBT 同构）
+		applyStation(player, state);
+		applyVolume(player, state.pos, state.volume);
 		return true;
 	}
 
 	/**
-	 * 玩家下线：清掉两条登记，配对的收音机随之<b>空选</b>。
+	 * 玩家在<b>收音机界面</b>上手动操作了这台机器（选台 / 调音量）。
 	 *
-	 * <p>下线 = 彻底离开连接范围（比超距更远），蓝牙音箱此时也会停止播放。
-	 * 必须在清表<b>之前</b>读出配对方块——清完就找不到了。
-	 * 主线程调用（DISCONNECT 事件在服务端线程触发）。
+	 * <p>手动操作意味着「玩家接管了这台收音机」，与蓝牙音箱被直接拧旋钮
+	 * 会断开手机连接是同一件事：随身听<b>断开配对</b>，此后在随身听里的
+	 * 改动不再同步到这台机器。
+	 *
+	 * <p><b>不空选</b>：刚刚这次操作本身就是玩家的意图，任何清理都会把它抹掉。
+	 */
+	public static void onManualControl(ServerPlayer player, BlockPos pos) {
+		if (player == null || pos == null) {
+			return;
+		}
+		State state = STATES.get(player.getUUID());
+		if (state == null || state.pos == null || !state.pos.equals(pos)) {
+			// 没配对，或者配的是另一台：这次操作与随身听无关
+			return;
+		}
+		state.pos = null;
+		state.connected = true;
+		releaseBlock(player, pos, false);
+		SmileSRadio.LOGGER.info("玩家 {} 手动操作了收音机 @{}，随身听配对已断开",
+				player.getName().getString(), pos);
+		message(player, "msg.radio-smile.walkman.unpaired_manual");
+	}
+
+	/**
+	 * 玩家下线：<b>断开连接并解除配对</b>。
+	 *
+	 * <p>蓝牙里下线只该断连接、保留配对；但这里的"人离开服务器"等于设备被带走，
+	 * 方块侧留着一个永远连不上的 owner 没有意义，所以按用户要求两端一起清：
+	 * <ul>
+	 *   <li>方块 NBT：清 {@code walkman_owner}，并让收音机空选；</li>
+	 *   <li>玩家 NBT：清 {@code Walkman.Pos}（选台与音量<b>保留</b>——
+	 *       那是随身听自己的设置，下次配对还会带过去）。</li>
+	 * </ul>
+	 *
+	 * <p><b>时机</b>：Fabric 的 DISCONNECT 在 {@code PlayerList.remove} 保存玩家数据
+	 * <b>之前</b>触发，所以这里改的内存副本会被写进存档。
 	 */
 	public static void onPlayerQuit(ServerPlayer player) {
-		Pairing pairing = PAIRINGS.remove(player.getUUID());
-		SELECTIONS.remove(player.getUUID());
-		if (pairing == null) {
+		if (player == null) {
 			return;
 		}
-		clearRadio(player, pairing.pos());
+		State state = STATES.get(player.getUUID());
+		if (state == null || state.pos == null) {
+			return;
+		}
+		BlockPos pos = state.pos;
+		state.pos = null;
+		state.connected = true;
+		releaseBlock(player, pos, true);
+		SmileSRadio.LOGGER.info("玩家 {} 下线，随身听与收音机 @{} 的配对已解除（两端 NBT 已清）",
+				player.getName().getString(), pos);
 	}
 
-	/** 玩家上线兜底清登记（正常情况下 DISCONNECT 已清过，幂等）。 */
-	public static void clear(UUID playerId) {
-		SELECTIONS.remove(playerId);
-		PAIRINGS.remove(playerId);
-	}
+	// ---------------------------------------------------------------- 巡检
 
 	/**
-	 * 巡检配对距离（推送线程周期调用，约 2 秒一次）。
+	 * 巡检连接状态（推送线程周期调用，约 2 秒一次）。
 	 *
-	 * <p>超距 / 玩家下线：断开配对，并让收音机<b>空选</b>（世界操作回主线程）。
-	 * 方块被拆掉只断配对，不去动其它方块。
+	 * <p>判定按蓝牙的两层语义分三种情况：
+	 * <ol>
+	 *   <li><b>方块不再归自己</b>（被拆 / 被接管）→ 解除配对，只清玩家侧；</li>
+	 *   <li><b>超出 15 格</b> → 只<b>断开连接</b>：收音机空选，配对与两端 NBT
+	 *       都保留。这正是蓝牙的 supervision timeout：走出范围掉连接，
+	 *       但设备仍是"已配对"；</li>
+	 *   <li><b>回到范围内</b> → <b>自动重连</b>：把随身听的选台与音量重新写回
+	 *       那台收音机，玩家不需要再按一次配对。</li>
+	 * </ol>
+	 *
+	 * <p>只做只读判定，写操作全部回主线程；回主线程后<b>重新校验</b>一次，
+	 * 避免「判定时超距、执行前又走回来」被误处理。
 	 */
 	public static void sweep() {
-		if (PAIRINGS.isEmpty()) {
+		MinecraftServer current = server;
+		if (current == null) {
 			return;
 		}
-		List<Pairing> outOfRange = new ArrayList<>();
-		Iterator<Map.Entry<UUID, Pairing>> it = PAIRINGS.entrySet().iterator();
-		while (it.hasNext()) {
-			Map.Entry<UUID, Pairing> entry = it.next();
-			Pairing pairing = entry.getValue();
-			ServerPlayer player = pairing.player();
-			// 下线（与 STREAMING_SUBS 的巡检同判据，推送线程可直接读）
-			if (player.hasDisconnected()) {
-				it.remove();
-				outOfRange.add(pairing);
-				continue;
-			}
-			if (!player.level().isLoaded(pairing.pos())) {
-				continue;
-			}
-			double distSq = player.distanceToSqr(pairing.pos().getX() + 0.5,
-					pairing.pos().getY() + 0.5, pairing.pos().getZ() + 0.5);
-			if (distSq > PAIR_RANGE * PAIR_RANGE) {
-				it.remove();
-				outOfRange.add(pairing);
-				continue;
-			}
-			// 方块不再是收音机（被拆/被替换）：只断配对
-			if (!(player.level().getBlockEntity(pairing.pos()) instanceof RadioBlockEntity)) {
-				it.remove();
-			}
+		List<ServerPlayer> players;
+		try {
+			players = List.copyOf(current.getPlayerList().getPlayers());
+		} catch (Throwable t) {
+			// 玩家列表正在变动：下一轮再说
+			return;
 		}
-		for (Pairing pairing : outOfRange) {
-			ServerPlayer player = pairing.player();
-			if (player.hasDisconnected()) {
+		for (ServerPlayer player : players) {
+			State state = STATES.get(player.getUUID());
+			if (state == null || state.pos == null) {
 				continue;
 			}
-			UUID playerId = player.getUUID();
-			BlockPos pos = pairing.pos();
-			SmileSRadio.LOGGER.info("玩家 {} 超出 {} 格范围，随身听配对断开 @{}",
-					player.getName().getString(), PAIR_RANGE_S, pos);
-			var server = player.getServer();
-			if (server == null) {
+			BlockPos pos = state.pos;
+			if (player.hasDisconnected() || !player.level().isLoaded(pos)) {
 				continue;
 			}
-			server.execute(() -> {
-				// 巡检间隙玩家可能已经走回来重新配对（PAIRINGS 里有新登记）：
-				// 那是「活着」的配对，绝不能把它对应的方块清掉。
-				Pairing current = PAIRINGS.get(playerId);
-				if (current != null && current.pos().equals(pos)) {
-					return;
-				}
-				message(player, "msg.radio-smile.walkman.dropped");
-				clearRadio(player, pos);
-			});
+			boolean stillOwner = player.level().getBlockEntity(pos) instanceof RadioBlockEntity be
+					&& isOwner(be, player);
+			if (!stillOwner) {
+				current.execute(() -> unpairLost(player, pos));
+				continue;
+			}
+			boolean inRange = withinRange(player, pos);
+			if (inRange == state.connected) {
+				continue;
+			}
+			if (inRange) {
+				current.execute(() -> reconnect(player, pos));
+			} else {
+				current.execute(() -> disconnect(player, pos));
+			}
 		}
 	}
 
+	/** 方块侧已不再指向自己（被拆 / 被接管）：解除配对（玩家侧）。主线程调用。 */
+	private static void unpairLost(ServerPlayer player, BlockPos pos) {
+		State state = STATES.get(player.getUUID());
+		if (state == null || state.pos == null || !state.pos.equals(pos)) {
+			return;
+		}
+		state.pos = null;
+		state.connected = true;
+		SmileSRadio.LOGGER.info("玩家 {} 的随身听与收音机 @{} 的配对已失效（方块变更或已被接管）",
+				player.getName().getString(), pos);
+		message(player, "msg.radio-smile.walkman.lost");
+	}
+
 	/**
-	 * 把随身听当前的选台同步给配对的收音机。主线程调用。
+	 * 超出连接距离：断开连接，收音机空选，<b>配对保留</b>。主线程调用。
 	 *
-	 * <p>频道无效（不在服务端电台清单里）时按空选处理：无效频道如果写进 NBT，
-	 * 收音机会亮「未知频道」故障音——随身听选了一个不存在的台，等效于没选。
+	 * <p>与蓝牙一致：掉的是链路，不是绑定。玩家走回来时
+	 * {@link #reconnect} 会把频道与音量重新同步过去。
 	 */
-	private static void applyToPaired(ServerPlayer player) {
-		Pairing pairing = PAIRINGS.get(player.getUUID());
-		if (pairing == null) {
+	private static void disconnect(ServerPlayer player, BlockPos pos) {
+		State state = STATES.get(player.getUUID());
+		if (state == null || state.pos == null || !state.pos.equals(pos) || !state.connected) {
 			return;
 		}
-		BlockPos pos = pairing.pos();
-		double distSq = player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
-		if (distSq > PAIR_RANGE * PAIR_RANGE) {
+		if (withinRange(player, pos)) {
+			// 判定与执行之间走回来了：保持连接
 			return;
 		}
-		if (!(player.level().getBlockEntity(pos) instanceof RadioBlockEntity be)) {
+		state.connected = false;
+		SmileSRadio.LOGGER.info("玩家 {} 超出 {} 格，随身听连接断开 @{}（配对保留）",
+				player.getName().getString(), PAIR_RANGE_S, pos);
+		// 镜像源已经不在身边：收音机空选，但不动 walkman_owner
+		clearChannel(player, pos);
+		message(player, "msg.radio-smile.walkman.disconnected");
+	}
+
+	/** 回到连接距离：自动重连，把随身听的选台与音量重新写回方块。主线程调用。 */
+	private static void reconnect(ServerPlayer player, BlockPos pos) {
+		State state = STATES.get(player.getUUID());
+		if (state == null || state.pos == null || !state.pos.equals(pos) || state.connected) {
 			return;
 		}
-		String selection = SELECTIONS.getOrDefault(player.getUUID(), "");
+		if (!withinRange(player, pos)) {
+			return;
+		}
+		state.connected = true;
+		SmileSRadio.LOGGER.info("玩家 {} 回到 {} 格内，随身听自动重连 @{}",
+				player.getName().getString(), PAIR_RANGE_S, pos);
+		applyStation(player, state);
+		applyVolume(player, pos, state.volume);
+		message(player, "msg.radio-smile.walkman.reconnected");
+	}
+
+	// ---------------------------------------------------------------- 同步实现
+
+	/** 把随身听的选台同步给配对的收音机。主线程调用。 */
+	private static void applyStation(ServerPlayer player, State state) {
+		BlockPos pos = state.pos;
+		if (pos == null || !withinRange(player, pos)) {
+			return;
+		}
+		if (!(player.level().getBlockEntity(pos) instanceof RadioBlockEntity be) || !isOwner(be, player)) {
+			return;
+		}
+		String selection = state.station;
+		// 频道无效（不在服务端电台清单里）按空选处理：写进 NBT 会亮「未知频道」故障音
 		if (!selection.isBlank() && findStation(selection) == null) {
 			selection = "";
 		}
@@ -224,33 +423,104 @@ public final class WalkmanRegistry {
 		// 收音机的订阅必须跟着频道走：留着旧频道的订阅会持续推旧音频，
 		// 而且推送线程「以订阅频道为准写回 NBT」的纠偏会把刚写的新频道又改回去。
 		AudioStreamManager.rebuildBlock(pos, selection);
-		SmileSRadio.LOGGER.info("随身听同步 {} -> 收音机 @{}（配对玩家 {}）",
+		SmileSRadio.LOGGER.info("随身听同步 {} -> 收音机 @{}（玩家 {}）",
 				selection.isBlank() ? "（空选）" : selection, pos, player.getName().getString());
 	}
 
-	/** 把音量写进配对收音机的 NBT（客户端经方块同步与扫描自动应用）。主线程调用。 */
+	/** 把音量写进配对收音机的 NBT（客户端经方块同步自动应用）。主线程调用。 */
 	private static void applyVolume(ServerPlayer player, BlockPos pos, float volume) {
-		double distSq = player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
-		if (distSq > PAIR_RANGE * PAIR_RANGE) {
+		if (!withinRange(player, pos)) {
 			return;
 		}
-		if (player.level().getBlockEntity(pos) instanceof RadioBlockEntity be) {
+		if (player.level().getBlockEntity(pos) instanceof RadioBlockEntity be && isOwner(be, player)) {
 			be.setVolume(volume);
 		}
 	}
 
-	/** 让一台收音机空选：先拆订阅（防止推送线程把旧频道写回 NBT），再清 NBT。主线程调用。 */
-	private static void clearRadio(ServerPlayer player, BlockPos pos) {
-		if (!player.level().isLoaded(pos)) {
+	/**
+	 * 只让收音机空选（先拆订阅再清 NBT 频道），<b>不动占用标记</b>。
+	 *
+	 * <p>超距断开专用：链路断了要停播，但配对还在，owner 必须保留
+	 * 才能在走回来时自动重连。主线程调用。
+	 */
+	private static void clearChannel(ServerPlayer player, BlockPos pos) {
+		if (pos == null || !player.level().isLoaded(pos)) {
 			return;
 		}
 		if (!(player.level().getBlockEntity(pos) instanceof RadioBlockEntity be)) {
 			return;
 		}
+		if (!isOwner(be, player)) {
+			return;
+		}
+		// 先拆订阅（防止推送线程把旧频道写回 NBT），再清 NBT
 		AudioStreamManager.rebuildBlock(pos, "");
 		if (!be.getStation().isBlank()) {
 			be.setStation("");
 		}
+	}
+
+	/**
+	 * 清掉方块上的占用标记；{@code alsoEmptyChannel} 为真时同时让收音机空选。
+	 *
+	 * <p><b>只动自己占用的机器</b>：方块已经归别人时直接返回——
+	 * 否则超距判断的滞后窗口会把别人刚接管的收音机空选掉。
+	 * 主线程调用。
+	 */
+	private static void releaseBlock(ServerPlayer player, BlockPos pos, boolean alsoEmptyChannel) {
+		if (pos == null || !player.level().isLoaded(pos)) {
+			return;
+		}
+		if (!(player.level().getBlockEntity(pos) instanceof RadioBlockEntity be)) {
+			return;
+		}
+		if (!isOwner(be, player)) {
+			return;
+		}
+		be.setWalkmanOwner("");
+		if (alsoEmptyChannel) {
+			clearChannel(player, pos);
+		}
+	}
+
+	/** 接管配对时，把原 owner 玩家侧的绑定清掉。主线程调用。 */
+	private static void releasePlayerByOwner(MinecraftServer current, String ownerId, BlockPos pos) {
+		UUID ownerUuid;
+		try {
+			ownerUuid = UUID.fromString(ownerId);
+		} catch (IllegalArgumentException e) {
+			// 脏数据：方块上的 owner 不是合法 UUID，直接当作无人占用
+			return;
+		}
+		State ownerState = STATES.get(ownerUuid);
+		if (ownerState == null || ownerState.pos == null || !ownerState.pos.equals(pos)) {
+			return;
+		}
+		ownerState.pos = null;
+		SmileSRadio.LOGGER.info("收音机 @{} 被接管，已断开原配对玩家 {}",
+				pos, ownerId);
+		if (current == null) {
+			return;
+		}
+		ServerPlayer other = current.getPlayerList().getPlayer(ownerUuid);
+		if (other != null) {
+			message(other, "msg.radio-smile.walkman.taken");
+		}
+	}
+
+	// ---------------------------------------------------------------- 工具
+
+	private static State stateOf(ServerPlayer player) {
+		return STATES.computeIfAbsent(player.getUUID(), id -> new State());
+	}
+
+	private static boolean isOwner(RadioBlockEntity be, ServerPlayer player) {
+		return be.getWalkmanOwner().equals(player.getUUID().toString());
+	}
+
+	private static boolean withinRange(ServerPlayer player, BlockPos pos) {
+		return player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5)
+				<= PAIR_RANGE * PAIR_RANGE;
 	}
 
 	private static RadioStation findStation(String stationId) {

@@ -34,6 +34,9 @@ public final class RadioServerNetwork {
 					String stationId = buf.readUtf();
 					net.minecraft.core.BlockPos pos = buf.readBlockPos();
 					server.execute(() -> {
+						// 在收音机上手动选台 = 接管这台机器：先断开随身听配对，
+						// 否则配对关系还在，随身听的下一次改动会把刚选的频道覆盖掉。
+						WalkmanRegistry.onManualControl(player, pos);
 						persistSelection(player, pos, stationId);
 						sendSelectAck(player, stationId, pos);
 					});
@@ -80,7 +83,11 @@ public final class RadioServerNetwork {
 				(server, player, handler, buf, sender) -> {
 					net.minecraft.core.BlockPos pos = buf.readBlockPos();
 					float volume = buf.readFloat();
-					server.execute(() -> persistVolume(player, pos, volume));
+					server.execute(() -> {
+						// 拧这台机器的音量旋钮同样算接管（随身听路径不经过本通道）
+						WalkmanRegistry.onManualControl(player, pos);
+						persistVolume(player, pos, volume);
+					});
 				});
 
 		// ---------------------------------------------------------------- 随身听
@@ -102,6 +109,11 @@ public final class RadioServerNetwork {
 					net.minecraft.core.BlockPos pos = buf.readBlockPos();
 					server.execute(() -> WalkmanRegistry.pair(player, pos));
 				});
+
+		// 打开随身听界面时回一次自身状态（选台 + 音量来自玩家 NBT）
+		ServerPlayNetworking.registerGlobalReceiver(RadioNetworking.C2S_WALKMAN_QUERY,
+				(server, player, handler, buf, sender) ->
+						server.execute(() -> WalkmanRegistry.queryState(player)));
 	}
 
 	/** 把音量写回方块 NBT，同样做距离校验。 */

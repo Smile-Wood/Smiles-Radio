@@ -21,9 +21,19 @@ import radiosmile.registry.ModBlockEntities;
 public class RadioBlockEntity extends BlockEntity {
 	private static final String KEY_STATION = "station";
 	private static final String KEY_VOLUME = "volume";
+	/**
+	 * 占用这台收音机的随身听主人（玩家 UUID 字符串）；空串 = 未配对。
+	 *
+	 * <p>配对关系<b>两端各记一半</b>：玩家 NBT 记「配到哪台方块」，
+	 * 方块 NBT 记「归哪个玩家」。方块实体本来就会把 NBT 同步给客户端，
+	 * 因此界面直接读这个字段就能把「配对随身听」按钮置灰、给标题追加归属，
+	 * 不需要额外的状态推送包。
+	 */
+	private static final String KEY_WALKMAN_OWNER = "walkman_owner";
 
 	private String station = "";
 	private float volume = 1.0F;
+	private String walkmanOwner = "";
 
 	/**
 	 * 客户端专用的「故障」显示状态：非 0 表示当前放不出来，值就是
@@ -77,6 +87,22 @@ public class RadioBlockEntity extends BlockEntity {
 		this.sync();
 	}
 
+	/** 占用这台收音机的玩家 UUID 字符串；空串 = 未配对。 */
+	public String getWalkmanOwner() {
+		return this.walkmanOwner;
+	}
+
+	/** 设置占用者；传空串表示解除配对。客户端也要能读到（NBT 随方块同步）。 */
+	public void setWalkmanOwner(String owner) {
+		String value = owner == null ? "" : owner;
+		if (this.walkmanOwner.equals(value)) {
+			return;
+		}
+		this.walkmanOwner = value;
+		this.setChanged();
+		this.sync();
+	}
+
 	private void sync() {
 		if (this.level != null && !this.level.isClientSide) {
 			this.level.sendBlockUpdated(this.worldPosition, this.getBlockState(), this.getBlockState(), 3);
@@ -88,6 +114,9 @@ public class RadioBlockEntity extends BlockEntity {
 		super.saveAdditional(tag);
 		tag.putString(KEY_STATION, this.station);
 		tag.putFloat(KEY_VOLUME, this.volume);
+		if (!this.walkmanOwner.isBlank()) {
+			tag.putString(KEY_WALKMAN_OWNER, this.walkmanOwner);
+		}
 	}
 
 	@Override
@@ -95,6 +124,7 @@ public class RadioBlockEntity extends BlockEntity {
 		super.load(tag);
 		this.station = tag.getString(KEY_STATION);
 		this.volume = tag.contains(KEY_VOLUME) ? tag.getFloat(KEY_VOLUME) : 1.0F;
+		this.walkmanOwner = tag.contains(KEY_WALKMAN_OWNER) ? tag.getString(KEY_WALKMAN_OWNER) : "";
 	}
 
 	@Override

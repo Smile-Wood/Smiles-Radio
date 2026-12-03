@@ -66,6 +66,8 @@ public class SmileSRadio implements ModInitializer {
 			RadioReloadListener.setServer(server);
 			// 远程频道换成本地缓存后要重发频道列表，必须能在后台线程拿到 server
 			radiosmile.radio.RemoteStationFiles.setServer(server);
+			// 随身听巡检（推送线程）需要玩家列表
+			radiosmile.net.WalkmanRegistry.setServer(server);
 			RadioStationRegistry.load(server.getWorldPath(
 					net.minecraft.world.level.storage.LevelResource.ROOT));
 			HttpAudioServer.reconfigure();
@@ -104,7 +106,9 @@ public class SmileSRadio implements ModInitializer {
 					}
 					// 上来就全清：包括音频源（网络流会 close 掉那条 HTTP 连接）。
 					radiosmile.net.AudioStreamManager.unsubscribeAll(player);
-					// 随身听下线处理：断开配对，配对的收音机随之空选。
+					// 随身听：下线 = 设备被带走 → 断开连接并<b>解除配对</b>，
+					// 方块 NBT（walkman_owner）与玩家 NBT（Walkman.Pos）两端一起清。
+					// 本事件在玩家存档保存之前触发，因此这里改的状态会被写进磁盘。
 					radiosmile.net.WalkmanRegistry.onPlayerQuit(player);
 					LOGGER.info("玩家 {} 已下线，已清理其全部音频订阅", player.getName().getString());
 				});
@@ -127,6 +131,7 @@ public class SmileSRadio implements ModInitializer {
 		// 服务端停止时统一关闭所有音频源
 		ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
 			radiosmile.radio.RemoteStationFiles.setServer(null);
+			radiosmile.net.WalkmanRegistry.setServer(null);
 			HttpAudioServer.stop();
 			radiosmile.net.AudioStreamManager.shutdown();
 		});

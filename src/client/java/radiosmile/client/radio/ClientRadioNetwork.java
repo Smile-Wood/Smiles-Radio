@@ -254,6 +254,21 @@ public final class ClientRadioNetwork {
 					});
 				});
 
+		// 随身听自身状态（选台 + 音量）：来自玩家 NBT。
+		// 界面打开时会主动查询一次；这里负责回填缓存并刷新已打开的随身听界面。
+		ClientPlayNetworking.registerGlobalReceiver(RadioNetworking.S2C_WALKMAN_STATE,
+				(Minecraft client, ClientPacketListener handler, FriendlyByteBuf buf, PacketSender sender) -> {
+					String station = buf.readUtf(256);
+					float volume = buf.readFloat();
+					client.execute(() -> {
+						walkmanSelection = station;
+						walkmanVolume = volume;
+						if (client.screen instanceof radiosmile.client.gui.WalkmanScreen screen) {
+							screen.applyServerState(station, volume);
+						}
+					});
+				});
+
 		// 订阅状态
 		ClientPlayNetworking.registerGlobalReceiver(RadioNetworking.S2C_AUDIO_STATUS,
 				(Minecraft client, ClientPacketListener handler, FriendlyByteBuf buf, PacketSender sender) -> {
@@ -534,6 +549,29 @@ public final class ClientRadioNetwork {
 	}
 
 	// ---------------------------------------------------------------- 随身听
+
+	/** 随身听音量（客户端缓存，供界面回显玩家 NBT 里的值）。 */
+	private static volatile float walkmanVolume = 1.0F;
+
+	/** 随身听音量（客户端缓存值）。 */
+	public static float walkmanVolume() {
+		return walkmanVolume;
+	}
+
+	/**
+	 * 请求随身听自身状态（选台 + 音量）。
+	 *
+	 * <p>打开界面时调一次：这些值存在<b>玩家 NBT</b> 里，客户端进世界时是空的，
+	 * 必须问服务端要一次，否则界面显示「未选择」，玩家点确认就把记录清空了。
+	 * 配对关系不走这条通道——它从方块实体的 {@code walkman_owner} 直接读。
+	 */
+	public static void requestWalkmanState() {
+		if (!ClientPlayNetworking.canSend(RadioNetworking.C2S_WALKMAN_QUERY)) {
+			return;
+		}
+		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+		ClientPlayNetworking.send(RadioNetworking.C2S_WALKMAN_QUERY, buf);
+	}
 
 	/** 随身听当前选择的频道（纯客户端缓存，供界面回显上次选择）。 */
 	private static volatile String walkmanSelection = "";
