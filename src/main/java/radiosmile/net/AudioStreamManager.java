@@ -437,9 +437,21 @@ public final class AudioStreamManager {
 					long[] located = timeline.locate(round, positionInRound);
 					int index = (int) located[0];
 					long offsetInTrack = located[1];
-					// 首曲从「当前该播到的位置」开始（保证多人对齐），后续换曲从 0 开始
-					AudioSource trackSource = openTrack(
-							timeline.fileAt(round, index), offsetInTrack, index, preferredKbps);
+					// 首曲从「当前该播到的位置」开始（保证多人对齐），后续换曲从 0 开始。
+					// 定位槽若还在下载队列（挂起占位），与 {@code PlaylistAudioSource.advance()}
+					// 一样先跳过——否则会对一个根本不存在的文件白打一条
+					// 「缺少 MP3 转码产物」的误导性 ERROR。
+					Path headFile = timeline.fileAt(round, index);
+					AudioSource trackSource = null;
+					if (!radiosmile.radio.RemoteAudioCache.isQueuedUnstarted(headFile)) {
+						try {
+							trackSource = openTrack(
+									headFile, offsetInTrack, index, preferredKbps);
+						} catch (IOException e) {
+							SmileSRadio.LOGGER.debug(
+									"播放列表定位曲目打开失败，转探测前移：{}", headFile, e);
+						}
+					}
 					int startRound = round;
 					int startIndex = index;
 					if (trackSource == null) {
