@@ -574,12 +574,56 @@ public class RadioScreen extends Screen {
 
 	/** 确认：把选择发给服务端（含方块坐标，用于写入 NBT），并自动关闭界面。 */
 	/**
+	 * 「确定」时把实际增益拉回玩家的设备音量（{@code RealVolume}）。
+	 *
+	 * <p>两个音量分开存之后会出现「真实音量 ≠ 实际音量」：随身听配对期间
+	 * 方块的实际增益被随身听接管，玩家自己拧出来的那个数留在 RealVolume 里没动。
+	 * 滑块的语义是「我设多少就该是多少」，所以按下确定时对齐一次。
+	 *
+	 * <p>三条不做的情况：
+	 * <ul>
+	 *   <li><b>随身听还绑着</b>——滑块此刻转的是随身听的音量，机器只是替它出声，
+	 *       这时候「恢复」等于把刚拧的音量又改回去；</li>
+	 *   <li><b>任一侧是 0</b>——0 在新语义里是「待机」这个瞬态
+	 *       （Magiclink、收音机上换台都会落到 0），不是玩家设的音量；
+	 *       把它拉回 <i>设备音量</i> 等于让刚待机的机器自己又响起来；</li>
+	 *   <li>两者本来就相等——无事可做。</li>
+	 * </ul>
+	 */
+	private void restoreRealVolumeOnConfirm() {
+		if (this.blockPos == null) {
+			return;
+		}
+		if (radiosmile.client.radio.ClientRadioNetwork.isWalkmanPaired()) {
+			return;
+		}
+		net.minecraft.client.Minecraft client = net.minecraft.client.Minecraft.getInstance();
+		if (client.level == null || !client.level.isLoaded(this.blockPos)
+				|| !(client.level.getBlockEntity(this.blockPos)
+						instanceof radiosmile.block.entity.RadioBlockEntity be)) {
+			return;
+		}
+		float real = be.getRealVolume();
+		float actual = be.getVolume();
+		if (real <= 0.001F || actual <= 0.001F || Math.abs(real - actual) < 0.001F) {
+			return;
+		}
+		this.currentVolume = real;
+		radiosmile.client.radio.ClientRadioPlayback.setBlockVolume(real);
+		radiosmile.client.audio.ClientAudioPlayer.setVolume(this.blockPos, real);
+		ClientRadioNetwork.setVolume(this.blockPos, real);
+	}
+
+	/**
 	 * 确认。
 	 *
 	 * <p>选中了频道就同步给服务端并开始拉流；若选择被清空（再次点击已选中的项），
 	 * 则视为「不播任何台」：停掉该方块的播放并清空 NBT 里的频道。
 	 */
 	private void onConfirm() {
+		// 先把「实际音量」拉回玩家设定的设备音量（RealVolume），再处理换台。
+		// 顺序无关，但放在最前面：下面有「频道没变就直接关界面」的早退分支。
+		this.restoreRealVolumeOnConfirm();
 		boolean hasSelection = this.selectedId != null && !this.selectedId.isBlank();
 		if (this.blockPos != null) {
 			if (hasSelection) {

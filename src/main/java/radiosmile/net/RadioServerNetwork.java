@@ -144,6 +144,16 @@ public final class RadioServerNetwork {
 		}
 		if (level.getBlockEntity(pos) instanceof radiosmile.block.entity.RadioBlockEntity be) {
 			be.setVolume(volume);
+			// <b>滑块还分两种身份</b>：
+			//
+			//   - 没有随身听绑在这台上：这一下就是玩家在拧<b>这台机器自己的音量</b>，
+			//     也就是它的设备音量，要写进 RealVolume，将来随身听断开时回落到它；
+			//   - 绑着随身听：滑块此刻代表<b>随身听</b>的音量，机器只是替它出声，
+			//     玩家的设备音量不能被改写——否则断开之后回不到连接前的位置
+			//     （对应「类似智能手机上的设备音量」）。
+			if (!radiosmile.net.WalkmanRegistry.isPairedTo(player, pos)) {
+				be.setRealVolume(volume);
+			}
 			// 音量归零 = 待机：立刻停推送（客户端那边 scan 到 0 会主动退订）。
 			// 音量回升时不用在这里重建——客户端下一轮扫描（≤0.5 秒）会重新订阅。
 			if (be.getVolume() <= 0.0F) {

@@ -16,11 +16,23 @@ import radiosmile.registry.ModBlockEntities;
  * <ul>
  *   <li>{@code station} 当前频道 id</li>
  *   <li>{@code volume} 本方块独立音量（0.0 ~ 1.0，最终仍会再乘原版音量，不会突破原版上限）</li>
+ *   <li>{@code RealVolume} 玩家设定的设备音量（滑块值，随身听断开后回落到它）</li>
  * </ul>
  */
 public class RadioBlockEntity extends BlockEntity {
 	private static final String KEY_STATION = "station";
 	private static final String KEY_VOLUME = "volume";
+	/**
+	 * 玩家在这台机器上「设定」的音量（设备音量），与 {@link #volume} 分开存。
+	 *
+	 * <p>{@code volume} 是<b>此刻实际参与混音的增益</b>，可以被别人临时改写
+	 * （随身听配对期间由随身听控制）；{@code RealVolume} 是玩家自己拧出来的那个数，
+	 * 相当于手机上的「设备音量」：蓝牙音箱连上来时音量被对方接管，
+	 * 断开之后又回到连接前的那个位置。
+	 *
+	 * <p>名字照需求方给的写法（大写开头），不做驼峰改写。
+	 */
+	private static final String KEY_REAL_VOLUME = "RealVolume";
 	/**
 	 * 占用这台收音机的随身听主人（玩家 UUID 字符串）；空串 = 未配对。
 	 *
@@ -32,7 +44,10 @@ public class RadioBlockEntity extends BlockEntity {
 	private static final String KEY_WALKMAN_OWNER = "walkman_owner";
 
 	private String station = "";
+	/** 实际混音增益。谁都可能改它（含随身听临时接管），不代表玩家的设定。 */
 	private float volume = 1.0F;
+	/** 玩家设定的设备音量（滑块值）。只有玩家自己动滑块时才改。 */
+	private float realVolume = 1.0F;
 	/**
 	 * 占用这台收音机的随身听主人（玩家 UUID 字符串）；空串 = 未配对。
 	 *
@@ -90,8 +105,21 @@ public class RadioBlockEntity extends BlockEntity {
 		return this.volume;
 	}
 
+	/** 改实际混音增益。<b>不动 RealVolume</b>：这是「此刻多响」，不是玩家的设定。 */
 	public void setVolume(float volume) {
 		this.volume = Math.max(0.0F, Math.min(1.0F, volume));
+		this.setChanged();
+		this.sync();
+	}
+
+	/** 玩家设定的设备音量（滑块值）。 */
+	public float getRealVolume() {
+		return this.realVolume;
+	}
+
+	/** 改玩家的设备音量。<b>不连带改实际增益</b>，两者由调用方决定怎么对齐。 */
+	public void setRealVolume(float realVolume) {
+		this.realVolume = Math.max(0.0F, Math.min(1.0F, realVolume));
 		this.setChanged();
 		this.sync();
 	}
@@ -123,6 +151,7 @@ public class RadioBlockEntity extends BlockEntity {
 		super.saveAdditional(tag);
 		tag.putString(KEY_STATION, this.station);
 		tag.putFloat(KEY_VOLUME, this.volume);
+		tag.putFloat(KEY_REAL_VOLUME, this.realVolume);
 		if (!this.walkmanOwner.isBlank()) {
 			tag.putString(KEY_WALKMAN_OWNER, this.walkmanOwner);
 		}
@@ -133,6 +162,8 @@ public class RadioBlockEntity extends BlockEntity {
 		super.load(tag);
 		this.station = tag.getString(KEY_STATION);
 		this.volume = tag.contains(KEY_VOLUME) ? tag.getFloat(KEY_VOLUME) : 1.0F;
+		// 旧存档没有这个字段：那时只有 volume，就把它当成玩家的设定值
+		this.realVolume = tag.contains(KEY_REAL_VOLUME) ? tag.getFloat(KEY_REAL_VOLUME) : this.volume;
 		this.walkmanOwner = tag.contains(KEY_WALKMAN_OWNER) ? tag.getString(KEY_WALKMAN_OWNER) : "";
 	}
 

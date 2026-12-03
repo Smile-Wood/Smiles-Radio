@@ -140,6 +140,16 @@ public final class RadioNetworking {
 	public static final ResourceLocation C2S_WALKMAN_QUERY = SmileSRadio.id("c2s_walkman_query");
 	/** 服务端 -> 客户端：随身听自身状态。载荷：utf(stationId) + float(volume)。 */
 	public static final ResourceLocation S2C_WALKMAN_STATE = SmileSRadio.id("s2c_walkman_state");
+	/**
+	 * 服务端 -> 客户端：一条随身听 HUD 提示（取代原来的 actionbar）。
+	 *
+	 * <p>载荷：byte(icon，见 {@link HudIcon}) + boolean(红色) + Component(文本)
+	 * + int(显示时长 ms)。
+	 *
+	 * <p>用自定义包而不是 actionbar，是因为需求要的是「左下角一层盖在所有 UI 上的
+	 * HUD」：actionbar 在屏幕中下方、会被打开的界面挡住，而且格式只有纯文本。
+	 */
+	public static final ResourceLocation S2C_WALKMAN_HUD = SmileSRadio.id("s2c_walkman_hud");
 
 	/**
 	 * 耳机（随身听）订阅使用的<b>虚拟音源坐标</b>。

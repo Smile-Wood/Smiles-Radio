@@ -305,11 +305,11 @@ public final class WalkmanRegistry {
 			return false;
 		}
 		if (!(player.level().getBlockEntity(pos) instanceof RadioBlockEntity)) {
-			message(player, "msg.radio-smile.walkman.no_radio");
+			hud(player, HudIcon.NONE, red("msg.radio-smile.walkman.no_radio"));
 			return false;
 		}
 		if (!withinRange(player, pos)) {
-			message(player, "msg.radio-smile.walkman.far");
+			hud(player, HudIcon.NONE, red("msg.radio-smile.walkman.far"));
 			return false;
 		}
 		State state = stateOf(player);
@@ -331,7 +331,7 @@ public final class WalkmanRegistry {
 		state.connected = true;
 		SmileSRadio.LOGGER.info("玩家 {} 的随身听已配对收音机 @{}",
 				player.getName().getString(), pos);
-		message(player, "msg.radio-smile.walkman.paired");
+		hudConnected(player, pos);
 		// <b>随身听还没有选台时，配对要「接手」机器正在放的那一档。</b>
 		//
 		// 配对动作的直觉是「把这台机器交给我」，而不是「把我这台（空的）机器
@@ -404,7 +404,7 @@ public final class WalkmanRegistry {
 		state.dimension = "";
 		SmileSRadio.LOGGER.info("玩家 {} 主动断开了随身听与收音机 @{} 的配对（机器回到待机）",
 				player.getName().getString(), pos);
-		message(player, "msg.radio-smile.walkman.unpaired_by_player");
+		hud(player, HudIcon.NONE, Component.translatable("msg.radio-smile.walkman.unpaired_by_player"));
 		queryState(player);
 	}
 
@@ -435,17 +435,17 @@ public final class WalkmanRegistry {
 			return false;
 		}
 		if (!(player.level().getBlockEntity(pos) instanceof RadioBlockEntity be)) {
-			message(player, "msg.radio-smile.walkman.no_radio");
+			hud(player, HudIcon.NONE, red("msg.radio-smile.walkman.no_radio"));
 			return false;
 		}
 		if (!withinRange(player, pos)) {
-			message(player, "msg.radio-smile.walkman.far");
+			hud(player, HudIcon.NONE, red("msg.radio-smile.walkman.far"));
 			return false;
 		}
 		String station = be.getStation();
 		if (station == null || station.isBlank()) {
 			// 机器空着，没有可搬的东西
-			message(player, "msg.radio-smile.walkman.magiclink_empty");
+			hud(player, HudIcon.NONE, red("msg.radio-smile.walkman.magiclink_empty"));
 			return false;
 		}
 		String owner = be.getWalkmanOwner();
@@ -504,9 +504,11 @@ public final class WalkmanRegistry {
 				player.getName().getString(), pos, station, state.volume,
 				shouldSilence ? (owner.isBlank() ? "机器无人配对，已静音待机" : "机器归本人，已静音待机并解绑")
 						: "机器归他人随身听，只复制不打扰");
-		message(player, shouldSilence
-				? "msg.radio-smile.walkman.magiclinked"
-				: "msg.radio-smile.walkman.magiclinked_copy");
+		// 复制了几份「配置」：现在一次只搬这台机器自己的那一份，
+		// 文案里仍带计数——以后支持多份（多台机器 / 多套预置）时不用再改格式。
+		int copied = 1;
+		hud(player, HudIcon.NONE,
+				Component.translatable("hud.radio-smile.magiclink", blockName(player, pos), copied));
 		// 回推：界面据此把配对按钮恢复、耳机那边拿到新频道立刻起播
 		queryState(player);
 		return true;
@@ -555,7 +557,7 @@ public final class WalkmanRegistry {
 		state.volume = 0.0F;
 		SmileSRadio.LOGGER.info("玩家 {} 在收音机 @{} 上换台，随身听配对已断开且音量归零",
 				player.getName().getString(), pos);
-		message(player, "msg.radio-smile.walkman.unpaired_manual");
+		hud(player, HudIcon.NONE, Component.translatable("msg.radio-smile.walkman.unpaired_manual"));
 		// 回推：界面把按钮恢复成「配对随身听」、去掉标题后缀
 		queryState(player);
 	}
@@ -761,6 +763,23 @@ public final class WalkmanRegistry {
 		}
 	}
 
+	/**
+	 * 这台方块此刻是否<b>归这个玩家的随身听</b>（配对且就是它）。
+	 *
+	 * <p>界面上的音量滑块靠它判断「这一下是在拧机器自己的音量，还是在替随身听
+	 * 拧那台的音量」：前者要同时写进 {@code RealVolume}（设备音量），
+	 * 后者不能——否则断开之后机器就回不到连接前的音量了。
+	 *
+	 * <p>只看绑定关系，不看距离：走远的时候绑定还在，滑块仍然算「路由到这台」。
+	 */
+	public static boolean isPairedTo(ServerPlayer player, BlockPos pos) {
+		if (player == null || pos == null) {
+			return false;
+		}
+		State state = STATES.get(player.getUUID());
+		return state != null && state.pos != null && state.pos.equals(pos);
+	}
+
 	/** 方块侧已不再指向自己（被拆 / 被接管）：解除配对（玩家侧）。主线程调用。 */
 	private static void unpairLost(ServerPlayer player, BlockPos pos) {
 		State state = STATES.get(player.getUUID());
@@ -772,7 +791,7 @@ public final class WalkmanRegistry {
 		state.dimension = "";
 		SmileSRadio.LOGGER.info("玩家 {} 的随身听与收音机 @{} 的配对已失效（方块变更或已被接管）",
 				player.getName().getString(), pos);
-		message(player, "msg.radio-smile.walkman.lost");
+		hud(player, HudIcon.LOST, red("msg.radio-smile.walkman.lost"));
 		queryState(player);
 	}
 
@@ -812,7 +831,8 @@ public final class WalkmanRegistry {
 		}
 		// 镜像源已经不在身边：收音机空选，但不动 walkman_owner
 		clearChannel(player, state, pos);
-		message(player, "msg.radio-smile.walkman.disconnected");
+		// 断联：无信号图标 + 红色「连接丢失！」（配对仍保留，走回来会自动重连）
+		hudLost(player);
 	}
 
 	/** 回到连接距离：自动重连，把随身听的选台与音量重新写回方块。主线程调用。 */
@@ -829,7 +849,8 @@ public final class WalkmanRegistry {
 				player.getName().getString(), pos);
 		applyStation(player, state);
 		applyVolume(player, state, state.volume);
-		message(player, "msg.radio-smile.walkman.reconnected");
+		// 重连就是「又连上了」：与配对同一条文案（右下角状态行也会立刻出现）
+		hudConnected(player, pos);
 	}
 
 	// ---------------------------------------------------------------- 同步实现
@@ -920,6 +941,14 @@ public final class WalkmanRegistry {
 			clearChannel(player, state, pos);
 		}
 		be.setWalkmanOwner("");
+		// <b>音量回到「连接前玩家自己设的那个」</b>（RealVolume）。
+		//
+		// 配对期间滑块绑的是方块、实际增益由随身听接管（{@code volume}），
+		// 玩家自己拧出来的设备音量一直留在 {@code RealVolume} 里没动；
+		// 这里把实际增益落回去，就是「蓝牙耳机拔掉，手机音量回到原来的位置」。
+		// 注意顺序：只在摘掉 owner 之后做，且不与 {@code clearChannel} 抢——
+		// 待机（volume 0）是调用方随后显式设置的结果，不会被这里救活。
+		be.setVolume(be.getRealVolume());
 	}
 
 	/** 接管配对时，把原 owner 玩家侧的绑定清掉。主线程调用。 */
@@ -951,7 +980,7 @@ public final class WalkmanRegistry {
 		}
 		ServerPlayer other = current.getPlayerList().getPlayer(ownerUuid);
 		if (other != null) {
-			message(other, "msg.radio-smile.walkman.taken");
+			hud(other, HudIcon.LOST, red("msg.radio-smile.walkman.taken"));
 			// 他的配对已被顶掉：回推一次，界面按钮立刻恢复可点
 			queryState(other);
 		}
@@ -1054,7 +1083,65 @@ public final class WalkmanRegistry {
 		return null;
 	}
 
-	private static void message(ServerPlayer player, String key) {
-		player.displayClientMessage(Component.translatable(key), true);
+	// ---------------------------------------------------------------- HUD 提示
+
+	/** 普通提示的显示时长（毫秒）。 */
+	private static final int HUD_MS = 3000;
+
+	/**
+	 * 给玩家发一条随身听 HUD 提示。
+	 *
+	 * <p>取代原来的 actionbar：actionbar 在屏幕中下方、会被打开的界面挡住，
+	 * 而且只能纯文本。新的 HUD 由客户端画在左下角、盖在所有界面之上
+	 * （见 {@code radiosmile.client.hud.WalkmanHud}）。
+	 *
+	 * <p>颜色直接写在 {@link Component} 的样式里（红色 = {@code ChatFormatting.RED}），
+	 * 不再单独传标志位——同一行里可以既普通又红色，比如「已连接到 X 信号弱！」。
+	 */
+	private static void hud(ServerPlayer player, HudIcon icon, Component text) {
+		hud(player, icon, text, HUD_MS);
+	}
+
+	/** 持续显示（{@code durationMs <= 0} 表示不自动消失，由下一条覆盖）。 */
+	private static void hud(ServerPlayer player, HudIcon icon, Component text, int durationMs) {
+		if (player == null) {
+			return;
+		}
+		if (!net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking
+				.canSend(player, RadioNetworking.S2C_WALKMAN_HUD)) {
+			return;
+		}
+		net.minecraft.network.FriendlyByteBuf buf =
+				new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+		buf.writeByte(icon.id());
+		buf.writeComponent(text);
+		buf.writeInt(durationMs);
+		net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking
+				.send(player, RadioNetworking.S2C_WALKMAN_HUD, buf);
+	}
+
+	/** 红字提示（失败、警告）。 */
+	private static Component red(String key, Object... args) {
+		return Component.translatable(key, args).withStyle(net.minecraft.ChatFormatting.RED);
+	}
+
+	/** 这台机器在界面上显示的名字（「收音机」这类）。取值失败时退回通用名。 */
+	private static Component blockName(ServerPlayer player, BlockPos pos) {
+		if (player != null
+				&& player.level().getBlockEntity(pos) instanceof RadioBlockEntity be) {
+			return be.getBlockState().getBlock().getName();
+		}
+		return Component.translatable("block.radio-smile.radio");
+	}
+
+	/** 连上了：满信号 + 「已连接到 <方块名>」。 */
+	private static void hudConnected(ServerPlayer player, BlockPos pos) {
+		hud(player, HudIcon.FULL,
+				Component.translatable("hud.radio-smile.connected", blockName(player, pos)));
+	}
+
+	/** 掉线：无信号 + 红色「连接丢失！」。 */
+	private static void hudLost(ServerPlayer player) {
+		hud(player, HudIcon.LOST, red("hud.radio-smile.lost"));
 	}
 }

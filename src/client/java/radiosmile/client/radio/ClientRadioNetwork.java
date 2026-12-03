@@ -279,6 +279,16 @@ public final class ClientRadioNetwork {
 					});
 				});
 
+		// 随身听 HUD 提示（取代 actionbar）：左下角一层盖在所有界面之上。
+		ClientPlayNetworking.registerGlobalReceiver(RadioNetworking.S2C_WALKMAN_HUD,
+				(Minecraft client, ClientPacketListener handler, FriendlyByteBuf buf, PacketSender sender) -> {
+					byte icon = buf.readByte();
+					net.minecraft.network.chat.Component text = buf.readComponent();
+					int durationMs = buf.readInt();
+					client.execute(() -> radiosmile.client.hud.WalkmanHud.show(
+							radiosmile.net.HudIcon.byId(icon), text, durationMs));
+				});
+
 		// 订阅状态
 		ClientPlayNetworking.registerGlobalReceiver(RadioNetworking.S2C_AUDIO_STATUS,
 				(Minecraft client, ClientPacketListener handler, FriendlyByteBuf buf, PacketSender sender) -> {
@@ -707,6 +717,8 @@ public final class ClientRadioNetwork {
 		// 回到「未知」：新服务器的首个 S2C_WALKMAN_STATE 会重新填上
 		walkmanPairedPos = null;
 		walkmanPairedDimension = "";
+		// 上一局的提示不该挂到下一局（左下角那行是纯客户端状态）
+		radiosmile.client.hud.WalkmanHud.clear();
 	}
 
 	/** 随身听当前选择的频道（纯客户端缓存，供界面回显上次选择）。 */
