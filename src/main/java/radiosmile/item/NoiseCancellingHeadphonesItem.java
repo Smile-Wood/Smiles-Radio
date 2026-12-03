@@ -31,7 +31,7 @@ public class NoiseCancellingHeadphonesItem extends DyeableArmorItem implements H
 	private static final String TAG_COLOR = "color";
 
 	public NoiseCancellingHeadphonesItem(Item.Properties properties) {
-		super(ModArmorMaterials.HEADPHONES, net.minecraft.world.item.ArmorItem.Type.HELMET, properties);
+		super(ModArmorMaterials.HEADPHONES_NC, net.minecraft.world.item.ArmorItem.Type.HELMET, properties);
 	}
 
 	/**
