@@ -279,6 +279,15 @@ public final class TxtPlaylist {
 				// 由 PlaylistTimeline 负责剔除——这样"未转码"不会污染时间轴。
 				Path baked = AudioTranscoder.mp3For(cached);
 				entries.add(baked != null ? baked : cached);
+			} else if (RemoteAudioCache.isDrmBlocked(line)) {
+				// DRM（Widevine/CENC）加密的远程音频：能下载，但载荷是密文，
+				// 没有版权方密钥就解不出来，排进下载队列也永远转不出可播的 MP3。
+				// 这里必须单独说清楚，否则会落到下面的「挂起并转入后台下载」——
+				// 服主看到日志以为在下载，实际上永远等不到，只会反复困惑。
+				SmileSRadio.LOGGER.warn(
+						"txt 播放列表里的网络音频受 DRM 保护，已跳过：{}"
+								+ "（需要版权方密钥才能解密，请换成未加密的直链或本地文件；来自 {}）",
+						line, txt.getFileName());
 			} else {
 				// <b>挂起</b>：不加入 entries（因此播放时会被跳过），
 				// 只把它排进后台下载队列。下载完成后下次解析自然命中缓存。
