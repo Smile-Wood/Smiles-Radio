@@ -1,5 +1,9 @@
 # 每次推送到 main 自动构建，并以 beta 版本发布到 Modrinth；
-# 手动触发时可选以正式 release 版本发布（同时打 git tag 并建 GitHub Release）。
+# 手动触发时可选以正式 release 版本发布。
+#
+# 每一次构建（beta 与 release）都会建一个 GitHub Release 并附上 jar：
+# Modrinth 的版本列表默认把 alpha/beta 折叠起来，想拿最新自动构建的人只有这里看得见。
+# beta 一律标成 prerelease，所以仓库首页的「Latest」仍旧只落在正式版上。
 #
 # 前置配置（仓库 Settings → Secrets and variables → Actions）：
 #   secrets.MODRINTH_TOKEN     Modrinth 个人访问令牌，需要 "Create versions" 权限
@@ -90,9 +94,36 @@ jobs:
               fi
               echo
               echo "> beta 为自动构建产物，未经过完整人工验证。客户端另装前置库 Smile's Lib Box 才有配置界面，服务端无需安装。"
+              echo "> 每一次自动构建都存档在仓库的 Releases 里（Modrinth 默认把 beta 折叠起来，看不全）。"
             } > changelog.md
           fi
           cat changelog.md >> "$GITHUB_STEP_SUMMARY"
+
+      # 每次构建都出 GitHub Release。放在 Modrinth 之前，是因为 Modrinth
+      # 那步依赖 token 与项目 ID，一旦那边抽风失败，想下载的人至少还有这里。
+      - name: create github release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.value }}
+          CHANNEL: ${{ steps.version.outputs.type }}
+        run: |
+          tag="v${VERSION}"
+          # 重跑同一个 run number 会算出同样的版本号：先清掉旧 tag 再建，
+          # 保证附件与说明都是这次的（否则 gh release create 会因 tag 已存在直接失败）。
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release delete "$tag" --yes --cleanup-tag
+          fi
+          if [ "$CHANNEL" = "release" ]; then
+            flags=(--latest)
+          else
+            # 自动构建标成 prerelease：仓库首页的 Latest 仍只指向正式版
+            flags=(--prerelease)
+          fi
+          gh release create "$tag" \
+            --title "Smile's Radio ${VERSION}" \
+            --notes-file changelog.md \
+            "${flags[@]}" \
+            "build/libs/radio-smile-${VERSION}.jar"
 
       - name: publish to modrinth
         if: env.MODRINTH_TOKEN != '' && env.MODRINTH_PROJECT_ID != ''
@@ -117,17 +148,6 @@ jobs:
             P7dR8mSH(required)
             BncFCksV(optional)
             modmenu(optional)
-
-      - name: create github release
-        if: inputs.release == true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version="${{ steps.version.outputs.value }}"
-          gh release create "v${version}" \
-            --title "Smile's Radio v${version}" \
-            --notes-file changelog.md \
-            "build/libs/radio-smile-${version}.jar"
 
       - name: explain the skipped publish
         if: env.MODRINTH_TOKEN == '' || env.MODRINTH_PROJECT_ID == ''
