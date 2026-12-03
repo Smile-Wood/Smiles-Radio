@@ -133,6 +133,15 @@ public final class WalkmanRegistry {
 		State state = new State();
 		state.station = root.getString(TAG_STATION);
 		state.volume = root.contains(TAG_VOLUME) ? root.getFloat(TAG_VOLUME) : 1.0F;
+		// <b>旧存档里可能存着 0</b>：早前「把配对的收音机拧到待机」会顺手把随身听
+		// 的音量也写成 0，而那个值是耳机那条流的增益——读回来就是「耳机永远没声，
+		// 怎么配对/走远/拆方块都不响」。待机是方块的瞬时状态，不该跟着存档走，
+		// 所以这里把 0 复原成满音量（真要静音请用随身听界面的旋钮）。
+		if (state.volume <= 0.001F) {
+			SmileSRadio.LOGGER.info("玩家 {} 的随身听音量存档为 0（旧版待机连带写入），已复原为 1.0",
+					player.getName().getString());
+			state.volume = 1.0F;
+		}
 		if (root.contains(TAG_POS)) {
 			int[] xyz = root.getIntArray(TAG_POS);
 			if (xyz.length == 3) {
@@ -310,6 +319,25 @@ public final class WalkmanRegistry {
 		SmileSRadio.LOGGER.info("玩家 {} 的随身听已配对收音机 @{}",
 				player.getName().getString(), pos);
 		message(player, "msg.radio-smile.walkman.paired");
+		// <b>随身听还没有选台时，配对要「接手」机器正在放的那一档。</b>
+		//
+		// 配对动作的直觉是「把这台机器交给我」，而不是「把我这台（空的）机器
+		// 写上去」。早前无条件把随身听的选择同步过去，于是：
+		//   - 随身听没选台 → 刚配上的机器被清成空选，反而停播；
+		//   - 玩家接着走远 / 拆掉方块，耳机要接管时手里一个台都没有 → 彻底没声
+		//     （用户实测：「耳机没有声音，必须配对收音机才有声音」，超距离、
+		//     打掉方块也一样——那三条路径全都依赖随身听自己记着频道）。
+		// 现在只在随身听为空时单向接过来；玩家在随身听界面选了别的台，仍以它为准。
+		if (state.station.isBlank()
+				&& player.level().getBlockEntity(pos) instanceof RadioBlockEntity be
+				&& be.getStation() != null && !be.getStation().isBlank()) {
+			String inherited = be.getStation();
+			if (findStation(inherited) != null) {
+				state.station = inherited;
+				SmileSRadio.LOGGER.info("配对时随身听没有选台，接手收音机 @{} 正在放的频道 {}",
+						pos, inherited);
+			}
+		}
 		// 配对即同步一次随身听的全部数据：频道 + 音量（两者与方块 NBT 同构）
 		applyStation(player, state);
 		applyVolume(player, state, state.volume);
@@ -506,6 +534,14 @@ public final class WalkmanRegistry {
 	 * 所以这里反过来把新音量<b>写回随身听</b>——下次打开随身听界面看到的
 	 * 就是这台机器当前的音量，而不是它上次离开时的旧值。
 	 *
+	 * <p><b>但「拧到 0」不能写回随身听</b>：音量 0 在新语义下是
+	 * 「这台方块待机」（见 {@link AudioStreamManager#muteBlock}），
+	 * 而随身听的音量是<b>耳机那条流自己的增益</b>。早前两者共用一个数，
+	 * 于是「把机器拧到待机」= 把随身听永久静音：走远、拆方块、Magiclink
+	 * 之后耳机全都放不出声（用户实测：「耳机没声音，必须配对收音机才有声音」
+	 * ——因为只有配对时才能再拧一次旋钮把那个数改回来）。
+	 * 这里保持「待机不改耳机音量」，需要静音耳机请用随身听界面自己的旋钮。
+	 *
 	 * <p>未配对（或配的是别的机器）时什么都不做：随身听自己的音量只归它自己管。
 	 */
 	public static void onManualVolume(ServerPlayer player, BlockPos pos, float volume) {
@@ -517,10 +553,15 @@ public final class WalkmanRegistry {
 			return;
 		}
 		float clamped = Math.max(0.0F, Math.min(1.0F, volume));
-		if (Math.abs(clamped - state.volume) < 0.001F) {
+		if (clamped > 0.0F) {
+			if (Math.abs(clamped - state.volume) < 0.001F) {
+				return;
+			}
+			state.volume = clamped;
+		} else if (state.volume <= 0.0F) {
+			// 双方都是 0：没什么可回推的（也避免拖动到底时反复发包）
 			return;
 		}
-		state.volume = clamped;
 		// 拖动时这条通道每秒最多 10 次；回推给客户端同样要节流。
 		// 用「每人」的时间戳，多个玩家同时调旋钮不会互相吞掉最后一次。
 		long now = System.currentTimeMillis();
@@ -720,6 +761,20 @@ public final class WalkmanRegistry {
 		state.connected = false;
 		SmileSRadio.LOGGER.info("玩家 {} 离配对收音机 @{} 过远（或不在同一维度），随身听连接断开（配对保留）",
 				player.getName().getString(), pos);
+		// <b>耳机接手之前先确认它手里有内容</b>：随身听若从没在界面上选过台
+		// （只配对过，没有主动选），这里空选之后耳机就没有任何频道可放，
+		// 表现正是「走出 15 格彻底没声」。把机器正在放的这一档接过来，
+		// 让「音频交接」真的交得出去。
+		if (state.station.isBlank()) {
+			ServerLevel level = levelOf(player, state);
+			if (level != null && level.getBlockEntity(pos) instanceof RadioBlockEntity be
+					&& be.getStation() != null && !be.getStation().isBlank()
+					&& findStation(be.getStation()) != null) {
+				state.station = be.getStation();
+				SmileSRadio.LOGGER.info("断开时随身听没有选台，接手收音机 @{} 正在放的频道 {}",
+						pos, state.station);
+			}
+		}
 		// 镜像源已经不在身边：收音机空选，但不动 walkman_owner
 		clearChannel(player, state, pos);
 		message(player, "msg.radio-smile.walkman.disconnected");

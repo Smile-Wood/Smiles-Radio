@@ -968,7 +968,15 @@ public class RadioScreen extends Screen {
 		}
 		this.pendingVolumeSync = false;
 		this.lastVolumeSyncAt = System.currentTimeMillis();
-		this.sendVolumeToServer(ClientRadioPlayback.blockVolume());
+		// <b>必须发这份界面的权威值，不能发全局 {@code blockVolume}</b>。
+		//
+		// 那个全局字段的含义是「最后一次在<b>某台方块</b>界面上设定的音量」，
+		// 而随身听界面（无方块）也会走到这里：早前它把自己当成方块，
+		// 把「上一台收音机拖到的音量」当成随身听的音量发出去。
+		// 于是「把某台机器拧到 0（待机）之后再开关一次随身听界面」＝
+		// 把随身听自己的音量写成 0 —— 耳机那条流的增益随之变成 0，
+		// 走远、拆方块、Magiclink 全都听不到声（用户实测）。
+		this.sendVolumeToServer(this.currentVolume);
 	}
 
 	/**

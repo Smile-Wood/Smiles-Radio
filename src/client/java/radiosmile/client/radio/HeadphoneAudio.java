@@ -63,6 +63,19 @@ public final class HeadphoneAudio {
 	/** 当前是否戴着降噪款（声音引擎的 mixin 会读它，必须 volatile）。 */
 	private static volatile boolean noiseCancelling;
 
+	/** 上一次是否已经报过「耳机音量 0」，用来把日志压成每次静音一条。 */
+	private static boolean mutedWarned;
+
+	/**
+	 * 上一次记录过的「耳机通道状态」。
+	 *
+	 * <p>耳机不出声有五六种完全不同的原因（没戴、音频归方块、没选台、音量 0、
+	 * 订阅被拒、解码卡死），现场全是「耳边没声音」，靠猜只能浪费一轮反馈。
+	 * 这里在状态<b>变化时</b>打一行，一行就能定位到分支——每 0.5 秒的幂等刷新
+	 * 不会刷屏。
+	 */
+	private static String lastReason = "";
+
 	private HeadphoneAudio() {
 	}
 
@@ -99,6 +112,7 @@ public final class HeadphoneAudio {
 		}
 		// 玩家在设置里关了「流式播放」：整条音频链路都不该动，耳机也一样
 		if (!radiosmile.client.config.RadioClientConfig.get().enableStreaming) {
+			trace("流式播放已在设置里关闭，耳机不动");
 			stop();
 			return;
 		}
@@ -113,22 +127,38 @@ public final class HeadphoneAudio {
 		// 边界与服务端 canUseHeadphones 用的是同一个 15 格判据（isWalkmanLinkedToHere
 		// 与服务端 reachable 一致）。两边一旦不一致，服务端会一直回 STOPPED、
 		// 客户端一直退避重试，表现为「怎么都不响」。
-		if (!HeadphonesItem.isWearing(client.player)
-				|| ClientRadioNetwork.isWalkmanLinkedToHere()) {
+		//
+		// <b>两种情况分开记日志</b>：它们都会让耳机安静，但原因完全相反，
+		// 混在一句里会让人分不清「没戴耳机」和「音频交给方块了」。
+		if (!HeadphonesItem.isWearing(client.player)) {
+			trace("未佩戴耳机（头部槽里不是耳机），耳机通道静默");
+			stop();
+			return;
+		}
+		if (ClientRadioNetwork.isWalkmanLinkedToHere()) {
+			trace("随身听与方块收音机连得上，音频归那台机器，耳机静默");
 			stop();
 			return;
 		}
 		String station = ClientRadioNetwork.walkmanSelection();
 		if (station == null || station.isBlank()) {
+			trace("随身听没有选台，耳机无内容可放（先在随身听界面选一个台）");
 			stop();
 			return;
 		}
 		long key = RadioNetworking.HEADPHONES_POS.asLong();
 		// 音量跟随随身听：它在耳机里就是"这条流的音量"
 		PcmSink.INSTANCE.setVolumeFor(key, ClientRadioNetwork.walkmanVolume());
+		// <b>音量为 0 要把话说清楚</b>：这条流会正常订阅、正常解码，
+		// 只是因为增益是 0 而听起来「完全没声」——现场极容易被误判成
+		// 「耳机坏了 / 订阅没建起来」。真正的静音应当是玩家在随身听界面
+		// 自己拧到底，若这里看到一个意料之外的 0，先怀疑音量被别的路径写脏了
+		// （历史 bug：把配对的收音机拧到待机，会连带把随身听音量写成 0）。
+		warnIfMuted(ClientRadioNetwork.walkmanVolume());
 		boolean sameStation = station.equals(subscribedStation);
 		if (sameStation && ClientAudioPlayer.isStreaming(RadioNetworking.HEADPHONES_POS)) {
 			failures = 0;
+			trace("耳机正在播放 " + station + "（音量 " + ClientRadioNetwork.walkmanVolume() + "）");
 			return;
 		}
 		long now = System.currentTimeMillis();
@@ -141,12 +171,14 @@ public final class HeadphoneAudio {
 		failures = sameStation ? failures + 1 : 0;
 		subscribedStation = station;
 		lastRequestAt = now;
-		if (!sameStation && ClientRadioNetwork.isWalkmanPaired()) {
-			// 配对着却要耳机自己出声 = 断连接管。打一行日志，玩家反馈
-			// 「走远了耳机不接上」时能直接看出是不是走到了这条分支。
+		if (!sameStation) {
+			// 换了一条耳机流：留一行。三种起点（未配对 / 断连接管 / Magiclink 搬家）
+			// 表现都是「耳边开始响」，日志里能直接看出是不是走到了耳机这条分支。
 			radiosmile.SmileSRadio.LOGGER.info(
-					"耳机接管播放：随身听与方块收音机已断连（超出 15 格或跨维度），频道 {} 改由耳机播放",
-					station);
+					"耳机开始接收 {}（{}，音量 {}）",
+					station,
+					ClientRadioNetwork.isWalkmanPaired() ? "已配对但够不着，耳机接管" : "未配对，耳机独立播放",
+					ClientRadioNetwork.walkmanVolume());
 		}
 		// 固定走 S2C：耳机只有一个听众，走包通道最直接；HTTP 那条路是给
 		// 「多个听众共享一路编码」设计的，为它引入虚拟坐标反而要改状态机。
@@ -166,5 +198,35 @@ public final class HeadphoneAudio {
 		ClientAudioPlayer.stop(RadioNetworking.HEADPHONES_POS);
 		ClientAudioPlayer.stopStreamFeed(RadioNetworking.HEADPHONES_POS);
 		PcmSink.INSTANCE.clearVolumeFor(RadioNetworking.HEADPHONES_POS.asLong());
+		mutedWarned = false;
+	}
+
+	/**
+	 * 耳机音量是 0 时打一条日志（每次进入静音状态只打一次）。
+	 *
+	 * <p>这条日志只在「真的戴上了耳机、真的有频道、真的该出声」时才会走到，
+	 * 而音量 0 的表现与「订阅没建起来」完全一样：都没声。没有这条日志，
+	 * 排查只能靠猜——历史上它确实被误判成过链路问题。
+	 */
+	private static void warnIfMuted(float volume) {
+		boolean muted = volume <= 0.001F;
+		if (muted == mutedWarned) {
+			return;
+		}
+		mutedWarned = muted;
+		if (muted) {
+			radiosmile.SmileSRadio.LOGGER.warn(
+					"耳机音量被设为 0：订阅与解码都正常，只是增益为 0（听不到声）。"
+							+ "要恢复请在随身听界面把音量拧起来");
+		}
+	}
+
+	/** 耳机通道的状态变化记一行（相同状态不重复打）。 */
+	private static void trace(String reason) {
+		if (reason.equals(lastReason)) {
+			return;
+		}
+		lastReason = reason;
+		radiosmile.SmileSRadio.LOGGER.info("[耳机] {}", reason);
 	}
 }
