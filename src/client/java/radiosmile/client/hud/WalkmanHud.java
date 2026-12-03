@@ -1,8 +1,5 @@
 package radiosmile.client.hud;
 
-import java.util.HashMap;
-import java.util.Map;
-
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
@@ -23,8 +20,8 @@ import radiosmile.net.HudIcon;
  *       断连不在这里报——刻意解绑和真掉线客户端分不出来，交给服务端判。</li>
  * </ul>
  *
- * <p><b>同文字的状态通知不重复弹</b>（一次配对只该有一句「已连接到 X」）；
- * 普通消息全部叠成一列，不折叠——用户可以一眼看出「刚才来了好几条」。
+ * <p>状态通知每次连接都弹一条，不按文字去重——快速重复配对时用户能看到
+ * 每一次连接；消息全部叠成一列，不折叠。
  */
 public final class WalkmanHud {
 	/** 一条通知的默认停留时长（毫秒），与其它消息统一。 */
@@ -48,9 +45,6 @@ public final class WalkmanHud {
 	/** 上一 tick 连着的那台机器：换台机器也算状态变化。 */
 	private static BlockPos linkPos;
 
-	/** 状态通知的文字 → 最近一次推送后的到期时刻；只用它做状态去重。 */
-	private static final Map<String, Long> STATUS_UNTIL = new HashMap<>();
-
 	private WalkmanHud() {
 	}
 
@@ -73,7 +67,6 @@ public final class WalkmanHud {
 
 	/** 退出世界时清空：下一次进服不该还挂着上一局的提示。 */
 	public static void clear() {
-		STATUS_UNTIL.clear();
 		signalLostAt = 0L;
 		// 连接状态归零：下次进服若仍配对，会重新报一次「已连接到 X」。
 		linkState = LINK_NONE;
@@ -111,18 +104,6 @@ public final class WalkmanHud {
 					.append(Component.translatable("hud.radio-smile.weak")
 							.withStyle(ChatFormatting.RED));
 		}
-		showStatus(text);
-	}
-
-	/** 状态通知：同文字且在 4 秒内已经说过就跳过，避免一次点击弹两行。 */
-	private static void showStatus(Component text) {
-		long now = System.currentTimeMillis();
-		String key = text.getString();
-		Long until = STATUS_UNTIL.get(key);
-		if (until != null && until > now) {
-			return;
-		}
-		STATUS_UNTIL.put(key, now + DWELL_MS);
 		HudBridge.show(text, (int) DWELL_MS);
 	}
 
