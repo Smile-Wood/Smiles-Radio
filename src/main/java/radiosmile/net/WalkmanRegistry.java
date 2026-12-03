@@ -74,6 +74,17 @@ public final class WalkmanRegistry {
 	private static final String TAG_DIMENSION = "Dimension";
 	private static final String TAG_STATION = "Station";
 	private static final String TAG_VOLUME = "Volume";
+	/**
+	 * 随身听<b>最后一次非 0 的</b>设备音量（{@code Volume} 可能与它不同）。
+	 *
+	 * <p>手动待机会把 {@code Volume} 写成 0（滑块拖到底 = 耳机待机），
+	 * 但玩家真正设定过的位置要留着：重新打开界面、或者换台 / 配对这类
+	 * 「程序主动把电台激活起来」的动作，默认该回到待机之前的音量。
+	 * 只在界面被打开且当时音量不为 0 时刷新。
+	 */
+	private static final String TAG_LAST_VOLUME = "LastVolume";
+	/** 随身听是否为「玩家手动静音」（见 {@link State#userMuted}）。 */
+	private static final String TAG_USER_MUTED = "Muted";
 
 	/**
 	 * 随身听的持久化状态（玩家 NBT 的内存副本）。
@@ -100,8 +111,23 @@ public final class WalkmanRegistry {
 		volatile String dimension = "";
 		/** 当前选台（空串 = 未选择）。 */
 		volatile String station = "";
-		/** 随身听侧的音量（配对后同步给收音机）。 */
+		/** 随身听自己的设备音量（真实响度）：未配对时就是耳机那条流的增益。 */
 		volatile float volume = 1.0F;
+		/** 最后一次非 0 的随身听音量（手动待机前的值，唤醒时回到它）。 */
+		volatile float lastVolume = 1.0F;
+		/**
+		 * 玩家<b>手动</b>把随身听音量拧到了 0（手动待机）。
+		 *
+		 * <p>音量 0 有两种来源，含义完全相反：
+		 * <ul>
+		 *   <li><b>程序静音</b>（在收音机上换台时顺手让随身听闭嘴）——玩家只是
+		 *       换了个台，接着在随身听里选台就是「我要听」，该自动恢复；</li>
+		 *   <li><b>手动待机</b>（玩家自己把滑块拖到底）——他的意思就是「别响」，
+		 *       选台也不该把它拉起来。<b>实测 bug：关掉声音再选一个台，耳机立刻又响。</b></li>
+		 * </ul>
+		 * 这个标记把两者分开，随玩家 NBT 存：重进世界后「我关过它」依然成立。
+		 */
+		volatile boolean userMuted;
 		/** 连接是否建立（超距为 {@code false}，但配对仍保留）。 */
 		volatile boolean connected = true;
 	}
@@ -133,6 +159,9 @@ public final class WalkmanRegistry {
 		State state = new State();
 		state.station = root.getString(TAG_STATION);
 		state.volume = root.contains(TAG_VOLUME) ? root.getFloat(TAG_VOLUME) : 1.0F;
+		state.lastVolume = root.contains(TAG_LAST_VOLUME) ? root.getFloat(TAG_LAST_VOLUME)
+				: (state.volume > 0.001F ? state.volume : 1.0F);
+		state.userMuted = root.getBoolean(TAG_USER_MUTED);
 		if (root.contains(TAG_POS)) {
 			int[] xyz = root.getIntArray(TAG_POS);
 			if (xyz.length == 3) {
@@ -151,10 +180,12 @@ public final class WalkmanRegistry {
 		// <b>未配对时的 0 要留着</b>：那是「在收音机上换台」时的自动静音
 		// （见 {@link #onManualStation}），是玩家上一次操作的正常结果。
 		// 无差别复原会让换台之后的耳机在重启时又响起来。
-		if (state.volume <= 0.001F && state.pos != null) {
-			SmileSRadio.debug("玩家 {} 的随身听音量存档为 0 且仍在配对（旧版待机连带写入），已复原为 1.0",
-					player.getName().getString());
-			state.volume = 1.0F;
+		//
+		// <b>玩家手动静音（{@code userMuted}）的 0 更不能复原</b>：那是他明确关掉的。
+		if (state.volume <= 0.001F && state.pos != null && !state.userMuted) {
+			SmileSRadio.debug("玩家 {} 的随身听音量存档为 0 且仍在配对（旧版待机连带写入），已复原为 {}",
+					player.getName().getString(), state.lastVolume);
+			state.volume = state.lastVolume > 0.001F ? state.lastVolume : 1.0F;
 		}
 		STATES.put(player.getUUID(), state);
 	}
@@ -182,6 +213,10 @@ public final class WalkmanRegistry {
 			root.putString(TAG_STATION, state.station);
 		}
 		root.putFloat(TAG_VOLUME, state.volume);
+		root.putFloat(TAG_LAST_VOLUME, state.lastVolume);
+		if (state.userMuted) {
+			root.putBoolean(TAG_USER_MUTED, true);
+		}
 		tag.put(TAG_ROOT, root);
 	}
 
@@ -218,8 +253,36 @@ public final class WalkmanRegistry {
 		BlockPos pos = state.pos;
 		buf.writeBlockPos(pos == null ? BlockPos.ZERO : pos);
 		buf.writeUtf(state.dimension == null ? "" : state.dimension);
+		// <b>{@code lastVolume} 不下发</b>：它是服务端「唤醒手动待机的设备」时
+		// 自己用的，界面看到的是真实设备音量（0 就是 0）。
 		net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking
 				.send(player, RadioNetworking.S2C_WALKMAN_STATE, buf);
+	}
+
+	/**
+	 * 随身听界面被打开：把<b>此刻的音量</b>记成随身听的 {@code LastVolume}。主线程调用。
+	 *
+	 * <p>这是 {@code LastVolume} 唯一的刷新点，并且<b>只在当前音量不为 0 时记</b>：
+	 * 0 是待机瞬态（玩家刚把滑块拖到底、换台时自动闭嘴），把它当成
+	 * 「玩家设定的响度」会让下次唤醒彻底没声。
+	 *
+	 * <p>不在每次拖动时记：拖动过程必然经过 0，而玩家要的语义是
+	 * 「我打开界面时它是多响」——那才是待机之前的音量。
+	 */
+	public static void noteUiOpened(ServerPlayer player) {
+		if (player == null) {
+			return;
+		}
+		State state = STATES.get(player.getUUID());
+		if (state == null || state.volume <= 0.001F) {
+			return;
+		}
+		if (Math.abs(state.lastVolume - state.volume) < 0.001F) {
+			return;
+		}
+		state.lastVolume = state.volume;
+		SmileSRadio.debug("玩家 {} 打开随身听界面，待机前的音量记为 {}",
+				player.getName().getString(), state.lastVolume);
 	}
 
 	/**
@@ -270,10 +333,14 @@ public final class WalkmanRegistry {
 		// <b>选台 = 我要听</b>：静音（0）只该是「换台时自动闭嘴」的临时状态，
 		// 选完台还留着 0 会变成「选了但没声音」，玩家又得去找旋钮。
 		// 有配对时声音归方块，这里不动；只有耳机接管（未配对）时才补回音量。
-		// 放在「同台直接返回」之前：点回正在记着的那个台，同样是「我要听」。
-		boolean unmute = !selection.isBlank() && state.volume <= 0.001F && state.pos == null;
+		// <b>但玩家手动静音的（{@link State#userMuted}）不在此列</b>：
+		// 他刚刚把滑块拖到底，选个台就把声音拉起来 = 「我关了它自己又响」。
+		boolean unmute = !selection.isBlank() && state.volume <= 0.001F
+				&& !isLinkActive(player) && !state.userMuted;
 		if (unmute) {
-			state.volume = 1.0F;
+			// 回到<b>待机之前</b>的音量，而不是无脑 1.0：
+			// 「我上次拖到的位置」比「满音量炸一下」更符合预期。
+			state.volume = state.lastVolume > 0.001F ? state.lastVolume : 1.0F;
 			queryState(player);
 		}
 		if (selection.equals(state.station)) {
@@ -283,13 +350,31 @@ public final class WalkmanRegistry {
 		applyStation(player, state);
 	}
 
-	/** 更新随身听音量：只作用于配对的收音机（随身听自己不出声）。主线程调用。 */
+	/**
+	 * 随身听界面拖滑块。主线程调用。
+	 *
+	 * <p><b>滑块绑的是「谁的真实响度」</b>（与界面上的判据
+	 * {@code RadioScreen#volumeTargetsBlock} 一一对应）：
+	 * <ul>
+	 *   <li><b>配对且连得上</b>：声音由那台方块出，滑块就是那台机器的<b>设备音量</b>
+	 *       （{@code RealVolume}），这里写给它，玩家听到的立刻跟着变；
+	 *       随身听自己的设备音量<b>不动</b>——断开之后要回到连接前那个位置；</li>
+	 *   <li><b>没配对 / 配对着但够不着</b>：音频归耳机，滑块就是随身听自己的设备音量
+	 *       （耳机那条流的增益）。</li>
+	 * </ul>
+	 */
 	public static void setVolume(ServerPlayer player, float volume) {
 		State state = stateOf(player);
-		state.volume = Math.max(0.0F, Math.min(1.0F, volume));
-		if (state.pos != null) {
-			applyVolume(player, state, state.volume);
+		float clamped = Math.max(0.0F, Math.min(1.0F, volume));
+		if (state.pos != null && reachable(player, state)) {
+			// 配对连得上时滑块写的是<b>方块</b>的音量（耳机不出声），
+			// 随身听自己的音量与「是否手动静音」都不动：断开后耳机回到连接前的值。
+			applyVolumeToBlock(player, state, clamped);
+			return;
 		}
+		// 耳机这条流自己的增益：0 = 玩家手动待机
+		state.volume = clamped;
+		state.userMuted = clamped <= 0.001F;
 	}
 
 	/**
@@ -331,7 +416,8 @@ public final class WalkmanRegistry {
 		state.connected = true;
 		SmileSRadio.LOGGER.info("玩家 {} 的随身听已配对收音机 @{}",
 				player.getName().getString(), pos);
-		hudConnected(player, pos);
+		// 「已连接到 X」由客户端的连接状态差分产生（WalkmanHud），
+		// 服务端不再发一份——否则同一句话会弹两遍。
 		// <b>随身听还没有选台时，配对要「接手」机器正在放的那一档。</b>
 		//
 		// 配对动作的直觉是「把这台机器交给我」，而不是「把我这台（空的）机器
@@ -351,22 +437,27 @@ public final class WalkmanRegistry {
 						pos, inherited);
 			}
 		}
-		// <b>随身听处于静音（音量 0）时，配对用机器自己的音量起步。</b>
-		// 0 有两个来源：玩家自己拧到底，以及「在收音机上换台」时的自动静音
-		// （见 {@link #onManualStation}）。照搬 0 会把刚配上的机器直接设成待机
-		// （音量 0 = 待机，见 AudioStreamManager#muteBlock），表现是「配对成功了
-		// 却一声不响」，玩家只能再去拧旋钮。这里取机器当前的音量；机器也在待机
-		// 的话给满音量，至少让"配对 = 开始听"成立。
-		if (state.volume <= 0.001F) {
-			float fromBlock = player.level().getBlockEntity(pos) instanceof RadioBlockEntity be
-					? be.getVolume() : 0.0F;
-			state.volume = fromBlock > 0.001F ? fromBlock : 1.0F;
-			SmileSRadio.debug("配对时随身听处于静音，音量起步取 {}（玩家 {}）",
-					state.volume, player.getName().getString());
+		// <b>机器在待机（volume 0）就先唤醒到「待机前的音量」。</b>
+		// 待机是瞬态（手动把滑块拖到底 / Magiclink / 换台后会临时闭嘴），
+		// 玩家真正设定的位置在 {@code LastVolume} 里；配对 = 借这台机器的喇叭，
+		// 不该借到一台一声不响的机器上。
+		//
+		// 这里是「程序主动激活电台」的典型场景，所以取 {@link RadioBlockEntity#resumeVolume()}
+		// 而不是 {@code RealVolume}——后者已经被那次手动待机写成 0 了。
+		// 醒来时把 RealVolume 一起落回去，界面上的滑块才不会「显示 0% 却在响」。
+		//
+		// 顺序放在 {@code applyStation} 之前：那一步会重建订阅，而「静音方块」
+		// 会被 {@code subscribe()} 直接拒收。先唤醒才能让频道一写进去就有流可推。
+		if (player.level().getBlockEntity(pos) instanceof RadioBlockEntity be
+				&& be.getVolume() <= 0.001F) {
+			float resume = be.resumeVolume();
+			be.setRealVolume(resume);
+			be.setVolume(resume);
+			SmileSRadio.debug("配对时收音机 @{} 处于待机，已唤醒到待机前的音量 {}", pos, resume);
 		}
-		// 配对即同步一次随身听的全部数据：频道 + 音量（两者与方块 NBT 同构）
+		// 配对即同步一次频道：之后音量归方块，滑块绑的也是方块自己的设备音量，
+		// 随身听的设备音量原地保留（断开后耳机回到它）。
 		applyStation(player, state);
-		applyVolume(player, state, state.volume);
 		// 回推配对状态：界面据此把按钮置灰、标题加上归属
 		queryState(player);
 		return true;
@@ -409,11 +500,23 @@ public final class WalkmanRegistry {
 	}
 
 	/**
-	 * 收音机界面上的「Magiclink」：把这台收音机<b>正在放的频道与音量</b>
+	 * 收音机界面上的「Magiclink」：把<b>界面里选好的那个频道</b>
 	 * 复制进随身听；要不要顺手让机器静音，看这台机器归谁。
 	 *
 	 * <p>与 {@link #pair} 的区别：配对是「随身听借用这台机器的喇叭」，
 	 * 机器替随身听出声；Magiclink 是「把节目复制一份带走」。
+	 *
+	 * <p><b>频道以玩家在界面上选的那一项为准</b>（{@code stationId}）：
+	 * 点列表里的台就已经算选好了，不必先按确定——按确定是「把这台机器换成那个台」，
+	 * Magiclink 是「把那个台塞给随身听」。早前这里读方块 NBT，于是
+	 * 「切到 B 台没按确定，Magiclink 搬走的却是 A 台」，界面与听感对不上。
+	 * {@code stationId} 为空时回落到方块自己记着的频道（旧客户端 / 无选择）。
+	 *
+	 * <p><b>音量取随身听自己的「最后一次非零」，不抄方块的</b>：滑块绑的永远是
+	 * 「谁在真实出声」。早期这里把方块的设备音量写给随身听，于是「我明明把随身听
+	 * 关了，Magiclink 一下它又按机器的音量响起来」。现在的行为是：
+	 * 复制频道 → 若随身听正处于关闭状态，用 {@code LastVolume}（关掉之前的音量）
+	 * 激活起来；正在播则原样不动。
 	 *
 	 * <h2>三种归属，三种收尾</h2>
 	 * <ul>
@@ -428,9 +531,10 @@ public final class WalkmanRegistry {
 	 *
 	 * <p>取值的时机在解绑<b>之前</b>。
 	 *
+	 * @param stationId 界面当前高亮的频道；空串 = 没有可搬的节目
 	 * @return 是否执行成功（失败时已经给玩家发了提示）
 	 */
-	public static boolean magicLink(ServerPlayer player, BlockPos pos) {
+	public static boolean magicLink(ServerPlayer player, BlockPos pos, String stationId) {
 		if (player == null || pos == null) {
 			return false;
 		}
@@ -442,9 +546,13 @@ public final class WalkmanRegistry {
 			hud(player, HudIcon.NONE, red("msg.radio-smile.walkman.far"));
 			return false;
 		}
-		String station = be.getStation();
+		// 界面选的那一项优先；没给（旧客户端）才看机器存着的。
+		String station = stationId == null ? "" : stationId;
+		if (station.isBlank()) {
+			station = be.getStation();
+		}
 		if (station == null || station.isBlank()) {
-			// 机器空着，没有可搬的东西
+			// 界面没选中、机器也空着：没有可搬的东西
 			hud(player, HudIcon.NONE, red("msg.radio-smile.walkman.magiclink_empty"));
 			return false;
 		}
@@ -454,7 +562,6 @@ public final class WalkmanRegistry {
 		// 无人配对 → 复制完顺手静音；配对的是我 → 同样静音（机器该让位给耳机）；
 		// 配对的是别人 → 只复制。
 		boolean shouldSilence = owner.isBlank() || ownedByMe;
-		float volume = be.getVolume();
 
 		State state = stateOf(player);
 		if (state.pos != null) {
@@ -476,12 +583,19 @@ public final class WalkmanRegistry {
 		state.connected = true;
 		state.dimension = "";
 		state.station = station;
-		// <b>机器音量 0 时不动随身听的音量。</b>
-		// 音量 0 表示那台机器正待机，它没有「多大的声音」可搬；
-		// 若照搬，对着一台已待机的机器再点一次 Magiclink 就会把
-		// 正在播的随身听拧成静音。
-		if (volume > 0.0F) {
-			state.volume = Math.max(0.0F, Math.min(1.0F, volume));
+		// <b>复制完就激活</b>：只在它当前是关闭状态（音量 0）时把音量拉起来，
+		// 取「最后一次非零」（{@code lastVolume}）——也就是被关掉之前的那个位置；
+		// 正在播的话不动，别把玩家刚调好的音量又改一遍。
+		//
+		// <b>不取这台方块的 {@code RealVolume}</b>：滑块绑的永远是「谁在出声」，
+		// 机器的响度属于那台机器。早期照搬，于是「我明明把随身听关了，
+		// magiclink 一下它又按机器的音量响起来」。
+		//
+		// 手动关掉的（{@code userMuted}）也一并激活：Magiclink 是「把这个台带走
+		// 并开始听」，是玩家的明确动作，不是选台时的自动恢复。
+		if (state.volume <= 0.001F) {
+			state.volume = state.lastVolume > 0.001F ? state.lastVolume : 1.0F;
+			state.userMuted = false;
 		}
 
 		// 静音 = 只把音量关到 0。
@@ -500,15 +614,16 @@ public final class WalkmanRegistry {
 			// （上面的 state.pos 分支通常已经摘过，这里覆盖 state 与方块不一致的情况。）
 			be.setWalkmanOwner("");
 		}
-		SmileSRadio.LOGGER.info("玩家 {} 对收音机 @{} 执行 Magiclink：频道 {}（音量 {}）复制到随身听，{}",
+		SmileSRadio.LOGGER.info("玩家 {} 对收音机 @{} 执行 Magiclink：频道 {} 复制到随身听（音量保持 {}），{}",
 				player.getName().getString(), pos, station, state.volume,
 				shouldSilence ? (owner.isBlank() ? "机器无人配对，已静音待机" : "机器归本人，已静音待机并解绑")
 						: "机器归他人随身听，只复制不打扰");
 		// 复制了几份「配置」：现在一次只搬这台机器自己的那一份，
 		// 文案里仍带计数——以后支持多份（多台机器 / 多套预置）时不用再改格式。
+		// 不再带方块名（用户要求）：一条通道只搬这一台，名字反而是噪音。
 		int copied = 1;
 		hud(player, HudIcon.NONE,
-				Component.translatable("hud.radio-smile.magiclink", blockName(player, pos), copied));
+				Component.translatable("hud.radio-smile.magiclink", copied));
 		// 回推：界面据此把配对按钮恢复、耳机那边拿到新频道立刻起播
 		queryState(player);
 		return true;
@@ -554,7 +669,15 @@ public final class WalkmanRegistry {
 		// 于是耳边响旧台、方块放新台，两个声音叠在一起（用户实测：
 		// 「收音机换台，随身听也该跟着闭嘴」）。
 		// 归零而不是清空频道：随身听自己的内容留着，玩家想听就把音量拧起来。
+		// <b>先把「被自动关掉之前」的音量记下来</b>：Magiclink 激活它、
+		// 或者读档复位时，要回到的是这个位置，而不是某个更早的值。
+		// <b>这不是「玩家手动静音」</b>：只是换台的附带效果，所以清掉标记——
+		// 之后在随身听里选台，仍然按「我要听」自动恢复音量。
+		if (state.volume > 0.001F) {
+			state.lastVolume = state.volume;
+		}
 		state.volume = 0.0F;
+		state.userMuted = false;
 		SmileSRadio.LOGGER.info("玩家 {} 在收音机 @{} 上换台，随身听配对已断开且音量归零",
 				player.getName().getString(), pos);
 		hud(player, HudIcon.NONE, Component.translatable("msg.radio-smile.walkman.unpaired_manual"));
@@ -563,53 +686,19 @@ public final class WalkmanRegistry {
 	}
 
 	/**
-	 * 玩家在<b>收音机界面</b>上只调了音量。
+	 * 玩家在<b>收音机界面</b>上只调了音量——<b>故意什么都不做</b>。
 	 *
-	 * <p>与换台不同，音量不该断开配对：它只是两端对齐同一个旋钮，
-	 * 所以这里反过来把新音量<b>写回随身听</b>——下次打开随身听界面看到的
-	 * 就是这台机器当前的音量，而不是它上次离开时的旧值。
+	 * <p>滑块现在绑的是「各自主人的真实响度」（{@code RealVolume}）：
+	 * 方块界面永远绑方块，随身听界面配对时也绑方块、未配对才绑自己。
+	 * 因此这里再去改随身听的设备音量就是错的——那会把「断开后回到连接前
+	 * 的音量」覆盖成当前这台机器的值，正是双字段拆分要解决的问题。
 	 *
-	 * <p><b>但「拧到 0」不能写回随身听</b>：音量 0 在新语义下是
-	 * 「这台方块待机」（见 {@link AudioStreamManager#muteBlock}），
-	 * 而随身听的音量是<b>耳机那条流自己的增益</b>。早前两者共用一个数，
-	 * 于是「把机器拧到待机」= 把随身听永久静音：走远、拆方块、Magiclink
-	 * 之后耳机全都放不出声（用户实测：「耳机没声音，必须配对收音机才有声音」
-	 * ——因为只有配对时才能再拧一次旋钮把那个数改回来）。
-	 * 这里保持「待机不改耳机音量」，需要静音耳机请用随身听界面自己的旋钮。
-	 *
-	 * <p>未配对（或配的是别的机器）时什么都不做：随身听自己的音量只归它自己管。
+	 * <p>方法保留为空实现：想让旧客户端（仍会发这条包）也安全，
+	 * 只是不再产生任何副作用。
 	 */
 	public static void onManualVolume(ServerPlayer player, BlockPos pos, float volume) {
-		if (player == null || pos == null) {
-			return;
-		}
-		State state = STATES.get(player.getUUID());
-		if (state == null || state.pos == null || !state.pos.equals(pos)) {
-			return;
-		}
-		float clamped = Math.max(0.0F, Math.min(1.0F, volume));
-		if (clamped > 0.0F) {
-			if (Math.abs(clamped - state.volume) < 0.001F) {
-				return;
-			}
-			state.volume = clamped;
-		} else if (state.volume <= 0.0F) {
-			// 双方都是 0：没什么可回推的（也避免拖动到底时反复发包）
-			return;
-		}
-		// 拖动时这条通道每秒最多 10 次；回推给客户端同样要节流。
-		// 用「每人」的时间戳，多个玩家同时调旋钮不会互相吞掉最后一次。
-		long now = System.currentTimeMillis();
-		Long last = VOLUME_ECHO_AT.get(player.getUUID());
-		if (last == null || now - last >= VOLUME_ECHO_INTERVAL_MS) {
-			VOLUME_ECHO_AT.put(player.getUUID(), now);
-			queryState(player);
-		}
+		// 无副作用（见方法注释）
 	}
-
-	/** 音量回推节流（拖动时的进度同步：松手后的最终值会在下一次回推里补上）。 */
-	private static final long VOLUME_ECHO_INTERVAL_MS = 250L;
-	private static final Map<UUID, Long> VOLUME_ECHO_AT = new ConcurrentHashMap<>();
 
 	/**
 	 * 玩家下线：<b>断开连接，收音机复位成待机</b>，配对保留。
@@ -630,7 +719,6 @@ public final class WalkmanRegistry {
 		if (player == null) {
 			return;
 		}
-		VOLUME_ECHO_AT.remove(player.getUUID());
 		State state = STATES.get(player.getUUID());
 		if (state == null || state.pos == null) {
 			return;
@@ -831,6 +919,9 @@ public final class WalkmanRegistry {
 		}
 		// 镜像源已经不在身边：收音机空选，但不动 walkman_owner
 		clearChannel(player, state, pos);
+		// 回推一次自身状态：界面此时要把滑块从「方块的真实响度」切回
+		// 「随身听自己的真实响度」（走远 = 音频归耳机，滑块跟着回家）。
+		queryState(player);
 		// 断联：无信号图标 + 红色「连接丢失！」（配对仍保留，走回来会自动重连）
 		hudLost(player);
 	}
@@ -848,9 +939,10 @@ public final class WalkmanRegistry {
 		SmileSRadio.debug("玩家 {} 回到配对收音机 @{} 的连接范围，随身听自动重连",
 				player.getName().getString(), pos);
 		applyStation(player, state);
-		applyVolume(player, state, state.volume);
-		// 重连就是「又连上了」：与配对同一条文案（右下角状态行也会立刻出现）
-		hudConnected(player, pos);
+		// <b>不再把随身听的设备音量写进方块</b>：玩家走远时方块只是断链，
+		// 自己的音量（RealVolume）一直留着；回来恢复频道就该按原样接着放。
+		// 强行同步会覆盖玩家在机器旁手动拧过的音量。
+		// 「已连接到 X」同样交给客户端状态差分：重连时会自己弹一次。
 	}
 
 	// ---------------------------------------------------------------- 同步实现
@@ -889,15 +981,21 @@ public final class WalkmanRegistry {
 				selection.isBlank() ? "（空选）" : selection, pos, player.getName().getString());
 	}
 
-	/** 把音量写进配对收音机的 NBT（客户端经方块同步自动应用）。主线程调用。 */
-	private static void applyVolume(ServerPlayer player, State state, float volume) {
+	/**
+	 * 把随身听滑块的值写进配对收音机（滑块此刻绑的就是<b>方块的设备音量</b>）。
+	 * 主线程调用。
+	 */
+	private static void applyVolumeToBlock(ServerPlayer player, State state, float volume) {
 		RadioBlockEntity be = blockEntityAt(player, state, state.pos);
-		if (be != null && isOwner(be, player)) {
-			be.setVolume(volume);
-			// 随身听把旋钮拧到底 = 那台机器待机：拆订阅、熄屏（见 AudioStreamManager#muteBlock）
-			if (be.getVolume() <= 0.0F) {
-				AudioStreamManager.muteBlock(state.pos);
-			}
+		if (be == null || !isOwner(be, player)) {
+			return;
+		}
+		// 两个字段一起写：界面读 RealVolume，混音读 volume（见 persistVolume 的说明）。
+		be.setRealVolume(volume);
+		be.setVolume(volume);
+		// 随身听把旋钮拧到底 = 那台机器待机：拆订阅、熄屏（见 AudioStreamManager#muteBlock）
+		if (be.getVolume() <= 0.0F) {
+			AudioStreamManager.muteBlock(state.pos);
 		}
 	}
 
@@ -1085,8 +1183,8 @@ public final class WalkmanRegistry {
 
 	// ---------------------------------------------------------------- HUD 提示
 
-	/** 普通提示的显示时长（毫秒）。 */
-	private static final int HUD_MS = 3000;
+	/** 普通提示的显示时长（毫秒）。用户要求：所有消息统一停留 4 秒。 */
+	private static final int HUD_MS = 4000;
 
 	/**
 	 * 给玩家发一条随身听 HUD 提示。
@@ -1097,6 +1195,9 @@ public final class WalkmanRegistry {
 	 *
 	 * <p>颜色直接写在 {@link Component} 的样式里（红色 = {@code ChatFormatting.RED}），
 	 * 不再单独传标志位——同一行里可以既普通又红色，比如「已连接到 X 信号弱！」。
+	 *
+	 * <p>多条提示会在左下角<b>往上叠</b>（新的在下面，最多 5 条），
+	 * 到点、或者被挤到第六行的会向左滑出——动画全在客户端做。
 	 */
 	private static void hud(ServerPlayer player, HudIcon icon, Component text) {
 		hud(player, icon, text, HUD_MS);
@@ -1125,23 +1226,14 @@ public final class WalkmanRegistry {
 		return Component.translatable(key, args).withStyle(net.minecraft.ChatFormatting.RED);
 	}
 
-	/** 这台机器在界面上显示的名字（「收音机」这类）。取值失败时退回通用名。 */
-	private static Component blockName(ServerPlayer player, BlockPos pos) {
-		if (player != null
-				&& player.level().getBlockEntity(pos) instanceof RadioBlockEntity be) {
-			return be.getBlockState().getBlock().getName();
-		}
-		return Component.translatable("block.radio-smile.radio");
-	}
-
-	/** 连上了：满信号 + 「已连接到 <方块名>」。 */
-	private static void hudConnected(ServerPlayer player, BlockPos pos) {
-		hud(player, HudIcon.FULL,
-				Component.translatable("hud.radio-smile.connected", blockName(player, pos)));
-	}
-
-	/** 掉线：无信号 + 红色「连接丢失！」。 */
+	/**
+	 * 掉线：无信号 + 红色「连接丢失！」。停留时长与其他消息一致（4 秒）。
+	 *
+	 * <p><b>只有服务端发这一条</b>：客户端状态差分不报断连，因为「配对消失」
+	 * 既可能是真掉线，也可能是 Magiclink / 主动解绑这类刻意的动作。
+	 * 那些动作不该在通知里说「连接丢失！」。
+	 */
 	private static void hudLost(ServerPlayer player) {
-		hud(player, HudIcon.LOST, red("hud.radio-smile.lost"));
+		hud(player, HudIcon.LOST, red("hud.radio-smile.lost"), HUD_MS);
 	}
 }

@@ -487,6 +487,15 @@ public final class ClientRadioNetwork {
 		if (client.level == null) {
 			return;
 		}
+		// <b>网络电台真没信号了：左下角闪一条红色「找不到信号源！」（最多 2 秒）。</b>
+		//
+		// 判据就用这里拿到的「显示状态」：TIMEOUT 在 {@link #displayStatusFor}
+		// 里已经收窄成「网络电台 + 数据超时」，本地文件/自定义电台不会走到这。
+		// 耳机通道（虚拟坐标）不报——那不是"信号源"，只是没戴上/没配对。
+		if (status == radiosmile.net.AudioStatus.TIMEOUT
+				&& !radiosmile.net.RadioNetworking.isHeadphonesPos(pos)) {
+			radiosmile.client.hud.WalkmanHud.showSignalLost();
+		}
 		// 区块可能尚未加载：那时没有可显示的方块，忽略即可
 		if (!client.level.isLoaded(pos)) {
 			return;
@@ -567,15 +576,26 @@ public final class ClientRadioNetwork {
 		ClientPlayNetworking.send(RadioNetworking.C2S_SELECT_STATION, buf);
 	}
 
-	/** 把音量写回服务端的方块 NBT。 */
-	public static void setVolume(net.minecraft.core.BlockPos pos, float volume) {
+	/**
+	 * 把音量写回服务端的方块 NBT。
+	 *
+	 * @param activate 是否允许把<b>待机</b>中的机器唤醒。拖滑块时传 {@code false}
+	 *                 （只设设备音量，机器继续不出声）；按「确定」时传 {@code true}。
+	 */
+	public static void setVolume(net.minecraft.core.BlockPos pos, float volume, boolean activate) {
 		if (!ClientPlayNetworking.canSend(RadioNetworking.C2S_SET_VOLUME)) {
 			return;
 		}
 		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
 		buf.writeBlockPos(pos == null ? net.minecraft.core.BlockPos.ZERO : pos);
 		buf.writeFloat(volume);
+		buf.writeBoolean(activate);
 		ClientPlayNetworking.send(RadioNetworking.C2S_SET_VOLUME, buf);
+	}
+
+	/** 旧调用点：按「确定」语义处理（允许唤醒）。 */
+	public static void setVolume(net.minecraft.core.BlockPos pos, float volume) {
+		setVolume(pos, volume, true);
 	}
 
 	/** 请求列表（打开界面或点击扫描时调用）。 */
@@ -694,6 +714,25 @@ public final class ClientRadioNetwork {
 	}
 
 	/**
+	 * 通知服务端「某个音量界面被打开了」。
+	 *
+	 * <p>服务端借此刷新 {@code LastVolume}（待机前的音量），且只在当时
+	 * 音量不为 0 时记——0 是待机瞬态，不是玩家设定的响度。
+	 *
+	 * @param blockPos 方块界面（或随身听此刻绑定的那台方块）的坐标；
+	 *                 {@code null} 表示随身听自己的音量界面
+	 */
+	public static void noteUiOpened(net.minecraft.core.BlockPos blockPos) {
+		if (!ClientPlayNetworking.canSend(RadioNetworking.C2S_UI_OPENED)) {
+			return;
+		}
+		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+		buf.writeBoolean(blockPos == null);
+		buf.writeBlockPos(blockPos == null ? net.minecraft.core.BlockPos.ZERO : blockPos);
+		ClientPlayNetworking.send(RadioNetworking.C2S_UI_OPENED, buf);
+	}
+
+	/**
 	 * 请求随身听自身状态（选台 + 音量）。
 	 *
 	 * <p><b>进世界时就请求一次</b>（{@code ClientPlayConnectionEvents.JOIN}）：
@@ -763,17 +802,25 @@ public final class ClientRadioNetwork {
 	}
 
 	/**
-	 * Magiclink：把这台收音机的频道与音量搬进随身听，并让机器静音。
+	 * Magiclink：把「界面里选好的频道」搬进随身听，并让机器静音。
 	 *
-	 * <p>带坐标——搬运的目标是「你打开的这台机器」，服务端据此读它的频道，
-	 * 同时负责后续的解绑、清频道与回推状态。
+	 * <p><b>带的是界面上高亮的那一项，不是方块 NBT 里存的那个</b>：
+	 * 玩家点了列表里的台就算「选好了」，不需要先按确定——按确定是<b>把这台机器</b>
+	 * 换成那个台，Magiclink 是<b>把那个台塞给随身听</b>，两件事互不依赖。
+	 * 早前这里让服务端自己读方块 NBT，于是「切到 B 台但没确定，Magiclink 一下
+	 * 搬走的却是 A 台」，看着列表里的 B 却听见 A，就是歧义本身。
+	 *
+	 * <p>空串表示界面上没有选中任何台（服务端会回一句「没有可搬的节目」）。
+	 * 同时仍带坐标：搬运的目标是「你打开的这台机器」，服务端据此做范围校验、
+	 * 该静音的静音、该解绑的解绑。
 	 */
-	public static void magicLink(net.minecraft.core.BlockPos pos) {
+	public static void magicLink(net.minecraft.core.BlockPos pos, String stationId) {
 		if (pos == null || !ClientPlayNetworking.canSend(RadioNetworking.C2S_WALKMAN_MAGICLINK)) {
 			return;
 		}
 		FriendlyByteBuf buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
 		buf.writeBlockPos(pos);
+		buf.writeUtf(stationId == null ? "" : stationId, 256);
 		ClientPlayNetworking.send(RadioNetworking.C2S_WALKMAN_MAGICLINK, buf);
 	}
 

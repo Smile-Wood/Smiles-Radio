@@ -138,6 +138,17 @@ public final class RadioNetworking {
 	 * 玩家点一下确认就把服务端的记录清空了。
 	 */
 	public static final ResourceLocation C2S_WALKMAN_QUERY = SmileSRadio.id("c2s_walkman_query");
+	/**
+	 * 客户端 -> 服务端：<b>某个音量界面被打开了</b>（收音机界面 / 随身听界面）。
+	 *
+	 * <p>载荷：boolean(是否随身听界面) + BlockPos(收音机界面时的方块坐标)。
+	 *
+	 * <p>唯一的用途是刷新「待机前的音量」（{@code LastVolume}）：玩家手动把滑块
+	 * 拖到底 = 待机，那一下会把设备音量写成 0；重新打开界面时不该看到一个
+	 * 被自己关掉的 0，而应该看到待机之前的位置。所以在这个时刻记一次
+	 * ——而且只在当时音量不为 0 时记（0 是瞬态，不是设定）。
+	 */
+	public static final ResourceLocation C2S_UI_OPENED = SmileSRadio.id("c2s_ui_opened");
 	/** 服务端 -> 客户端：随身听自身状态。载荷：utf(stationId) + float(volume)。 */
 	public static final ResourceLocation S2C_WALKMAN_STATE = SmileSRadio.id("s2c_walkman_state");
 	/**

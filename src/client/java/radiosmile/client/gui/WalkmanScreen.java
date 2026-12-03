@@ -30,10 +30,29 @@ public class WalkmanScreen extends RadioScreen {
 		ClientRadioNetwork.requestWalkmanState();
 	}
 
+	/**
+	 * 滑块绑谁：未配对 / 配对着但够不着 = 随身听自己的真实响度；
+	 * 配对且连得上 = 那台方块的真实响度（音频此刻由它出声）。
+	 *
+	 * <p>判据是「连得上」而不是「配过对」——走远断开后音频回到耳机，
+	 * 滑块必须跟着回到随身听，否则拖动只会改一台你听不到的机器。
+	 */
+	@Override
+	protected boolean volumeTargetsBlock() {
+		return ClientRadioNetwork.isWalkmanLinkedToHere();
+	}
+
 	/** 服务端返回的随身听自身状态：回填选台与音量（构造时缓存可能尚未加载）。 */
 	public void applyServerState(String stationId, float volume) {
 		this.applySelectedStation(stationId);
-		this.applyVolumeValue(volume);
+		// <b>配对连得上时不回填随身听的音量</b>：此刻滑块显示的是方块的
+		// 真实响度，拿随身听的数覆盖会出现「刚配对，滑块却跳回耳机那个值」。
+		if (!this.volumeTargetsBlock()) {
+			this.applyVolumeValue(volume);
+		} else {
+			// 配对状态刚在这一包里建立：滑块要立刻改成方块的设备音量
+			this.syncVolumeFromTarget();
+		}
 		// 配对关系可能在这一包里变了（自己点了断开 / 被别的机器接管 / 走远断连），
 		// 按钮的可用状态要跟着走——否则断开成功了按钮还亮着，会让人以为没生效。
 		this.refreshUnpairButton();
@@ -81,9 +100,25 @@ public class WalkmanScreen extends RadioScreen {
 		radiosmile.client.radio.HeadphoneAudio.refresh();
 	}
 
-	/** 音量同步给服务端的随身听条目（服务端转写给配对的收音机）。 */
+	/**
+	 * 音量同步：按滑块此刻绑定的对象分流。
+	 *
+	 * <ul>
+	 *   <li><b>配对且连得上</b>：滑块=那台方块的 RealVolume，发 C2S_SET_VOLUME
+	 *       （服务端对配对玩家放宽到蓝牙 15 格，见 {@code persistVolume}）；</li>
+	 *   <li><b>其余</b>：滑块=随身听自己的 RealVolume，写玩家 NBT，
+	 *       并立刻刷新耳机那条流的增益。</li>
+	 * </ul>
+	 */
 	@Override
-	protected void sendVolumeToServer(float volume) {
+	protected void sendVolumeToServer(float volume, boolean activate) {
+		if (this.volumeTargetsBlock()) {
+			net.minecraft.core.BlockPos pos = this.volumeBlockPos();
+			if (pos != null) {
+				ClientRadioNetwork.setVolume(pos, volume, activate);
+			}
+			return;
+		}
 		ClientRadioNetwork.setWalkmanVolume(volume);
 		// 耳机里放的就是随身听这条流：音量要立刻跟着走
 		radiosmile.client.radio.HeadphoneAudio.refresh();

@@ -84,11 +84,17 @@ public final class RadioServerNetwork {
 				(server, player, handler, buf, sender) -> {
 					net.minecraft.core.BlockPos pos = buf.readBlockPos();
 					float volume = buf.readFloat();
+					// 尾随的 activate 是新版客户端加的：旧包读不到时按 true 处理，
+					// 保持旧客户端「拖一下就响」的行为（见 persistVolume）。
+					boolean activate = !buf.isReadable() || buf.readBoolean();
 					server.execute(() -> {
-						// 拧这台机器的音量旋钮<b>不算接管</b>：只把音量对齐给随身听，
-						// 配对保留（换台才断开，见 C2S_SELECT_STATION）。
-						WalkmanRegistry.onManualVolume(player, pos, volume);
-						persistVolume(player, pos, volume);
+						// 拧音量<b>不算接管</b>，配对保留（换台才断开，见 C2S_SELECT_STATION）。
+						//
+						// 这里不再把音量同步给随身听：滑块绑的永远是「谁的真实响度」，
+						// 方块界面永远绑方块，随身听界面配对时也绑方块、未配对才绑自己
+						// （见 `RadioScreen#volumeTargetsBlock`）。两端各存各的设备音量，
+						// 断开之后随身听自然回到连接前那个数——不需要再互相覆盖。
+						persistVolume(player, pos, volume, activate);
 					});
 				});
 
@@ -112,11 +118,13 @@ public final class RadioServerNetwork {
 					server.execute(() -> WalkmanRegistry.pair(player, pos));
 				});
 
-		// 收音机界面上的「Magiclink」：把频道与音量搬进随身听，机器静音
+		// 收音机界面上的「Magiclink」：把界面里选好的频道搬进随身听，机器静音。
+		// 频道由客户端给（玩家可能只点了列表还没按确定），坐标仍用于归属判断。
 		ServerPlayNetworking.registerGlobalReceiver(RadioNetworking.C2S_WALKMAN_MAGICLINK,
 				(server, player, handler, buf, sender) -> {
 					net.minecraft.core.BlockPos pos = buf.readBlockPos();
-					server.execute(() -> WalkmanRegistry.magicLink(player, pos));
+					String station = buf.isReadable() ? buf.readUtf(256) : "";
+					server.execute(() -> WalkmanRegistry.magicLink(player, pos, station));
 				});
 
 		// 随身听界面上的「断开连接」：不认方块，只清自己这条配对
@@ -128,10 +136,63 @@ public final class RadioServerNetwork {
 		ServerPlayNetworking.registerGlobalReceiver(RadioNetworking.C2S_WALKMAN_QUERY,
 				(server, player, handler, buf, sender) ->
 						server.execute(() -> WalkmanRegistry.queryState(player)));
+
+		// 音量界面被打开：刷新「待机前的音量」（见 WalkmanRegistry#noteUiOpened）
+		ServerPlayNetworking.registerGlobalReceiver(RadioNetworking.C2S_UI_OPENED,
+				(server, player, handler, buf, sender) -> {
+					boolean walkman = buf.readBoolean();
+					net.minecraft.core.BlockPos pos = buf.readBlockPos();
+					server.execute(() -> {
+						if (walkman || pos == null || pos.equals(net.minecraft.core.BlockPos.ZERO)) {
+							WalkmanRegistry.noteUiOpened(player);
+						} else {
+							noteBlockUiOpened(player, pos);
+						}
+					});
+				});
 	}
 
-	/** 把音量写回方块 NBT，同样做距离校验。 */
-	private static void persistVolume(ServerPlayer player, net.minecraft.core.BlockPos pos, float volume) {
+	/**
+	 * 收音机界面被打开：把当前的<b>设备音量</b>记成 {@code LastVolume}。
+	 *
+	 * <p>只在音量不为 0 时记。0 是待机瞬态——玩家刚把滑块拖到底，或者
+	 * Magiclink / 换台让机器临时闭嘴；拿它当「玩家设定的响度」会让下次
+	 * 唤醒（配对借喇叭、重新选台）彻底没声。
+	 *
+	 * <p>距离校验与 {@link #persistVolume} 同一条线：普通界面 8 格，
+	 * 配对中的玩家放宽到蓝牙半径。
+	 */
+	private static void noteBlockUiOpened(ServerPlayer player, net.minecraft.core.BlockPos pos) {
+		var level = player.level();
+		if (!level.isLoaded(pos)) {
+			return;
+		}
+		double limitSqr = 64.0;
+		if (WalkmanRegistry.isPairedTo(player, pos)) {
+			double range = WalkmanRegistry.PAIR_RANGE + 1.0;
+			limitSqr = range * range;
+		}
+		if (player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5) > limitSqr) {
+			return;
+		}
+		if (level.getBlockEntity(pos) instanceof radiosmile.block.entity.RadioBlockEntity be
+				&& be.getRealVolume() > 0.001F) {
+			be.setLastVolume(be.getRealVolume());
+		}
+	}
+
+	/**
+	 * 把音量写回方块 NBT，同样做距离校验。
+	 *
+	 * @param activate 是否允许把待机中的机器唤醒。
+	 *                 <b>拖动滑块时为 false</b>：只改设备音量（RealVolume），
+	 *                 实际增益继续留 0——否则 Magiclink 之后随手拧一下旋钮，
+	 *                 那台机器就会开始播自己留着的旧频道，和耳机里刚搬走的台
+	 *                 对不上（用户看到的「随身听和收音机播放错位」）。
+	 *                 按「确定」才是明确的「我要听」，那时传 true 唤醒。
+	 */
+	private static void persistVolume(ServerPlayer player, net.minecraft.core.BlockPos pos,
+			float volume, boolean activate) {
 		if (pos == null) {
 			return;
 		}
@@ -139,20 +200,29 @@ public final class RadioServerNetwork {
 		if (!level.isLoaded(pos)) {
 			return;
 		}
-		if (player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5) > 64.0) {
+		// 距离上限：普通界面要求站在机器旁（8 格）。
+		// <b>但随身听配对时滑块绑的就是这台方块</b>，而蓝牙连接半径是 15 格——
+		// 若仍按 8 格拒收，玩家站在 10 格处拖随身听滑块会「拖了没反应」。
+		double limitSqr = 64.0;
+		if (WalkmanRegistry.isPairedTo(player, pos)) {
+			double range = WalkmanRegistry.PAIR_RANGE + 1.0;
+			limitSqr = range * range;
+		}
+		if (player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5) > limitSqr) {
 			return;
 		}
 		if (level.getBlockEntity(pos) instanceof radiosmile.block.entity.RadioBlockEntity be) {
-			be.setVolume(volume);
-			// <b>滑块还分两种身份</b>：
-			//
-			//   - 没有随身听绑在这台上：这一下就是玩家在拧<b>这台机器自己的音量</b>，
-			//     也就是它的设备音量，要写进 RealVolume，将来随身听断开时回落到它；
-			//   - 绑着随身听：滑块此刻代表<b>随身听</b>的音量，机器只是替它出声，
-			//     玩家的设备音量不能被改写——否则断开之后回不到连接前的位置
-			//     （对应「类似智能手机上的设备音量」）。
-			if (!radiosmile.net.WalkmanRegistry.isPairedTo(player, pos)) {
-				be.setRealVolume(volume);
+			// <b>滑块 = 真实响度</b>：设备音量总是跟着写。
+			// 实际增益分两种情况：
+			//   - 已经在播（volume > 0）→ 跟着调，听感实时响应；
+			//   - 待机（volume = 0）→ 只有明确「确定」才唤醒；单纯拖动保持待机。
+			// 拖到 0 永远是「手动待机」，不受 activate 影响。
+			be.setRealVolume(volume);
+			boolean wasStandby = be.getVolume() <= 0.0F;
+			if (!activate && wasStandby && volume > 0.0F) {
+				AudioStreamManager.muteBlock(pos);
+			} else {
+				be.setVolume(volume);
 			}
 			// 音量归零 = 待机：立刻停推送（客户端那边 scan 到 0 会主动退订）。
 			// 音量回升时不用在这里重建——客户端下一轮扫描（≤0.5 秒）会重新订阅。

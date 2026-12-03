@@ -61,6 +61,15 @@ public class RadioScreen extends Screen {
 	private boolean pendingVolumeSync;
 
 	/**
+	 * 本地刚动过音量后的「宽限期」。
+	 *
+	 * <p>拖动结束后到服务端回写方块 NBT 之间有一小段延迟；这期间若用方块实体
+	 * 里的旧值覆盖界面，滑块会先跳回原位、收到同步包再跳回来（肉眼可见的抖动）。
+	 * 宽限期内不反同步，让界面保持玩家刚拖到的位置。
+	 */
+	private long volumeGraceUntil;
+
+	/**
 	 * 关闭界面时<b>不要</b>把界面里的音量回写服务端。
 	 *
 	 * <p>给 Magiclink 用：那一下服务端刚把方块音量归零（待机），
@@ -68,6 +77,24 @@ public class RadioScreen extends Screen {
 	 * 正好把刚做出来的静音覆盖掉——实测就是「点一下不静音」。
 	 */
 	private boolean suppressVolumeSyncOnClose;
+
+	/**
+	 * 玩家这次打开界面后<b>动过</b>滑块吗。
+	 *
+	 * <p>滑块现在显示的是「真实响度」（{@code RealVolume}），而实际增益
+	 * 在待机时是 0。若关界面时无条件回写滑块值，就会把「只是打开看了一眼」
+	 * 变成一次「恢复播放」——机器自己又响起来。所以只在真的拖过时才发。
+	 */
+	private boolean volumeDirty;
+
+	/**
+	 * 这次打开界面已经向服务端报过「界面打开了」吗。
+	 *
+	 * <p>{@code init()} 不只在打开时跑一次（窗口尺寸变化、切换全屏都会重跑），
+	 * 而 {@code LastVolume} 只该在<b>打开那一刻</b>记——重跑时滑块可能已被
+	 * 玩家拖到别处，再记一次就把「待机前的音量」改掉了。
+	 */
+	private boolean openReported;
 
 	/**
 	 * 本界面当前显示的音量（0~1）。
@@ -150,6 +177,15 @@ public class RadioScreen extends Screen {
 		// 同时给已经显示过图的频道登记一次「内容版本校验」：服主换了图时，
 		// 客户端只需要问 5 个字节就知道，不必重下整张。
 		radiosmile.client.radio.ClientIconLoader.onScreenOpened();
+
+		// 打开界面 = 「看一眼这台这会儿多响」：服务端据此记下 LastVolume
+		// （待机前的音量）。只在真正打开时报一次——resize 会重跑 init，
+		// 那时滑块可能已经被拖动过，再记一次就把它改掉了。
+		if (!this.openReported) {
+			this.openReported = true;
+			net.minecraft.core.BlockPos target = this.volumeTargetsBlock() ? this.volumeBlockPos() : null;
+			ClientRadioNetwork.noteUiOpened(target);
+		}
 
 		this.searchBox = new EditBox(this.font, centerX - 110, 26, 220, 18,
 				Component.translatable("gui.radio-smile.search"));
@@ -261,32 +297,46 @@ public class RadioScreen extends Screen {
 		// 音量优先取方块实体 NBT 里的权威值（跨客户端一致），
 		// 其次取本机缓存，都没有则 100%。绝不回退到其它方块的值。
 		//
+		// <b>读的是 RealVolume（设备音量），不是 volume（此刻的混音增益）</b>：
+		// 滑块绑的永远是「这台机器设成多响」，待机（volume 0）时也该显示玩家
+		// 设定的那个数，否则一进界面就看到 0%，像是被谁偷偷关掉了。
+		//
 		// <b>无方块界面（随身听）不覆盖</b>：那里的音量由服务端随
 		// {@code S2C_WALKMAN_STATE} 回填（玩家 NBT 里的值），init 再写 1.0
 		// 会把刚回填的值抹掉。
 		if (this.blockPos != null) {
-			float own = 1.0F;
+			float uiVolume = 1.0F;
+			float mixVolume = 1.0F;
 			boolean fromBlock = false;
 			var level = net.minecraft.client.Minecraft.getInstance().level;
 			if (level != null
 					&& level.getBlockEntity(this.blockPos)
 					instanceof radiosmile.block.entity.RadioBlockEntity be) {
-				own = be.getVolume();
+				// 界面读 RealVolume（真实响度），混音读 volume（实际增益）：
+				// 待机时前者是 80% 而后者是 0，两者本来就该不一样。
+				// <b>不拿 LastVolume 回填</b>：那是给「设备唤醒」用的，
+				// 界面照实显示设备音量（拖到底就是 0）。
+				uiVolume = be.getRealVolume();
+				mixVolume = be.getVolume();
 				fromBlock = true;
 			}
 			if (!fromBlock) {
-				own = radiosmile.client.audio.PcmSink.INSTANCE.volumeFor(this.blockPos.asLong());
+				mixVolume = radiosmile.client.audio.PcmSink.INSTANCE.volumeFor(this.blockPos.asLong());
+				uiVolume = mixVolume;
 			}
 			// 同步到本机缓存，供混音使用
-			radiosmile.client.audio.PcmSink.INSTANCE.setVolumeFor(this.blockPos.asLong(), own);
+			radiosmile.client.audio.PcmSink.INSTANCE.setVolumeFor(this.blockPos.asLong(), mixVolume);
 			// 界面自己保存一份：之后音量条只认这个值，不再逐帧反查混音器缓存
-			this.currentVolume = own;
-			ClientRadioPlayback.setBlockVolume(own);
+			this.currentVolume = uiVolume;
+			ClientRadioPlayback.setBlockVolume(mixVolume);
 		}
 
 		this.rebuild();
 		this.requestStationsThrottled();
 		this.ensureSelectedVisible();
+		// 随身听界面：构造时填的是随身听自己的音量；若此刻配对连得上，
+		// 立刻改成方块的 RealVolume（否则第一帧会闪一下旧值）。
+		this.syncVolumeFromTarget();
 	}
 
 	/** 让当前选中项在滚动区域内可见（进入界面时默认高亮并滚动到它）。 */
@@ -386,14 +436,16 @@ public class RadioScreen extends Screen {
 	/**
 	 * 这台机器现在能不能把节目交出去。
 	 *
-	 * <p><b>只要机器上有频道就可点</b>——Magiclink 是「把这个台的内容取走」，
-	 * 任何人都能做，不该因为这台机器配着谁的随身听就被锁住（用户明确要求）。
+	 * <p><b>任何人都能做</b>——Magiclink 是「把这个台的内容取走」，
+	 * 不该因为这台机器配着谁的随身听就被锁住（用户明确要求）。
 	 *
 	 * <p>「配对的人点了才静音」这条差异由服务端决定，不在按钮上体现：
 	 * 机器归我 → 搬走内容并静音；无人配对 → 同样静音（默认点一下就是静音）；
 	 * 归别人的随身听 → 照样能取内容，但不去动别人的机器。
 	 *
-	 * <p>空机器没有可搬的东西，这时灰着比点下去再弹一句失败提示好。
+	 * <p>「有没有可搬的东西」按<b>界面里选中的那一项</b>判断，不按方块 NBT：
+	 * 点一下列表就算选好了，不必先按确定。这样「机器还是空台，但我已经点了
+	 * 一个台」时按钮也是亮的，不会让人以为 Magiclink 只能搬「已保存」的内容。
 	 */
 	private boolean canMagicLink() {
 		if (this.blockPos == null) {
@@ -404,13 +456,13 @@ public class RadioScreen extends Screen {
 			return false;
 		}
 		if (!(client.level.getBlockEntity(this.blockPos)
-				instanceof radiosmile.block.entity.RadioBlockEntity be)) {
+				instanceof radiosmile.block.entity.RadioBlockEntity)) {
 			return false;
 		}
-		return !be.getStation().isBlank();
+		return !this.selectedId.isBlank();
 	}
 
-	/** 按「机器上有没有台」刷新 Magiclink 的可用状态。幂等。 */
+	/** 按「界面里有没有选中一个台」刷新 Magiclink 的可用状态。幂等。 */
 	private void refreshMagicLinkButton() {
 		if (this.magicLinkButton == null) {
 			return;
@@ -419,7 +471,12 @@ public class RadioScreen extends Screen {
 	}
 
 	/**
-	 * Magiclink：把当前机器的频道与音量交给随身听，机器静音。
+	 * Magiclink：把<b>界面里选好的那个台</b>交给随身听，机器静音。
+	 *
+	 * <p>传的是 {@link #selectedId}（列表里高亮的那一项），<b>不是方块 NBT</b>：
+	 * 玩家点了台就算数，不需要先按确定——确定是「把这台机器换成那个台」，
+	 * Magiclink 是「把那个台塞给随身听」。否则「切到 B 没确定，Magiclink 搬走 A」
+	 * 就成了界面与听感各说一套。
 	 *
 	 * <p>点完就关界面：台已经搬走了，留在这台空机器上只会看到一个
 	 * 不再播放的频道名，容易误以为还在放。
@@ -434,7 +491,7 @@ public class RadioScreen extends Screen {
 		// 而 onClose 的兜底同步会把界面里的旧值（100%）发回去，正好抹掉这次静音。
 		this.suppressVolumeSyncOnClose = true;
 		this.pendingVolumeSync = false;
-		ClientRadioNetwork.magicLink(this.blockPos);
+		ClientRadioNetwork.magicLink(this.blockPos, this.selectedId);
 		this.onClose();
 	}
 
@@ -456,26 +513,59 @@ public class RadioScreen extends Screen {
 	}
 
 	/**
-	 * 已配对时跟随方块音量：随身听那边调音量会写进方块 NBT，
-	 * 界面应当立刻反映出来（拖动中除外——那时界面是权威值）。
+	 * 滑块此刻代表<b>谁</b>的真实响度。
+	 *
+	 * <p>这是整块音量语义的判据，子类与基类都必须走它：
+	 * <ul>
+	 *   <li><b>收音机界面</b>（有方块）：永远是这台方块——「方块的 UI 绑的
+	 *       永远是方块的真实响度」（用户明确要求）；</li>
+	 *   <li><b>随身听界面</b>（无方块）：默认绑随身听自己；<b>配对且连得上</b>
+	 *       时改绑那台方块（音频此刻由它出声），走远断开后又回到随身听自己
+	 *       ——就是「类似手机上的设备音量」。</li>
+	 * </ul>
+	 *
+	 * <p>判「连得上」而不是「配过对」：配对但走远时耳机接管，
+	 * 滑块必须回到随身听自己的音量，否则拖了没反应。
 	 */
-	private void syncVolumeFromPairedWalkman() {
-		if (this.blockPos == null || this.draggingVolume || !this.isPairedWithMe()) {
+	protected boolean volumeTargetsBlock() {
+		return this.blockPos != null;
+	}
+
+	/** 滑块要写的方块坐标；随身听界面在配对连得上时返回那台机器。 */
+	protected net.minecraft.core.BlockPos volumeBlockPos() {
+		return this.blockPos != null ? this.blockPos : ClientRadioNetwork.walkmanPairedPosHere();
+	}
+
+	/**
+	 * 跟随方块的真实响度：滑块绑的是它，别人（另一台界面 / 随身听）改了也要跟上。
+	 *
+	 * <p>拖动中除外——那时界面是权威值，跟着服务端回写会把滑块拽回去。
+	 */
+	protected void syncVolumeFromTarget() {
+		if (this.draggingVolume || !this.volumeTargetsBlock()) {
+			return;
+		}
+		if (System.currentTimeMillis() < this.volumeGraceUntil) {
+			return;
+		}
+		net.minecraft.core.BlockPos pos = this.volumeBlockPos();
+		if (pos == null) {
 			return;
 		}
 		net.minecraft.client.Minecraft client = net.minecraft.client.Minecraft.getInstance();
-		if (client.level == null || !client.level.isLoaded(this.blockPos)
-				|| !(client.level.getBlockEntity(this.blockPos)
+		if (client.level == null || !client.level.isLoaded(pos)
+				|| !(client.level.getBlockEntity(pos)
 						instanceof radiosmile.block.entity.RadioBlockEntity be)) {
 			return;
 		}
-		float volume = be.getVolume();
+		float volume = be.getRealVolume();
 		if (Math.abs(volume - this.currentVolume) < 0.001F) {
 			return;
 		}
 		this.currentVolume = volume;
-		radiosmile.client.radio.ClientRadioPlayback.setBlockVolume(volume);
-		radiosmile.client.audio.ClientAudioPlayer.setVolume(this.blockPos, volume);
+		// 只改这一路的混音增益：全局 {@code blockVolume} 是"不知道归属时的兜底"，
+		// 随身听界面不该顺手把它改成某台方块的音量。
+		radiosmile.client.audio.PcmSink.INSTANCE.setVolumeFor(pos.asLong(), volume);
 	}
 
 	/**
@@ -541,7 +631,7 @@ public class RadioScreen extends Screen {
 		// 方块同步包随时可能到达（手动操作断开配对、随身听调音量/换台）
 		this.refreshPairButton();
 		this.refreshMagicLinkButton();
-		this.syncVolumeFromPairedWalkman();
+		this.syncVolumeFromTarget();
 		this.syncStationFromPairedBlock();
 	}
 
@@ -572,46 +662,48 @@ public class RadioScreen extends Screen {
 		ClientRadioNetwork.requestStations();
 	}
 
-	/** 确认：把选择发给服务端（含方块坐标，用于写入 NBT），并自动关闭界面。 */
 	/**
-	 * 「确定」时把实际增益拉回玩家的设备音量（{@code RealVolume}）。
+	 * 「确定」时把<b>实际增益</b>对齐到滑块显示的音量。
 	 *
-	 * <p>两个音量分开存之后会出现「真实音量 ≠ 实际音量」：随身听配对期间
-	 * 方块的实际增益被随身听接管，玩家自己拧出来的那个数留在 RealVolume 里没动。
-	 * 滑块的语义是「我设多少就该是多少」，所以按下确定时对齐一次。
+	 * <p>滑块显示的是设备音量（{@code RealVolume}），正常情况下它与
+	 * 实际增益 {@code volume} 相等。会分叉的全是<b>待机</b>：
+	 * Magiclink / 换台之后，机器被临时关到 0，而玩家设定的设备音量还留着。
+	 * 这时界面上看到的是「80%」而机器一声不响——按确定就把增益拉回 80%，
+	 * 也就是玩家理解的「我设多少就该多响」。
 	 *
-	 * <p>三条不做的情况：
-	 * <ul>
-	 *   <li><b>随身听还绑着</b>——滑块此刻转的是随身听的音量，机器只是替它出声，
-	 *       这时候「恢复」等于把刚拧的音量又改回去；</li>
-	 *   <li><b>任一侧是 0</b>——0 在新语义里是「待机」这个瞬态
-	 *       （Magiclink、收音机上换台都会落到 0），不是玩家设的音量；
-	 *       把它拉回 <i>设备音量</i> 等于让刚待机的机器自己又响起来；</li>
-	 *   <li>两者本来就相等——无事可做。</li>
-	 * </ul>
+	 * <p>不做的情况只有一种：<b>界面显示的就是 0</b>。那是玩家明确关掉的
+	 * （手动待机）或者从没设过，「恢复」无事可做。
+	 * <b>{@code LastVolume} 不参与这里</b>：它只负责「手动 0 音量的设备被程序
+	 * 唤醒」——玩家在界面上看到 0 就是 0。
+	 *
+	 * <p>随身听界面在配对时同样走这里：那时滑块绑的就是那台方块。
 	 */
 	private void restoreRealVolumeOnConfirm() {
-		if (this.blockPos == null) {
+		if (!this.volumeTargetsBlock()) {
 			return;
 		}
-		if (radiosmile.client.radio.ClientRadioNetwork.isWalkmanPaired()) {
+		net.minecraft.core.BlockPos pos = this.volumeBlockPos();
+		if (pos == null) {
 			return;
 		}
 		net.minecraft.client.Minecraft client = net.minecraft.client.Minecraft.getInstance();
-		if (client.level == null || !client.level.isLoaded(this.blockPos)
-				|| !(client.level.getBlockEntity(this.blockPos)
+		if (client.level == null || !client.level.isLoaded(pos)
+				|| !(client.level.getBlockEntity(pos)
 						instanceof radiosmile.block.entity.RadioBlockEntity be)) {
 			return;
 		}
-		float real = be.getRealVolume();
+		float target = this.currentVolume;
 		float actual = be.getVolume();
-		if (real <= 0.001F || actual <= 0.001F || Math.abs(real - actual) < 0.001F) {
+		// 界面显示 0：玩家明确关掉的，不恢复。
+		if (target <= 0.001F || Math.abs(target - actual) < 0.001F) {
 			return;
 		}
-		this.currentVolume = real;
-		radiosmile.client.radio.ClientRadioPlayback.setBlockVolume(real);
-		radiosmile.client.audio.ClientAudioPlayer.setVolume(this.blockPos, real);
-		ClientRadioNetwork.setVolume(this.blockPos, real);
+		// 目标就是界面显示的音量（= 设备音量 RealVolume）：玩家设了多少就该多响。
+		this.currentVolume = target;
+		this.volumeGraceUntil = System.currentTimeMillis() + 600L;
+		radiosmile.client.audio.ClientAudioPlayer.setVolume(pos, target);
+		// 唯一允许把待机机器唤醒的地方：按「确定」= 明确的「我要听」。
+		ClientRadioNetwork.setVolume(pos, target, true);
 	}
 
 	/**
@@ -683,10 +775,15 @@ public class RadioScreen extends Screen {
 		this.ensureSelectedVisible();
 	}
 
-	/** 用服务端返回的值刷新音量条并立即生效（随身听界面回填玩家 NBT 里的音量）。 */
+	/**
+	 * 用服务端返回的值刷新音量条（随身听界面回填玩家 NBT 里的真实响度）。
+	 *
+	 * <p><b>不写全局 {@code blockVolume}</b>：那是方块混音「不知道归属哪台机器」
+	 * 时的兜底值，属于世界里的收音机；随身听的音量只该作用于耳机那条流
+	 * （由 {@code HeadphoneAudio} 按自己的 key 设置）。
+	 */
 	protected void applyVolumeValue(float volume) {
 		this.currentVolume = Math.max(0.0F, Math.min(1.0F, volume));
-		radiosmile.client.radio.ClientRadioPlayback.setBlockVolume(this.currentVolume);
 	}
 
 	private void rebuild() {
@@ -964,20 +1061,25 @@ public class RadioScreen extends Screen {
 
 		// 0) 界面自己的权威值先更新（音量条读它，不再反查混音器缓存）
 		this.currentVolume = volume;
+		this.volumeDirty = true;
+		// 给「服务端回写 → 方块同步」留出时间，期间别用旧值反覆盖
+		this.volumeGraceUntil = System.currentTimeMillis() + 600L;
 
-		// 1) 本地立即生效（只作用于本方块，不影响其它收音机）
-		ClientRadioPlayback.setBlockVolume(volume);
-		if (this.blockPos != null) {
-			// <b>走唯一入口，不要只写 per-block 表</b>。
-			//
+		// 1) 本地立即生效（只作用于滑块绑定的那一路）
+		net.minecraft.core.BlockPos target = this.volumeBlockPos();
+		if (this.volumeTargetsBlock() && target != null) {
+			// 方块的真实响度：同时驱动混音增益，听感无延迟。
+			// <b>走唯一入口，不要只写 per-block 表</b>：
 			// 混音里的节目按 {@code volumeFor(blockPos)} 取音量，而效果音在
 			// 「不知道归属哪台机器」时会退到 {@code blockVolume}（最近一次设定的音量）。
 			// 早期这里只写 per-block 表，{@code blockVolume} 就一直停在 1.0，
 			// 于是静音之后节目没了、底噪照样按 60% 响（用户实测）。
-			//
-			// {@link ClientAudioPlayer#setVolume} 会同时写这两处，是唯一的正确入口。
-			radiosmile.client.audio.ClientAudioPlayer.setVolume(this.blockPos, volume);
+			ClientRadioPlayback.setBlockVolume(volume);
+			radiosmile.client.audio.ClientAudioPlayer.setVolume(target, volume);
 		}
+		// 随身听自己（未配对 / 断连）的音量不在这里处理：
+		// 它走 {@link #sendVolumeToServer} → {@code HeadphoneAudio.refresh()}，
+		// 由耳机那条流自己的 per-key 增益生效，不能污染方块混音的全局兜底值。
 
 		// 2) 同步到服务端（节流）
 		this.syncVolumeThrottled(volume);
@@ -992,17 +1094,21 @@ public class RadioScreen extends Screen {
 		}
 		this.lastVolumeSyncAt = now;
 		this.pendingVolumeSync = false;
-		this.sendVolumeToServer(volume);
+		// 拖动中：只设设备音量，绝不把待机中的机器唤醒。
+		this.sendVolumeToServer(volume, false);
 	}
 
 	/**
 	 * 音量的服务端出口。
 	 *
 	 * <p>普通收音机界面把音量写回方块 NBT；随身听界面（无方块）覆写为
-	 * 更新服务端的随身听音量（由服务端转写给配对的收音机）。
+	 * 按「滑块此刻绑谁」写方块或随身听（见 {@code WalkmanScreen}）。
+	 *
+	 * @param activate 是否允许唤醒待机中的方块（拖动 / 关界面兜底为 false，
+	 *                 按「确定」为 true）
 	 */
-	protected void sendVolumeToServer(float volume) {
-		ClientRadioNetwork.setVolume(this.blockPos, volume);
+	protected void sendVolumeToServer(float volume, boolean activate) {
+		ClientRadioNetwork.setVolume(this.volumeBlockPos(), volume, activate);
 	}
 
 	/** 把尚未发出的最终音量立刻同步出去。 */
@@ -1020,7 +1126,8 @@ public class RadioScreen extends Screen {
 		// 于是「把某台机器拧到 0（待机）之后再开关一次随身听界面」＝
 		// 把随身听自己的音量写成 0 —— 耳机那条流的增益随之变成 0，
 		// 走远、拆方块、Magiclink 全都听不到声（用户实测）。
-		this.sendVolumeToServer(this.currentVolume);
+		// 关界面兜底同样是「只设音量」，不能把待机机器唤醒。
+		this.sendVolumeToServer(this.currentVolume, false);
 	}
 
 	/**
@@ -1053,9 +1160,13 @@ public class RadioScreen extends Screen {
 	public void onClose() {
 		// 关闭界面时兜底再同步一次音量，避免有未发出的变更。
 		//
-		// <b>但 Magiclink 例外</b>：那一下的静音是服务端刚设的，
+		// <b>但只在真的拖过滑块时发</b>：滑块显示的是真实响度，而待机时实际增益是 0；
+		// 打开界面看一眼就关，若照旧回写一次，就等于把待机中的机器重新唤醒
+		// （用户会看到「我什么都没动，它自己响了」）。
+		//
+		// <b>Magiclink 例外</b>：那一下的静音是服务端刚设的，
 		// 这里再按界面里的旧值回写一次，会把「点一下静音」变成「点一下没反应」。
-		if (!this.suppressVolumeSyncOnClose) {
+		if (!this.suppressVolumeSyncOnClose && this.volumeDirty) {
 			this.pendingVolumeSync = true;
 			this.flushVolumeSync();
 		}

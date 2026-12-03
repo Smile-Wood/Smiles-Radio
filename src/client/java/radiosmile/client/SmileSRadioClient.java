@@ -1,6 +1,7 @@
 package radiosmile.client;
 
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.BlockEntityRendererRegistry;
 import net.fabricmc.loader.api.FabricLoader;
 
@@ -20,8 +21,12 @@ public class SmileSRadioClient implements ClientModInitializer {
 		// 服务端不会执行这里，也就不会为「没装库」刷日志。
 		if (!FabricLoader.getInstance().isModLoaded("smile_libbox")) {
 			SmileSRadio.LOGGER.warn("未检测到 Smile's Lib Box：配置界面不可用，"
-					+ "可在 config/radio-smile-client.json 里手动改；播放与联机不受影响");
+					+ "可在 config/radio-smile-client.json 里手动改；"
+					+ "通知自动退回 actionbar，播放与联机不受影响");
 		}
+
+		// 连接状态的差分在 tick 里做（渲染已交给库的通用通知栈）。
+		ClientTickEvents.END_CLIENT_TICK.register(client -> radiosmile.client.hud.WalkmanHud.tick(client));
 
 		RadioClientHooks.install();
 		ClientRadioNetwork.register();
