@@ -356,20 +356,23 @@ public final class WalkmanRegistry {
 
 	/**
 	 * 收音机界面上的「Magiclink」：把这台收音机<b>正在放的频道与音量</b>
-	 * 整份搬进随身听，然后让这台机器静音。
+	 * 复制进随身听；要不要顺手让机器静音，看这台机器归谁。
 	 *
 	 * <p>与 {@link #pair} 的区别：配对是「随身听借用这台机器的喇叭」，
-	 * 机器替随身听出声；Magiclink 是「把节目取下来带走」，
-	 * 搬运完成后两端各归各的——随身听自己播，机器回待机。
+	 * 机器替随身听出声；Magiclink 是「把节目复制一份带走」。
 	 *
-	 * <p>因此这里必须<b>解除配对</b>（如果本来配着）：耳机判定用的是
-	 * 「配对且连得上就把音频让给方块」（{@link #isLinkActive}），
-	 * 留着配对会让耳机继续哑着，搬过去的台就只有方块在响，等于白搬。
+	 * <h2>三种归属，三种收尾</h2>
+	 * <ul>
+	 *   <li><b>无人配对</b> → 复制频道，<b>机器静音待机</b>。
+	 *       这既是「默认点一下就是静音」，也避免同一档节目在机器和耳机各响一遍；</li>
+	 *   <li><b>配对的是我</b> → 复制频道，<b>机器静音待机并解绑</b>。
+	 *       解绑是必须的：耳机判定「配对且连得上就把音频让给方块」
+	 *       （{@link #isLinkActive}），留着配对会让耳机继续哑着，等于白搬；</li>
+	 *   <li><b>配对的是别人</b> → <b>只复制，不动那台机器</b>（不静音、不解绑）。
+	 *       那是别人的播放，任何人都不该因为自己按了一下按钮就把别人掐掉。</li>
+	 * </ul>
 	 *
-	 * <p>取值的时机在解绑<b>之前</b>：解绑会把方块频道清空。
-	 *
-	 * <p>被别人的随身听占着的机器拒绝搬运——那台机器此刻归别人控制，
-	 * 抢走会把人家的播放一起掐掉。
+	 * <p>取值的时机在解绑<b>之前</b>。
 	 *
 	 * @return 是否执行成功（失败时已经给玩家发了提示）
 	 */
@@ -385,18 +388,18 @@ public final class WalkmanRegistry {
 			message(player, "msg.radio-smile.walkman.far");
 			return false;
 		}
-		String owner = be.getWalkmanOwner();
-		String myId = player.getUUID().toString();
-		if (!owner.isBlank() && !owner.equals(myId)) {
-			message(player, "msg.radio-smile.walkman.busy");
-			return false;
-		}
 		String station = be.getStation();
 		if (station == null || station.isBlank()) {
 			// 机器空着，没有可搬的东西
 			message(player, "msg.radio-smile.walkman.magiclink_empty");
 			return false;
 		}
+		String owner = be.getWalkmanOwner();
+		String myId = player.getUUID().toString();
+		boolean ownedByMe = !owner.isBlank() && owner.equals(myId);
+		// 无人配对 → 复制完顺手静音；配对的是我 → 同样静音（机器该让位给耳机）；
+		// 配对的是别人 → 只复制。
+		boolean shouldSilence = owner.isBlank() || ownedByMe;
 		float volume = be.getVolume();
 
 		State state = stateOf(player);
@@ -427,18 +430,29 @@ public final class WalkmanRegistry {
 			state.volume = Math.max(0.0F, Math.min(1.0F, volume));
 		}
 
-		// 第四步：<b>只把音量关到 0</b>。
+		// 静音 = 只把音量关到 0。
 		//
 		// 音量 0 在新语义下就等于待机：服务端拆掉这台机器的全部订阅
 		// （{@link AudioStreamManager#muteBlock}），不再读流发包；
 		// 客户端扫描到 0 会主动退订，外显屏也直接熄掉
 		// （见 RadioBlockEntityRenderer）。频道与配对记录一概保留——
-		// 它既不需要「清台」来静音，也不该因为搬走一份节目就丢掉自己的频道。
-		be.setVolume(0.0F);
-		AudioStreamManager.muteBlock(pos);
-		SmileSRadio.LOGGER.info("玩家 {} 对收音机 @{} 执行 Magiclink：频道 {}（音量 {}）转移到随身听，机器音量归零待机",
-				player.getName().getString(), pos, station, state.volume);
-		message(player, "msg.radio-smile.walkman.magiclinked");
+		// 它既不需要「清台」来静音，也不该因为复制走一份节目就丢掉自己的频道。
+		if (shouldSilence) {
+			be.setVolume(0.0F);
+			AudioStreamManager.muteBlock(pos);
+		}
+		if (ownedByMe) {
+			// 机器归我的随身听：解绑，音频交回耳机。
+			// （上面的 state.pos 分支通常已经摘过，这里覆盖 state 与方块不一致的情况。）
+			be.setWalkmanOwner("");
+		}
+		SmileSRadio.LOGGER.info("玩家 {} 对收音机 @{} 执行 Magiclink：频道 {}（音量 {}）复制到随身听，{}",
+				player.getName().getString(), pos, station, state.volume,
+				shouldSilence ? (owner.isBlank() ? "机器无人配对，已静音待机" : "机器归本人，已静音待机并解绑")
+						: "机器归他人随身听，只复制不打扰");
+		message(player, shouldSilence
+				? "msg.radio-smile.walkman.magiclinked"
+				: "msg.radio-smile.walkman.magiclinked_copy");
 		// 回推：界面据此把配对按钮恢复、耳机那边拿到新频道立刻起播
 		queryState(player);
 		return true;

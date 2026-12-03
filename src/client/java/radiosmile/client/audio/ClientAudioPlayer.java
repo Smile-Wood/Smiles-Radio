@@ -532,7 +532,10 @@ public final class ClientAudioPlayer {
 			// 全局限量字段不参与计算（见 sourceGain）。只调 setBlockVolume 等于什么都没做。
 			PcmSink.INSTANCE.setVolumeFor(pos.asLong(), volume);
 		}
-		PcmSink.INSTANCE.setBlockVolume(volume);
+		// <b>不走 flush 版本</b>：某台机器被拖到 0 只该让那一路静音。
+		// 走 {@code setBlockVolume} 会在「变 0」时 flush 整个输出设备，
+		// 把同一混音器里的耳机 / 随身听一起掐断（实测就是「随身听卡一下」）。
+		PcmSink.INSTANCE.setBlockVolumeSoft(volume);
 	}
 
 	/**

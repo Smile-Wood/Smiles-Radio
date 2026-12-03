@@ -61,6 +61,15 @@ public class RadioScreen extends Screen {
 	private boolean pendingVolumeSync;
 
 	/**
+	 * 关闭界面时<b>不要</b>把界面里的音量回写服务端。
+	 *
+	 * <p>给 Magiclink 用：那一下服务端刚把方块音量归零（待机），
+	 * 而 {@link #onClose()} 的兜底同步会把界面里的旧值（比如 100%）再发回去，
+	 * 正好把刚做出来的静音覆盖掉——实测就是「点一下不静音」。
+	 */
+	private boolean suppressVolumeSyncOnClose;
+
+	/**
 	 * 本界面当前显示的音量（0~1）。
 	 *
 	 * <p><b>这是这份 UI 的权威值</b>，不由 {@code PcmSink.volumeFor()} 逐帧反查。
@@ -210,16 +219,13 @@ public class RadioScreen extends Screen {
 			this.addRenderableWidget(this.pairButton);
 			this.refreshPairButton();
 
-			// 「Magiclink」：紧贴搜索框<b>右侧</b>。
+			// 「Magiclink」：与左侧的「配对随身听」<b>镜像对称</b>。
 			//
-			// 放在这里而不是和「配对随身听」挤左边，是因为两者方向相反：
-			// 配对是「随身听借用这台机器的喇叭」，Magiclink 是「把节目取走、
-			// 机器让位」。一左一右，动作方向一目了然。
-			//
-			// 搜索框右边缘在 centerX + 110，留 4px 间隙；宽度自适应窄窗口
-			// （GUI 缩放很大时右侧空间会被挤没）。
-			int magicX = centerX + 114;
-			int magicWidth = Math.max(40, Math.min(76, this.width - 4 - magicX));
+			// 两者是同一对相反动作（配对 = 让机器替随身听出声；
+			// Magiclink = 把节目取走），所以放在同一行、同一水平距离的两侧，
+			// 中间隔着搜索框——一眼就能看出它们是一对。
+			int magicWidth = pairWidth;
+			int magicX = this.width - pairX - magicWidth;
 			this.magicLinkButton = Button.builder(
 					Component.translatable("gui.radio-smile.magiclink"),
 					b -> this.onMagicLink())
@@ -380,14 +386,14 @@ public class RadioScreen extends Screen {
 	/**
 	 * 这台机器现在能不能把节目交出去。
 	 *
-	 * <p>两条都满足才可点：
-	 * <ul>
-	 *   <li>机器上有频道——空机器没有可搬的东西；</li>
-	 *   <li>没被<b>别人的</b>随身听占着——那台机器此刻归别人控制，
-	 *       搬走会把人家的播放一起掐掉（服务端也会拒绝）。</li>
-	 * </ul>
+	 * <p><b>只要机器上有频道就可点</b>——Magiclink 是「把这个台的内容取走」，
+	 * 任何人都能做，不该因为这台机器配着谁的随身听就被锁住（用户明确要求）。
 	 *
-	 * <p>按钮灰着本身就在说明「现在没东西可拿」，比点下去再弹一句失败提示好。
+	 * <p>「配对的人点了才静音」这条差异由服务端决定，不在按钮上体现：
+	 * 机器归我 → 搬走内容并静音；无人配对 → 同样静音（默认点一下就是静音）；
+	 * 归别人的随身听 → 照样能取内容，但不去动别人的机器。
+	 *
+	 * <p>空机器没有可搬的东西，这时灰着比点下去再弹一句失败提示好。
 	 */
 	private boolean canMagicLink() {
 		if (this.blockPos == null) {
@@ -401,15 +407,10 @@ public class RadioScreen extends Screen {
 				instanceof radiosmile.block.entity.RadioBlockEntity be)) {
 			return false;
 		}
-		if (be.getStation().isBlank()) {
-			return false;
-		}
-		String owner = be.getWalkmanOwner();
-		return owner.isBlank()
-				|| (client.player != null && owner.equals(client.player.getUUID().toString()));
+		return !be.getStation().isBlank();
 	}
 
-	/** 按「机器上有没有台 / 归不归我」刷新 Magiclink 的可用状态。幂等。 */
+	/** 按「机器上有没有台」刷新 Magiclink 的可用状态。幂等。 */
 	private void refreshMagicLinkButton() {
 		if (this.magicLinkButton == null) {
 			return;
@@ -429,6 +430,10 @@ public class RadioScreen extends Screen {
 		if (this.blockPos == null) {
 			return;
 		}
+		// <b>关界面前把音量回写关掉</b>：服务端紧接着会把方块音量归零，
+		// 而 onClose 的兜底同步会把界面里的旧值（100%）发回去，正好抹掉这次静音。
+		this.suppressVolumeSyncOnClose = true;
+		this.pendingVolumeSync = false;
 		ClientRadioNetwork.magicLink(this.blockPos);
 		this.onClose();
 	}
@@ -994,9 +999,14 @@ public class RadioScreen extends Screen {
 
 	@Override
 	public void onClose() {
-		// 关闭界面时兜底再同步一次音量，避免有未发出的变更
-		this.pendingVolumeSync = true;
-		this.flushVolumeSync();
+		// 关闭界面时兜底再同步一次音量，避免有未发出的变更。
+		//
+		// <b>但 Magiclink 例外</b>：那一下的静音是服务端刚设的，
+		// 这里再按界面里的旧值回写一次，会把「点一下静音」变成「点一下没反应」。
+		if (!this.suppressVolumeSyncOnClose) {
+			this.pendingVolumeSync = true;
+			this.flushVolumeSync();
+		}
 		super.onClose();
 	}
 

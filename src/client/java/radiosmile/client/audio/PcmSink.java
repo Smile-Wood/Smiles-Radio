@@ -294,6 +294,22 @@ public final class PcmSink {
 		}
 	}
 
+	/**
+	 * 只更新「最近一次设定的音量」，<b>不做静音 flush</b>。
+	 *
+	 * <p>给<b>某台机器</b>的音量用（{@code ClientAudioPlayer#setVolume(pos, v)}）：
+	 * 把一台方块拖到 0，只该让那一路静音，不该 {@link #flush()} 整个输出设备——
+	 * 同一个混音器里还混着耳机 / 随身听的声音，一 flush 它们也会断一下，
+	 * 听感正是「音量归零会让随身听的内容卡一下」。
+	 *
+	 * <p>真正的「整机静音」（{@code stop()}、{@code silenceForFailure()}）
+	 * 仍走 {@link #setBlockVolume(float)}，那里 flush 是对的：没有音源了，
+	 * 该把设备里的残留丢掉。
+	 */
+	public void setBlockVolumeSoft(float volume) {
+		this.blockVolume = Math.max(0.0F, Math.min(1.0F, volume));
+	}
+
 	public void setVolumeFor(long blockPos, float volume) {
 		this.blockVolumes.put(blockPos, Math.max(0.0F, Math.min(1.0F, volume)));
 	}
