@@ -403,21 +403,40 @@ public final class WalkmanRegistry {
 		if (state.pos != null) {
 			// 先把旧的绑定解掉（可能正是这台，也可能是别的机器）：
 			// 音频要跟着人走，配对留着会让耳机继续哑着。
-			releaseBlock(player, state, state.pos, true);
+			// <b>不空选</b>：频道留在机器上——那台机器接下来是「待机」不是「清台」，
+			// 玩家回来把旋钮拧起来就能接着听同一档节目。
+			BlockPos previous = state.pos;
+			RadioBlockEntity previousBe = blockEntityAt(player, state, previous);
+			releaseBlock(player, state, previous, false);
+			// 旧机器（通常是另一台）也要停下来，否则就是「耳边和机器各响一遍」。
+			// 停的方式与新语义一致：只关音量，频道留着待机。
+			if (previousBe != null && previousBe.getVolume() > 0.0F) {
+				previousBe.setVolume(0.0F);
+				AudioStreamManager.muteBlock(previous);
+			}
 		}
 		state.pos = null;
 		state.connected = true;
 		state.dimension = "";
 		state.station = station;
-		state.volume = Math.max(0.0F, Math.min(1.0F, volume));
-
-		// 收音机静音：与待机同一条路径（先拆订阅，再清 NBT）。
-		// 上面若已因解绑清过，这里是幂等的空操作。
-		AudioStreamManager.rebuildBlock(pos, "");
-		if (!be.getStation().isBlank()) {
-			be.setStation("");
+		// <b>机器音量 0 时不动随身听的音量。</b>
+		// 音量 0 表示那台机器正待机，它没有「多大的声音」可搬；
+		// 若照搬，对着一台已待机的机器再点一次 Magiclink 就会把
+		// 正在播的随身听拧成静音。
+		if (volume > 0.0F) {
+			state.volume = Math.max(0.0F, Math.min(1.0F, volume));
 		}
-		SmileSRadio.LOGGER.info("玩家 {} 对收音机 @{} 执行 Magiclink：频道 {}（音量 {}）转移到随身听，机器静音",
+
+		// 第四步：<b>只把音量关到 0</b>。
+		//
+		// 音量 0 在新语义下就等于待机：服务端拆掉这台机器的全部订阅
+		// （{@link AudioStreamManager#muteBlock}），不再读流发包；
+		// 客户端扫描到 0 会主动退订，外显屏也直接熄掉
+		// （见 RadioBlockEntityRenderer）。频道与配对记录一概保留——
+		// 它既不需要「清台」来静音，也不该因为搬走一份节目就丢掉自己的频道。
+		be.setVolume(0.0F);
+		AudioStreamManager.muteBlock(pos);
+		SmileSRadio.LOGGER.info("玩家 {} 对收音机 @{} 执行 Magiclink：频道 {}（音量 {}）转移到随身听，机器音量归零待机",
 				player.getName().getString(), pos, station, state.volume);
 		message(player, "msg.radio-smile.walkman.magiclinked");
 		// 回推：界面据此把配对按钮恢复、耳机那边拿到新频道立刻起播
@@ -750,6 +769,10 @@ public final class WalkmanRegistry {
 		RadioBlockEntity be = blockEntityAt(player, state, state.pos);
 		if (be != null && isOwner(be, player)) {
 			be.setVolume(volume);
+			// 随身听把旋钮拧到底 = 那台机器待机：拆订阅、熄屏（见 AudioStreamManager#muteBlock）
+			if (be.getVolume() <= 0.0F) {
+				AudioStreamManager.muteBlock(state.pos);
+			}
 		}
 	}
 

@@ -219,6 +219,14 @@ public class RadioBlockEntityRenderer implements BlockEntityRenderer<RadioBlockE
 	@Override
 	public void render(RadioBlockEntity be, float partialTick, PoseStack pose,
 			MultiBufferSource buffers, int packedLight, int packedOverlay) {
+		// <b>音量 0 = 待机：整块外显屏熄灭。</b>
+		//
+		// 待机时连故障灯都不画——它不是「坏了」，只是旋钮被拧到了底。
+		// 画面保持贴图自带的空白绿屏，与「没选台」时的观感一致。
+		// 放在最前面（连坐标系都不推），一帧的其余工作全部省掉。
+		if (be.getVolume() <= 0.0F) {
+			return;
+		}
 		int fault = be.getClientFaultStatus();
 		BlockState state = be.getBlockState();
 		Direction facing = state.hasProperty(RadioBlock.FACING)

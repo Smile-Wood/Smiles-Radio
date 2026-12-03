@@ -275,6 +275,21 @@ public final class AutoSubscriber implements ClientModInitializer {
 					if (playerPos.distSqr(pos) > (double) SCAN_RADIUS * SCAN_RADIUS) {
 						continue;
 					}
+					// <b>音量 0 = 待机：不订阅。</b>
+					//
+					// 机器还留着频道，但没人听得见——继续收流只是白占带宽与解码器。
+					// 这里<b>故意不放进 found</b>：
+					//   - 下面的故障判定不会为它点亮红灯（静音不是故障）；
+					//   - 末尾的「消失即退订」会把它已有的订阅拆掉一次，
+					//     之后 {@code subscribed} 里也不再记它，不会反复发退订包。
+					// 音量被拧回来时它会重新出现在 found 里，走正常的「新订阅」路径。
+					//
+					// 混音器仍然要拿到 0：那是「这台机器现在是静音的」这条事实，
+					// 与「要不要收流」是两回事。
+					if (be.getVolume() <= 0.0F) {
+						this.applyBlockVolume(client, pos);
+						continue;
+					}
 					found.put(pos.immutable(), station);
 				}
 			}

@@ -144,6 +144,11 @@ public final class RadioServerNetwork {
 		}
 		if (level.getBlockEntity(pos) instanceof radiosmile.block.entity.RadioBlockEntity be) {
 			be.setVolume(volume);
+			// 音量归零 = 待机：立刻停推送（客户端那边 scan 到 0 会主动退订）。
+			// 音量回升时不用在这里重建——客户端下一轮扫描（≤0.5 秒）会重新订阅。
+			if (be.getVolume() <= 0.0F) {
+				AudioStreamManager.muteBlock(pos);
+			}
 		}
 	}
 

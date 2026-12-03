@@ -171,6 +171,18 @@ public final class AudioStreamManager {
 	 */
 	public static AudioSubscription subscribe(ServerPlayer player, BlockPos pos, String stationId,
 			int bandwidthKbps, int clientMaxChunk, boolean useHttpAudio) {
+		// <b>音量归零 = 待机：不建订阅、不推流。</b>
+		//
+		// 正常不会走到这里——客户端自动订阅在扫描时看到音量 0 就不发请求
+		// （见 AutoSubscriber）。这条是防御：老客户端、以及「音量刚归零、
+		// 订阅包还在路上」的竞态，都不能让一台静音机器重新占住解码器。
+		//
+		// <b>静默返回，不发状态包</b>：静音不是故障。
+		if (isBlockSilent(player, pos)) {
+			SmileSRadio.LOGGER.debug("方块 {} 音量归零（待机），忽略订阅请求", pos);
+			return null;
+		}
+
 		// <b>幂等</b>：同频道、同方块的重复订阅直接复用现有订阅。
 		//
 		// 早期无条件先 unsubscribe 再重建，配合客户端的「数据超时自动重订阅」，
@@ -557,6 +569,69 @@ public final class AudioStreamManager {
 	}
 
 	/**
+	 * 方块的音量是否已经被拧到 0——也就是进入<b>待机</b>。
+	 *
+	 * <p>音量 0 的机器不该占着解码器：既没人听得见，又白读流、白发包。
+	 * 待机是<b>纯本地状态</b>（频道还留着，旋钮一拧就接着放），
+	 * 所以这里只用来决定「要不要推流」，<b>不产生任何故障</b>。
+	 *
+	 * @return 读不到方块实体（区块没加载等）时返回 false——宁可继续放，
+	 *         也不要把「读不到」当成「静音」误停推送
+	 */
+	private static boolean isBlockSilent(ServerPlayer player, BlockPos pos) {
+		if (pos == null || player == null || RadioNetworking.isHeadphonesPos(pos)) {
+			// 耳机订阅没有方块，没有音量这回事（它跟着随身听自己的音量走）
+			return false;
+		}
+		var level = player.level();
+		if (!level.isLoaded(pos)) {
+			return false;
+		}
+		return level.getBlockEntity(pos) instanceof radiosmile.block.entity.RadioBlockEntity be
+				&& be.getVolume() <= 0.0F;
+	}
+
+	/**
+	 * 方块音量归零：<b>立刻拆掉它的全部订阅</b>，服务端不再读流、不再发包。
+	 *
+	 * <p>待机的服务端一半（客户端一半在 {@code AutoSubscriber} 的扫描里）。
+	 * 频道、配对记录一律不动：音量 0 只是这个旋钮的位置，不是「关掉了电台」。
+	 *
+	 * <p><b>不发任何状态包</b>：静音不是故障。发 {@code STOPPED} 会让客户端
+	 * 按「停止原因」响一下底噪并点亮红灯，可玩家只是把旋钮拧到了底。
+	 *
+	 * <p>主线程调用（音量写入都在 {@code server.execute} 内）。
+	 */
+	public static void muteBlock(BlockPos pos) {
+		if (pos == null || RadioNetworking.isHeadphonesPos(pos)) {
+			return;
+		}
+		int removed = 0;
+		for (AudioSubscription sub : new ArrayList<>(SUBSCRIPTIONS.values())) {
+			if (!sub.pos().equals(pos)) {
+				continue;
+			}
+			SUBSCRIPTIONS.remove(key(sub.player(), sub.pos()));
+			sub.deactivate();
+			sub.closeSource();
+			removed++;
+		}
+		List<StreamingSub> streaming = new ArrayList<>();
+		for (StreamingSub sub : STREAMING_SUBS.values()) {
+			if (sub.pos().equals(pos)) {
+				streaming.add(sub);
+			}
+		}
+		for (StreamingSub sub : streaming) {
+			STREAMING_SUBS.remove(key(sub.player(), sub.pos()));
+			removed++;
+		}
+		if (removed > 0) {
+			SmileSRadio.LOGGER.info("方块 {} 音量归零（待机），已停止推送 {} 条订阅", pos, removed);
+		}
+	}
+
+	/**
 	 * 取消某玩家在某方块的订阅。
 	 *
 	 * <p><b>不用 key 直接 remove</b>：key 是坐标哈希，历史版本算法变化或极端碰撞时
@@ -872,6 +947,16 @@ public final class AudioStreamManager {
 						sub.stationId(), sub.pos());
 				sendStatus(player, sub.pos(), AudioStatus.STOPPED);
 				it.remove();
+				continue;
+			}
+			// 音量归零 = 待机：网络电台没有音频包可停，停的是「还该不该听」这条登记。
+			// 静默移除（不发状态包）：客户端自己也已按音量 0 退订，两边同时收手。
+			if (level.getBlockEntity(sub.pos())
+					instanceof radiosmile.block.entity.RadioBlockEntity be
+					&& be.getVolume() <= 0.0F) {
+				SmileSRadio.LOGGER.info("[待机] 方块音量归零，停止订阅：{} @{}",
+						sub.stationId(), sub.pos());
+				it.remove();
 			}
 		}
 	}
@@ -962,6 +1047,17 @@ public final class AudioStreamManager {
 			// 说明玩家正在换台，同样以新订阅为准。
 			// 只有「别人改了频道」才应打断，而那由客户端再次打开界面时自然处理。
 			if (be != null) {
+				// <b>音量归零 = 待机：不再推送。</b>
+				//
+				// 即时的那一刀在 {@link #muteBlock}（音量写入时调用），
+				// 这里是兜底：方块 NBT 被命令/存档直接改掉、或那条调用漏了，
+				// 推流线程也会在一个推送周期内自己停下。
+				// 同样<b>不发状态包</b>：静音不是故障，玩家不该听到底噪、看到红灯。
+				if (be.getVolume() <= 0.0F) {
+					SmileSRadio.LOGGER.info("[待机] 方块音量归零，停止推送 @{}", sub.pos());
+					sub.deactivate();
+					return;
+				}
 				String beStation = be.getStation();
 				if (!sub.station().id().equals(beStation)) {
 					be.setStation(sub.station().id());
