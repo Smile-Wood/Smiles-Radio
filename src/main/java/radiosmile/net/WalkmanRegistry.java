@@ -133,15 +133,6 @@ public final class WalkmanRegistry {
 		State state = new State();
 		state.station = root.getString(TAG_STATION);
 		state.volume = root.contains(TAG_VOLUME) ? root.getFloat(TAG_VOLUME) : 1.0F;
-		// <b>旧存档里可能存着 0</b>：早前「把配对的收音机拧到待机」会顺手把随身听
-		// 的音量也写成 0，而那个值是耳机那条流的增益——读回来就是「耳机永远没声，
-		// 怎么配对/走远/拆方块都不响」。待机是方块的瞬时状态，不该跟着存档走，
-		// 所以这里把 0 复原成满音量（真要静音请用随身听界面的旋钮）。
-		if (state.volume <= 0.001F) {
-			SmileSRadio.debug("玩家 {} 的随身听音量存档为 0（旧版待机连带写入），已复原为 1.0",
-					player.getName().getString());
-			state.volume = 1.0F;
-		}
 		if (root.contains(TAG_POS)) {
 			int[] xyz = root.getIntArray(TAG_POS);
 			if (xyz.length == 3) {
@@ -151,6 +142,19 @@ public final class WalkmanRegistry {
 				// 必须由上线后的重连把它切回去，不能默认「已连接」跳过同步。
 				state.connected = false;
 			}
+		}
+		// <b>旧存档里「已配对却音量为 0」是脏数据</b>：早前「把配对的收音机拧到待机」
+		// 会顺手把随身听的音量也写成 0，而那个值是耳机那条流的增益——读回来就是
+		// 「耳机永远没声，怎么配对/走远/拆方块都不响」。待机是方块的瞬时状态，
+		// 不该跟着存档走，所以复原成满音量。
+		//
+		// <b>未配对时的 0 要留着</b>：那是「在收音机上换台」时的自动静音
+		// （见 {@link #onManualStation}），是玩家上一次操作的正常结果。
+		// 无差别复原会让换台之后的耳机在重启时又响起来。
+		if (state.volume <= 0.001F && state.pos != null) {
+			SmileSRadio.debug("玩家 {} 的随身听音量存档为 0 且仍在配对（旧版待机连带写入），已复原为 1.0",
+					player.getName().getString());
+			state.volume = 1.0F;
 		}
 		STATES.put(player.getUUID(), state);
 	}
@@ -263,6 +267,15 @@ public final class WalkmanRegistry {
 	public static void setSelection(ServerPlayer player, String stationId) {
 		State state = stateOf(player);
 		String selection = stationId == null ? "" : stationId;
+		// <b>选台 = 我要听</b>：静音（0）只该是「换台时自动闭嘴」的临时状态，
+		// 选完台还留着 0 会变成「选了但没声音」，玩家又得去找旋钮。
+		// 有配对时声音归方块，这里不动；只有耳机接管（未配对）时才补回音量。
+		// 放在「同台直接返回」之前：点回正在记着的那个台，同样是「我要听」。
+		boolean unmute = !selection.isBlank() && state.volume <= 0.001F && state.pos == null;
+		if (unmute) {
+			state.volume = 1.0F;
+			queryState(player);
+		}
 		if (selection.equals(state.station)) {
 			return;
 		}
@@ -337,6 +350,19 @@ public final class WalkmanRegistry {
 				SmileSRadio.debug("配对时随身听没有选台，接手收音机 @{} 正在放的频道 {}",
 						pos, inherited);
 			}
+		}
+		// <b>随身听处于静音（音量 0）时，配对用机器自己的音量起步。</b>
+		// 0 有两个来源：玩家自己拧到底，以及「在收音机上换台」时的自动静音
+		// （见 {@link #onManualStation}）。照搬 0 会把刚配上的机器直接设成待机
+		// （音量 0 = 待机，见 AudioStreamManager#muteBlock），表现是「配对成功了
+		// 却一声不响」，玩家只能再去拧旋钮。这里取机器当前的音量；机器也在待机
+		// 的话给满音量，至少让"配对 = 开始听"成立。
+		if (state.volume <= 0.001F) {
+			float fromBlock = player.level().getBlockEntity(pos) instanceof RadioBlockEntity be
+					? be.getVolume() : 0.0F;
+			state.volume = fromBlock > 0.001F ? fromBlock : 1.0F;
+			SmileSRadio.debug("配对时随身听处于静音，音量起步取 {}（玩家 {}）",
+					state.volume, player.getName().getString());
 		}
 		// 配对即同步一次随身听的全部数据：频道 + 音量（两者与方块 NBT 同构）
 		applyStation(player, state);
@@ -520,7 +546,14 @@ public final class WalkmanRegistry {
 		state.pos = null;
 		state.connected = true;
 		state.dimension = "";
-		SmileSRadio.LOGGER.info("玩家 {} 在收音机 @{} 上换台，随身听配对已断开",
+		// <b>解绑同时把随身听音量归零。</b>
+		// 换台之后这台机器归玩家手动接管，声音由它出；而随身听里还记着
+		// 上一档频道，解绑会让耳机判定「连不上」而立刻接管那一档——
+		// 于是耳边响旧台、方块放新台，两个声音叠在一起（用户实测：
+		// 「收音机换台，随身听也该跟着闭嘴」）。
+		// 归零而不是清空频道：随身听自己的内容留着，玩家想听就把音量拧起来。
+		state.volume = 0.0F;
+		SmileSRadio.LOGGER.info("玩家 {} 在收音机 @{} 上换台，随身听配对已断开且音量归零",
 				player.getName().getString(), pos);
 		message(player, "msg.radio-smile.walkman.unpaired_manual");
 		// 回推：界面把按钮恢复成「配对随身听」、去掉标题后缀

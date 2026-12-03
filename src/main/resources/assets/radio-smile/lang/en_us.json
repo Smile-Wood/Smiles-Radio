@@ -24,7 +24,7 @@
 	"msg.radio-smile.walkman.disconnected": "Too far from the radio, or in another dimension — Walkman disconnected (reconnects automatically when you return)",
 	"msg.radio-smile.walkman.reconnected": "Walkman reconnected",
 	"msg.radio-smile.walkman.lost": "Walkman unpaired (the radio is gone)",
-	"msg.radio-smile.walkman.unpaired_manual": "Station changed on the radio — Walkman unpaired",
+	"msg.radio-smile.walkman.unpaired_manual": "Station changed on the radio — Walkman unpaired and muted",
 	"msg.radio-smile.walkman.unpaired_by_player": "Walkman disconnected from the radio",
 	"msg.radio-smile.walkman.taken": "Radio was taken over by another Walkman",
 	"msg.radio-smile.walkman.busy": "This radio is in use by another Walkman",

@@ -63,9 +63,6 @@ public final class HeadphoneAudio {
 	/** 当前是否戴着降噪款（声音引擎的 mixin 会读它，必须 volatile）。 */
 	private static volatile boolean noiseCancelling;
 
-	/** 上一次是否已经报过「耳机音量 0」，用来把日志压成每次静音一条。 */
-	private static boolean mutedLogged;
-
 	/**
 	 * 上一次记录过的「耳机通道状态」。
 	 *
@@ -148,13 +145,17 @@ public final class HeadphoneAudio {
 		}
 		long key = RadioNetworking.HEADPHONES_POS.asLong();
 		// 音量跟随随身听：它在耳机里就是"这条流的音量"
-		PcmSink.INSTANCE.setVolumeFor(key, ClientRadioNetwork.walkmanVolume());
-		// <b>音量为 0 要把话说清楚</b>：这条流会正常订阅、正常解码，
-		// 只是因为增益是 0 而听起来「完全没声」——现场极容易被误判成
-		// 「耳机坏了 / 订阅没建起来」。真正的静音应当是玩家在随身听界面
-		// 自己拧到底，若这里看到一个意料之外的 0，先怀疑音量被别的路径写脏了
-		// （历史 bug：把配对的收音机拧到待机，会连带把随身听音量写成 0）。
-		debugIfMuted(ClientRadioNetwork.walkmanVolume());
+		float volume = ClientRadioNetwork.walkmanVolume();
+		// <b>音量为 0 就不订阅</b>：留一条增益为 0 的流会照常拉数据、解码、
+		// 占着服务端一路编码（网络台尤其浪费），而听感与「没连上」完全一样，
+		// 现场极容易被误判成「耳机坏了 / 订阅没建起来」。
+		// 音量回升时下一轮 refresh 会把它当新订阅重新发（stop 已清 subscribedStation）。
+		if (volume <= 0.001F) {
+			trace("随身听音量为 0，耳机静默（在随身听界面把音量拧起来即恢复）");
+			stop();
+			return;
+		}
+		PcmSink.INSTANCE.setVolumeFor(key, volume);
 		boolean sameStation = station.equals(subscribedStation);
 		if (sameStation && ClientAudioPlayer.isStreaming(RadioNetworking.HEADPHONES_POS)) {
 			failures = 0;
@@ -199,30 +200,6 @@ public final class HeadphoneAudio {
 		ClientAudioPlayer.stop(RadioNetworking.HEADPHONES_POS);
 		ClientAudioPlayer.stopStreamFeed(RadioNetworking.HEADPHONES_POS);
 		PcmSink.INSTANCE.clearVolumeFor(RadioNetworking.HEADPHONES_POS.asLong());
-		mutedLogged = false;
-	}
-
-	/**
-	 * 耳机音量是 0 时记一条（每次进入静音状态只打一次）。
-	 *
-	 * <p>这条只在「真的戴上了耳机、真的有频道、真的该出声」时才会走到，
-	 * 而音量 0 的表现与「订阅没建起来」完全一样：都没声。没有这条，
-	 * 排查只能靠猜——历史上它确实被误判成过链路问题。
-	 *
-	 * <p>属诊断信息，走 {@link radiosmile.SmileSRadio#debug}：正常玩家看不到，
-	 * 调试器下（或 {@code -Dradiosmile.debug=true}）才升到控制台。
-	 */
-	private static void debugIfMuted(float volume) {
-		boolean muted = volume <= 0.001F;
-		if (muted == mutedLogged) {
-			return;
-		}
-		mutedLogged = muted;
-		if (muted) {
-			radiosmile.SmileSRadio.debug(
-					"耳机音量被设为 0：订阅与解码都正常，只是增益为 0（听不到声）。"
-							+ "要恢复请在随身听界面把音量拧起来");
-		}
 	}
 
 	/** 耳机通道的状态变化记一行（相同状态不重复打）。属诊断，默认是 DEBUG。 */
