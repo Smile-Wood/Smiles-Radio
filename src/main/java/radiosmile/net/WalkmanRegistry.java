@@ -138,7 +138,7 @@ public final class WalkmanRegistry {
 		// 怎么配对/走远/拆方块都不响」。待机是方块的瞬时状态，不该跟着存档走，
 		// 所以这里把 0 复原成满音量（真要静音请用随身听界面的旋钮）。
 		if (state.volume <= 0.001F) {
-			SmileSRadio.LOGGER.info("玩家 {} 的随身听音量存档为 0（旧版待机连带写入），已复原为 1.0",
+			SmileSRadio.debug("玩家 {} 的随身听音量存档为 0（旧版待机连带写入），已复原为 1.0",
 					player.getName().getString());
 			state.volume = 1.0F;
 		}
@@ -334,7 +334,7 @@ public final class WalkmanRegistry {
 			String inherited = be.getStation();
 			if (findStation(inherited) != null) {
 				state.station = inherited;
-				SmileSRadio.LOGGER.info("配对时随身听没有选台，接手收音机 @{} 正在放的频道 {}",
+				SmileSRadio.debug("配对时随身听没有选台，接手收音机 @{} 正在放的频道 {}",
 						pos, inherited);
 			}
 		}
@@ -759,7 +759,9 @@ public final class WalkmanRegistry {
 			return;
 		}
 		state.connected = false;
-		SmileSRadio.LOGGER.info("玩家 {} 离配对收音机 @{} 过远（或不在同一维度），随身听连接断开（配对保留）",
+		// 玩家侧已有聊天提示，日志只是诊断：玩家在 15 格边界来回走会反复触发，
+		// 写成 DEBUG 才不至于把控制台刷满。
+		SmileSRadio.debug("玩家 {} 离配对收音机 @{} 过远（或不在同一维度），随身听连接断开（配对保留）",
 				player.getName().getString(), pos);
 		// <b>耳机接手之前先确认它手里有内容</b>：随身听若从没在界面上选过台
 		// （只配对过，没有主动选），这里空选之后耳机就没有任何频道可放，
@@ -771,7 +773,7 @@ public final class WalkmanRegistry {
 					&& be.getStation() != null && !be.getStation().isBlank()
 					&& findStation(be.getStation()) != null) {
 				state.station = be.getStation();
-				SmileSRadio.LOGGER.info("断开时随身听没有选台，接手收音机 @{} 正在放的频道 {}",
+				SmileSRadio.debug("断开时随身听没有选台，接手收音机 @{} 正在放的频道 {}",
 						pos, state.station);
 			}
 		}
@@ -790,7 +792,7 @@ public final class WalkmanRegistry {
 			return;
 		}
 		state.connected = true;
-		SmileSRadio.LOGGER.info("玩家 {} 回到配对收音机 @{} 的连接范围，随身听自动重连",
+		SmileSRadio.debug("玩家 {} 回到配对收音机 @{} 的连接范围，随身听自动重连",
 				player.getName().getString(), pos);
 		applyStation(player, state);
 		applyVolume(player, state, state.volume);

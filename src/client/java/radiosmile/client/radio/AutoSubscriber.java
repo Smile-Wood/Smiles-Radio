@@ -241,11 +241,11 @@ public final class AutoSubscriber implements ClientModInitializer {
 		}
 		this.lastScanSummary = summary;
 		if (found.isEmpty()) {
-			SmileSRadio.LOGGER.info("[自动订阅] 扫描：{} 格内没有已加载的收音机（电台列表已加载={}）",
+			SmileSRadio.debug("[自动订阅] 扫描：{} 格内没有已加载的收音机（电台列表已加载={}）",
 					SCAN_RADIUS, ClientRadioData.isLoaded());
 			return;
 		}
-		SmileSRadio.LOGGER.info("[自动订阅] 扫描：{} 台 {}（电台列表已加载={}）",
+		SmileSRadio.debug("[自动订阅] 扫描：{} 台 {}（电台列表已加载={}）",
 				found.size(), sb, ClientRadioData.isLoaded());
 	}
 
