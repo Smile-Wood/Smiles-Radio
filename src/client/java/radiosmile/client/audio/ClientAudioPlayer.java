@@ -1112,6 +1112,21 @@ public final class ClientAudioPlayer {
 	}
 
 	/**
+	 * 当前所有客户端直连拉流任务的坐标（含耳机虚拟坐标）。
+	 *
+	 * <p>供 {@code AutoSubscriber} 的故障看门狗扫描：它的 stale 扫描只遍历
+	 * 收音机方块实体，耳机的拉流挂在虚拟坐标（y=-1000 的虚构位置）上，
+	 * 永远进不了那个扫描——没有这份清单，耳机断流就没人报故障、没人响底噪。
+	 */
+	public static java.util.List<BlockPos> feedPositions() {
+		java.util.List<BlockPos> out = new java.util.ArrayList<>();
+		for (long key : FEEDS.keySet()) {
+			out.add(BlockPos.of(key));
+		}
+		return out;
+	}
+
+	/**
 	 * 一个方块的网络电台拉流线程。
 	 *
 	 * <p>循环体只做三件事：读上游字节（{@link StreamAudioSource#read} 内部已含

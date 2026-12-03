@@ -461,6 +461,34 @@ public final class AutoSubscriber implements ClientModInitializer {
 				}
 			}
 		}
+		// <b>耳机（客户端直连）拉流的故障看门狗</b>。
+		//
+		// 上面的 stale 扫描只遍历收音机方块实体，而耳机的拉流挂在虚拟坐标
+		// （y=-1000 的虚构位置）上——永远进不了 found。于是「只戴耳机听网络台」
+		// 断流时：没有任何人 markFaultReported()，混音器的 faultSignalAllowed
+		// （playbackWanted && (streamFlowing || faultReported)）在 streamFlowing
+		// 因欠载掉下去之后变 false——底噪死寂，「与电台的信号丢失」也不会弹。
+		// 用户实测（断网 + 周边没有收音机方块）正是这个表现。
+		//
+		// 这里对耳机坐标复用与方块 stale 分支同一套动作，只差两处语义：
+		//   - 底噪归属登记为 null：耳机没有空间位置，全局响（与起播路径一致，
+		//     见 ClientAudioPlayer#handleUpstreamChunk 对耳机传 null 的说明）；
+		//   - 消息直接走 WalkmanHud.showSignalLost()（自带 8 秒冷却）：
+		//     markFault 的显示状态收窄依赖方块实体（虚拟坐标查不到区块，
+		//     displayStatusFor 会把它收窄成 OK），不适用于耳机。
+		// 方块的直连流不用这里管：它们在上面那个 stale 扫描里按方块坐标覆盖。
+		for (BlockPos feedPos : radiosmile.client.audio.ClientAudioPlayer.feedPositions()) {
+			if (!radiosmile.net.RadioNetworking.isHeadphonesPos(feedPos)
+					|| !radiosmile.client.audio.ClientAudioPlayer.isStalled(feedPos)
+					|| !radiosmile.client.audio.ClientAudioPlayer.wantsStream(feedPos)) {
+				continue;
+			}
+			radiosmile.client.audio.PcmSink.INSTANCE.markFaultReported();
+			radiosmile.client.audio.PcmSink.INSTANCE.setPlaybackWanted(true);
+			radiosmile.client.audio.PcmSink.INSTANCE.setNetworkNoiseSource(null);
+			radiosmile.client.audio.ClientAudioPlayer.noteFaultNoise(feedPos);
+			radiosmile.client.hud.WalkmanHud.showSignalLost();
+		}
 		// 消失或频道被清空的：退订
 		for (Map.Entry<BlockPos, String> entry : this.subscribed.entrySet()) {
 			if (!found.containsKey(entry.getKey())) {
