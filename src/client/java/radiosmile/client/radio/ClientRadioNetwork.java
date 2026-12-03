@@ -589,6 +589,30 @@ public final class ClientRadioNetwork {
 				&& paired.equals(pos);
 	}
 
+	/**
+	 * 配对的那台收音机，且<b>就在当前维度</b>；没配对 / 不在本维度返回 {@code null}。
+	 *
+	 * <p>为什么必须校验维度：方块坐标只在维度内唯一，跨维度时 (0,64,0) 到处都是。
+	 * 随身听界面的「确认」会用它<b>立刻订阅</b>（见 {@code WalkmanScreen}）——
+	 * 不校验就会把别的维度里同坐标的某台收音机当成自己的那台去订阅。
+	 */
+	public static net.minecraft.core.BlockPos walkmanPairedPosHere() {
+		net.minecraft.core.BlockPos paired = walkmanPairedPos;
+		if (paired == null || paired.equals(net.minecraft.core.BlockPos.ZERO)) {
+			return null;
+		}
+		var client = net.minecraft.client.Minecraft.getInstance();
+		if (client.level == null) {
+			return null;
+		}
+		String dimension = walkmanPairedDimension;
+		if (dimension != null && !dimension.isBlank()
+				&& !dimension.equals(client.level.dimension().location().toString())) {
+			return null;
+		}
+		return paired;
+	}
+
 	/** 随身听音量（客户端缓存，供界面回显玩家 NBT 里的值）。 */
 	private static volatile float walkmanVolume = 1.0F;
 
