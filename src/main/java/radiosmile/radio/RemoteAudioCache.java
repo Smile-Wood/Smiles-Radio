@@ -593,6 +593,35 @@ public final class RemoteAudioCache {
 	private static final java.util.Set<String> PERMANENT_FAILED =
 			java.util.concurrent.ConcurrentHashMap.newKeySet();
 
+	/**
+	 * 该 URL 是否已被判定为<b>「永久失败、确认无法获取」</b>。
+	 *
+	 * <p>4xx、直播流、超体积上限、磁盘放不下这类重试无意义的原因（见
+	 * {@link #isPermanentGiveUp}）。播放列表解析用它决定「这条到底还占不占位」：
+	 * 只有它和 DRM 标记才算「确定资源无法获取」，其余未缓存条目一律以占位形式
+	 * 留在列表内（保证曲池曲目数与 txt 逻辑列表一致，不随下载进度波动）。
+	 */
+	public static boolean isPermanentFailed(String url) {
+		return url != null && PERMANENT_FAILED.contains(url);
+	}
+
+	/**
+	 * 该 URL 的缓存<b>目标路径</b>（{@code <id>.tmp}），无论下载是否已经开始。
+	 *
+	 * <p><b>临时名即正式名</b>（全程零改名），所以这个路径在「排队未下载 → 下载中 →
+	 * 已下完」三个阶段恒定不变——挂起条目用它占位进入播放列表，下好之后
+	 * 同一个路径自然成为普通曲目，列表结构不需要任何调整。
+	 *
+	 * @return 目标路径；缓存目录不可用（世界还没加载等）时返回 {@code null}
+	 */
+	public static Path expectedFileFor(String url) {
+		Path dir = remoteDir();
+		if (dir == null || url == null || url.isBlank()) {
+			return null;
+		}
+		return dir.resolve(cacheIdFor(url) + ".tmp");
+	}
+
 	/** 后台队列取一首：带上播放顺序，让路后能按原位重排。 */
 	private static Path fetchForQueue(String url, int order) {
 		return fetch(url, true, order);

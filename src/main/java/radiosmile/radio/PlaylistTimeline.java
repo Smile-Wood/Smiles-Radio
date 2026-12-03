@@ -200,6 +200,7 @@ public final class PlaylistTimeline {
 		List<Track> tracks = new ArrayList<>(files.size());
 		java.util.Set<Path> seen = new java.util.HashSet<>();
 		int dropped = 0;
+		int pendingSlots = 0;
 		for (Path file : files) {
 			Path actual = streamFileOf(file);
 			// <b>时间轴只接受 MP3</b>：不可播的曲目必须在这里剔除，而不是留给运行时跳过。
@@ -212,6 +213,22 @@ public final class PlaylistTimeline {
 			//      与时间轴算出的"第几首"彻底脱节。
 			// 剔除后时间轴里每一首都是真实可播、且时长可信的，定位才有意义。
 			if (!isMp3(actual)) {
+				// <b>挂起/转码中的远程条目占位</b>：txt 网络曲目在「排队未下载」
+				// 「下载中未转码」两个阶段都没有可播的 MP3，但它们必须留在曲池里——
+				// 否则曲池大小随下载进度波动（实测一次会话内 48→44→46→66 首），
+				// 整轮时长边界全部移动，同一时刻定位到的「第几首」就不同，
+				// 这正是「取消订阅再重新订阅就切歌」的根因。
+				// 「确定无法获取」的条目（DRM、永久失败）在 TxtPlaylist 就不会进来。
+				if (isPendingRemoteSlot(actual)) {
+					// 占位时长：优先用响应头申报的整首时长（边下边播时下载任务已算出），
+					// 还没有（从未开始下载）就给最小正数——挂起槽几乎不占时间轴，
+					// 定位基本不会落在它上面；下好之后播放层自然会转到它。
+					long declared = RemoteAudioCache.declaredDurationMillis(actual);
+					tracks.add(new Track(actual, Math.max(1L, declared),
+							Math.max(0L, RemoteAudioCache.declaredSize(actual))));
+					pendingSlots++;
+					continue;
+				}
 				SmileSRadio.LOGGER.warn(
 						"播放列表曲目缺少 MP3 转码产物，已从时间轴剔除（否则会导致时序错乱）：{}",
 						file.getFileName());
@@ -233,6 +250,11 @@ public final class PlaylistTimeline {
 		if (dropped > 0) {
 			SmileSRadio.LOGGER.debug("播放列表去重：{} 个源文件指向同一份音频，已合并", dropped);
 		}
+		if (pendingSlots > 0) {
+			SmileSRadio.LOGGER.info(
+					"播放列表有 {} 首仍在下载/转码，以占位进入曲池（曲目数与配置列表保持一致，下好后自动回到轮里）",
+					pendingSlots);
+		}
 		PlaylistTimeline timeline = new PlaylistTimeline(tracks, random, seed, avoidHead);
 		// 首次构建把整个实例固化下来：之后的订阅全部复用它，
 		// 无论曲池怎么变，落进的都是同一份顺序。
@@ -250,6 +272,31 @@ public final class PlaylistTimeline {
 	 */
 	private static boolean isMp3(Path file) {
 		return file != null && "mp3".equals(AudioTranscoder.extensionOf(file));
+	}
+
+	/**
+	 * 这是不是一个「挂起占位」的远程缓存槽：路径还没产出可播的 MP3，但条目本身
+	 * 仍属于频道配置的逻辑列表（排队未下载、或下载中还没转码）。
+	 *
+	 * <p>判定：文件不存在（从未下载、或被缓存清扫删掉待重缓存），
+	 * 或者是远程缓存目录里的 {@code .tmp}（临时名即正式名，转码未完成时魔数不成形）。
+	 * 这类条目按占位进曲池而不是剔除——见 {@link #of} 的占位分支说明。
+	 */
+	private static boolean isPendingRemoteSlot(Path file) {
+		if (file == null) {
+			return false;
+		}
+		if (!Files.isRegularFile(file)) {
+			return true;
+		}
+		Path dir = RemoteAudioCache.remoteDir();
+		if (dir == null) {
+			return false;
+		}
+		Path parent = file.toAbsolutePath().normalize().getParent();
+		return parent != null
+				&& parent.equals(dir.toAbsolutePath().normalize())
+				&& file.getFileName().toString().endsWith(".tmp");
 	}
 
 	/** 规范化为用于判重的绝对路径。 */

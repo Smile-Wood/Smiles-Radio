@@ -440,15 +440,56 @@ public final class AudioStreamManager {
 					// 首曲从「当前该播到的位置」开始（保证多人对齐），后续换曲从 0 开始
 					AudioSource trackSource = openTrack(
 							timeline.fileAt(round, index), offsetInTrack, index, preferredKbps);
+					int startRound = round;
+					int startIndex = index;
 					if (trackSource == null) {
-						// 该曲目没有 MP3 转码产物：直接拒绝整条订阅，
-						// 不要再落到下面的单文件分支重试（只会把同一个错误再打一遍日志）。
-						return null;
+						// <b>定位落在挂起槽上：按播放层的同一规则确定性前移</b>。
+						//
+						// 挂起条目现在以占位形式留在曲池里（曲目数与配置列表一致），
+						// 申报过时长的占位槽是可能被定位命中的。此刻文件还打不开
+						// （排队中/转码中），不能整条订阅拒绝——那等于「刚好轮到
+						// 没下好的歌时谁都进不来」。与 {@code PlaylistAudioSource.advance()}
+						// 的跳过规则完全一致：排队未启动的直接跳过，打不开的跳过，
+						// 找到第一首可播的从 0 开始。探测是纯确定性的，
+						// 所有订阅者算出同一个落点，多人同步不被破坏。
+						//
+						// 占位时长未知（从未下载）时该槽只有 1ms，几乎不会走到这里。
+						int size = timeline.size();
+						int probeRound = round;
+						int probe = index;
+						for (int i = 0; i < size; i++) {
+							probe++;
+							if (probe >= size) {
+								probe = 0;
+								probeRound++;
+							}
+							Path probeFile = timeline.fileAt(probeRound, probe);
+							if (radiosmile.radio.RemoteAudioCache.isQueuedUnstarted(probeFile)) {
+								continue;
+							}
+							try {
+								trackSource = openTrack(probeFile, 0L, probe, preferredKbps);
+							} catch (IOException e) {
+								SmileSRadio.LOGGER.debug(
+										"播放列表探测曲目打开失败，继续前移：{}", probeFile, e);
+								continue;
+							}
+							if (trackSource != null) {
+								startRound = probeRound;
+								startIndex = probe;
+								break;
+							}
+						}
+						if (trackSource == null) {
+							// 整轮全是挂起/不可播：确实无音频可发
+							return null;
+						}
 					}
 					SmileSRadio.LOGGER.info("播放列表定位：TrackID {}，第 {}/{} 首，歌内 {} ms",
-							timeline.trackId(round), index + 1, timeline.size(), offsetInTrack);
+							timeline.trackId(startRound), startIndex + 1, timeline.size(),
+							startRound == round ? offsetInTrack : 0L);
 					return new radiosmile.radio.PlaylistAudioSource(
-							timeline, round, index, trackSource, preferredKbps);
+							timeline, startRound, startIndex, trackSource, preferredKbps);
 				}
 			}
 

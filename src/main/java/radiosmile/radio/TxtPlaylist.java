@@ -282,20 +282,43 @@ public final class TxtPlaylist {
 			} else if (RemoteAudioCache.isDrmBlocked(line)) {
 				// DRM（Widevine/CENC）加密的远程音频：能下载，但载荷是密文，
 				// 没有版权方密钥就解不出来，排进下载队列也永远转不出可播的 MP3。
-				// 这里必须单独说清楚，否则会落到下面的「挂起并转入后台下载」——
+				// 这是「确定资源无法获取」，是条目<b>不</b>进列表的两种情况之一，
+				// 必须单独说清楚，否则会落到下面的「占位并转入后台下载」——
 				// 服主看到日志以为在下载，实际上永远等不到，只会反复困惑。
 				SmileSRadio.LOGGER.warn(
 						"txt 播放列表里的网络音频受 DRM 保护，已跳过：{}"
 								+ "（需要版权方密钥才能解密，请换成未加密的直链或本地文件；来自 {}）",
 						line, txt.getFileName());
+			} else if (RemoteAudioCache.isPermanentFailed(line)) {
+				// 另一种「确定无法获取」：4xx/直播流/超体积上限这类重试无意义的原因
+				// （下载线程已判定为永久失败）。同样不占位，否则列表里会永远躺着一首
+				// 播不出来也没人知道为什么的曲子。
+				SmileSRadio.LOGGER.info(
+						"txt 播放列表里的网络音频已被判定为无法获取（永久失败），跳过：{}（来自 {}）",
+						line, txt.getFileName());
 			} else {
-				// <b>挂起</b>：不加入 entries（因此播放时会被跳过），
-				// 只把它排进后台下载队列。下载完成后下次解析自然命中缓存。
+				// <b>挂起但占位</b>：曲目仍按预期缓存路径进入列表，同时排进后台下载队列。
+				//
+				// 早期挂起条目<b>不进</b> entries——下载完成的才并入、缓存过期的被清掉，
+				// 曲池大小因此随下载进度波动（实测一次会话内 48→44→46→66 首）。
+				// 曲池一变，整轮时长边界全部移动，同一时刻定位到的「第几首」就不同：
+				// 这正是「取消订阅再重新订阅就切歌」的根因。
+				// 现在只有「确定无法获取」才不进列表，其余全部占位：
+				// 曲池 = txt 的完整逻辑列表，第一次构建就能锁定曲目数。
+				//
+				// 播放到挂起槽时由播放层跳过（{@code RemoteAudioCache#isQueuedUnstarted}
+				// 排队中 / 文件打不开），下载开始后 pending 撤掉（QUEUED 摘除、
+				// 文件成形）、下完自动回到轮里，都不需要改列表结构——
+				// 缓存文件「临时名即正式名」，占位路径与最终路径是同一个。
+				Path expected = RemoteAudioCache.expectedFileFor(line);
+				if (expected != null) {
+					entries.add(expected);
+				}
 				// 重复请求是幂等的（同一 URL 不会重复排队）。
 				// 带上 order：队列按播放顺序取任务，先把「下一个要播的」下好，
 				// 而不是按解析时的调用先后（那个顺序取决于这次从哪一行开始解析）。
 				RemoteAudioCache.requestDownload(line, order);
-				SmileSRadio.LOGGER.info("网络音频尚未缓存，挂起并转入后台下载：{}", line);
+				SmileSRadio.LOGGER.info("网络音频尚未缓存，挂起并转入后台下载（列表内占位）：{}", line);
 			}
 		}
 
