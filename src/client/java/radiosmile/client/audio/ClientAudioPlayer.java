@@ -1230,7 +1230,12 @@ public final class ClientAudioPlayer {
 			// 「我静音后还是会在弱网的时候有噪音」。
 			//
 			// 语义上这里也很直白：这条流从这个方块播出，它的故障提示就属于这个方块。
-			PcmSink.INSTANCE.setNetworkNoiseSource(pos);
+			//
+			// <b>耳机传 null</b>：它没有世界坐标，拿虚拟坐标当锚点会算出 0 距离增益，
+			// 底噪与节目一起哑。混音器现在自己也拒收耳机坐标（PcmSink#isHeadphonesKey），
+			// 这里显式写成 null 是为了让读代码的人一眼看到意图，而不是依赖兜底。
+			boolean headphones = radiosmile.net.RadioNetworking.isHeadphonesPos(pos);
+			PcmSink.INSTANCE.setNetworkNoiseSource(headphones ? null : pos);
 			PcmSink.INSTANCE.setSourcePosition(key, pos);
 			PcmSink.INSTANCE.start();
 		}

@@ -350,13 +350,40 @@ public final class PcmSink {
 	}
 
 	/**
+	 * 这个音源键是不是耳机（虚拟坐标 {@code (0,-1000,0)}）。
+	 *
+	 * <p><b>耳机不是世界里的一个位置</b>，它在听者耳朵上。若照常登记坐标，
+	 * 混音器会老老实实按世界位置算距离：虚拟坐标在地底一千格开外 →
+	 * 距离增益 0 → 订阅、解码、音量、推流增益全都正常，
+	 * 但写进声卡的每个采样都是 0。
+	 *
+	 * <p>历史上这条规则只写在 {@code ClientAudioPlayer} 的两条起播分支里，
+	 * 第三条（网络直播流的首块）漏写，症状就是「耳机听网络电台没声音，
+	 * 听本地台没事」。所以现在改成<b>混音器自己拒绝登记</b>：
+	 * 判断只此一处，新加调用点不会再漏。
+	 */
+	private static boolean isHeadphonesKey(long key) {
+		return key == radiosmile.net.RadioNetworking.HEADPHONES_POS.asLong();
+	}
+
+	/**
 	 * 注册音源所在的世界坐标，用于按距离做音量衰减。
 	 *
 	 * <p>原版用 OpenAL 通道做空间化（{@code Channel.setSelfPosition} + 距离衰减），
 	 * 但我们走的是独立的 {@code SourceDataLine}，拿不到 OpenAL 通道，
 	 * 所以在混音阶段用软件复现同样的效果：距离越远、音量越小，超出范围静音。
+	 *
+	 * <p>耳机（见 {@link #isHeadphonesKey}）登记不进来：它没有世界坐标，
+	 * 混音时查不到空间参数，按居中、满增益处理——那正是「贴在耳边」的效果。
+	 * 顺手删掉可能存在的旧登记，让混音回落到这个默认值。
 	 */
 	public void setSourcePosition(long blockPos, net.minecraft.core.BlockPos pos) {
+		if (isHeadphonesKey(blockPos)) {
+			this.blockPositions.remove(blockPos);
+			this.spatialCache.remove(blockPos);
+			this.spatialTargets.remove(blockPos);
+			return;
+		}
 		if (pos != null) {
 			this.blockPositions.put(blockPos, pos.immutable());
 			// 新音源立即算一次，避免等下一个 tick 才生效
@@ -906,10 +933,15 @@ public final class PcmSink {
 	 * <p>传 {@code null} 表示"没有具体方块"，此时底噪会退化为"听者正前方 + 只跟随原版音量"
 	 * （见 {@code overlayEffects}）。宁可位置不准，也不能因为定位不到而让<b>故障提示</b>彻底消失。
 	 *
+	 * <p>耳机同理不算数（见 {@link #isHeadphonesKey}）：它没有世界坐标，
+	 * 按坐标算只会得到 0 距离增益——底噪跟着节目一起哑掉，故障里最该响的那层反而没了。
+	 *
 	 * @param blockPos 处于故障中的收音机；{@code null} 表示不指定
 	 */
 	public void setNetworkNoiseSource(BlockPos blockPos) {
-		this.networkNoiseBlock = blockPos == null ? -1L : blockPos.asLong();
+		boolean headphones = blockPos != null
+				&& radiosmile.net.RadioNetworking.isHeadphonesPos(blockPos);
+		this.networkNoiseBlock = (blockPos == null || headphones) ? -1L : blockPos.asLong();
 	}
 
 	/**
@@ -919,13 +951,19 @@ public final class PcmSink {
 	 * 玩家把某台收音机音量调到 0，换台时就不该轰的一声。
 	 * 不传坐标时退化为「只跟随原版音量」。
 	 *
+	 * <p>耳机不算数（见 {@link #isHeadphonesKey}）：它没有世界坐标，
+	 * 用虚拟坐标定位只会得到 0 距离增益。规则放在这里而不是各个调用点，
+	 * 是因为调用点已经有三处，漏一处就听着像「耳机坏了一半」。
+	 *
 	 * @param blockPos 触发换台的那个方块；{@code null} 表示不限
 	 */
 	public void playTuningNoise(BlockPos blockPos) {
 		// 记住归属方块：决定效果音按哪台收音机的音量/距离/声像播放。
 		// 即使它的真实音源随后被移除（换台会 flush / removeSource）也要保留——
 		// 空窗恰恰是调台噪最该生效的时候。
-		this.tuningNoiseBlock = blockPos == null ? -1L : blockPos.asLong();
+		boolean headphones = blockPos != null
+				&& radiosmile.net.RadioNetworking.isHeadphonesPos(blockPos);
+		this.tuningNoiseBlock = (blockPos == null || headphones) ? -1L : blockPos.asLong();
 		this.playTuningNoise();
 	}
 
