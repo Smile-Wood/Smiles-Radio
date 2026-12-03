@@ -25,10 +25,27 @@ import net.minecraft.world.item.crafting.Ingredient;
  * </ol>
  * 所以降噪款的底图必须是<b>纯灰度</b>：颜色只提供色相与饱和度，明暗全由灰度决定
  * ——这正是皮革装备的做法（原版 {@code leather_layer_1.png} 也是纯灰度）。
- * 金属扣件、头梁软垫这类不该跟着变色的部分放 overlay 层。
+ * 全部内容都画在底图这一张里，<b>不用</b> overlay 层。
+ *
+ * <p>但那个 overlay <b>文件必须留着，而且必须是全透明的</b>。原版对
+ * {@code DyeableArmorItem} 是无条件画两次的（第二次带 {@code "overlay"} 后缀），
+ * 中间没有任何「贴图存在吗」的判断，走的是
+ * {@code RenderType.armorCutoutNoCull(拼出来的 ResourceLocation)}。
+ * 文件不存在时 {@code TextureManager} 会回落到 missingno——玩家头上就叠一层紫黑格。
+ * 它现在是 64×32 全透明（0 个不透明像素），不占视觉、不影响任何东西。
  *
  * <p>普通款不可染色，走的是 {@code ArmorItem} 分支（白色乘算 = 原样显示），
  * 所以它的贴图直接画成最终颜色即可。
+ *
+ * <h2>64×32 贴图的<b>左半边才有用</b></h2>
+ * 头盔的 UV 全部落在 {@code x = 0..31, y = 0..15}（{@code HumanoidModel} 的
+ * head 部件以 {@code (0,0)} 为原点）：头顶 {@code 8,0}、头底 {@code 16,0}、
+ * 右脸 {@code 0,8}、脸 {@code 8,8}、左脸 {@code 16,8}、后脑 {@code 24,8}，
+ * 各 8×8。<b>右半边 x=32..63 是空的</b>，画在那里不会被任何面取到，
+ * 游戏里就是"戴上去什么都没有"。
+ *
+ * <p>这个坑不好察觉：图和文件都在、尺寸也对、不报任何错，只是不显示。
+ * 所以画完务必确认所有不透明像素都落在 x &lt; 32。
  *
  * <h2>{@code getName()} 不能带命名空间——这是 1.20.1 的坑</h2>
  * {@code HumanoidArmorLayer#getArmorLocation} 的拼法是：
@@ -67,7 +84,10 @@ public final class ModArmorMaterials {
 	/** 头戴式耳机：不可染色，贴图 {@code radio_smile_headphones_layer_1.png}。 */
 	public static final ArmorMaterial HEADPHONES = material("radio_smile_headphones");
 
-	/** 头戴式降噪耳机：可染色，贴图 {@code radio_smile_headphones_nc_layer_1.png} + {@code _overlay.png}。 */
+	/**
+	 * 头戴式降噪耳机：可染色，贴图全在 {@code radio_smile_headphones_nc_layer_1.png}；
+	 * 同名 {@code _overlay.png} 只是原版染色分支要求的透明占位，别删也别往上画东西。
+	 */
 	public static final ArmorMaterial HEADPHONES_NC = material("radio_smile_headphones_nc");
 
 	private static ArmorMaterial material(String name) {
