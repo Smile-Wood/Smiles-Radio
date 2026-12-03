@@ -487,17 +487,12 @@ public final class ClientRadioNetwork {
 		if (client.level == null) {
 			return;
 		}
-		// <b>网络电台没信号：弹一条红色「与电台的信号丢失」。</b>
-		//
-		// 判据与屏幕 NOSIGNAL 完全同一份：走到这里的 status 已经是
-		// {@link #displayStatusFor} 收窄后的「显示状态」——非 OK 就意味着
-		// 方块屏幕此刻会亮 NOSIGNAL（TIMEOUT 断流 / UNKNOWN_STATION 频道失效）。
-		// 「能显示就弹消息」：屏幕亮与消息弹，永远同进退。
-		// 耳机通道（虚拟坐标）不报——那不是"信号源"，只是没戴上/没配对。
-		if (status != radiosmile.net.AudioStatus.OK
-				&& !radiosmile.net.RadioNetworking.isHeadphonesPos(pos)) {
-			radiosmile.client.hud.WalkmanHud.showSignalLost();
-		}
+		// <b>收音机方块断流不弹 HUD 消息</b>（用户明确）：方块有自己的故障表现
+		// ——屏幕 NOSIGNAL + 底噪，玩家面对方块时看得见；HUD 红字
+		// 「与电台的信号丢失」只给<b>随身听</b>弹（耳机断流时没有方块屏幕可看，
+		// 由 AutoSubscriber 的耳机看门狗直接调 WalkmanHud.showSignalLost）。
+		// 走到这里的 status 已是 {@link #displayStatusFor} 收窄后的「显示状态」，
+		// 只负责点亮方块屏幕，不再附带任何消息。
 		// 区块可能尚未加载：那时没有可显示的方块，忽略即可
 		if (!client.level.isLoaded(pos)) {
 			return;

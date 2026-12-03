@@ -471,8 +471,11 @@ public final class AutoSubscriber implements ClientModInitializer {
 		// 用户实测（断网 + 周边没有收音机方块）正是这个表现。
 		//
 		// 这里对耳机坐标复用与方块 stale 分支同一套动作，只差两处语义：
-		//   - 底噪归属登记为 null：耳机没有空间位置，全局响（与起播路径一致，
-		//     见 ClientAudioPlayer#handleUpstreamChunk 对耳机传 null 的说明）；
+		//   - 底噪归属：<b>只在当前没有方块归属时才登记 null</b>（耳机全局响）。
+		//     归属是单一字段，若这里每 0.5 秒无条件覆盖成 null、又被方块 stale
+		//     分支覆盖回方块，底噪的增益/声像就在两种模式之间来回跳——
+		//     用户实测的「噪音不连续」。有方块在故障中就让耳机借用它的归属，
+		//     声音稳定；归属语义见 PcmSink#hasNoiseBlockAnchor。
 		//   - 消息直接走 WalkmanHud.showSignalLost()（自带 8 秒冷却）：
 		//     markFault 的显示状态收窄依赖方块实体（虚拟坐标查不到区块，
 		//     displayStatusFor 会把它收窄成 OK），不适用于耳机。
@@ -485,7 +488,9 @@ public final class AutoSubscriber implements ClientModInitializer {
 			}
 			radiosmile.client.audio.PcmSink.INSTANCE.markFaultReported();
 			radiosmile.client.audio.PcmSink.INSTANCE.setPlaybackWanted(true);
-			radiosmile.client.audio.PcmSink.INSTANCE.setNetworkNoiseSource(null);
+			if (!radiosmile.client.audio.PcmSink.INSTANCE.hasNoiseBlockAnchor()) {
+				radiosmile.client.audio.PcmSink.INSTANCE.setNetworkNoiseSource(null);
+			}
 			radiosmile.client.audio.ClientAudioPlayer.noteFaultNoise(feedPos);
 			radiosmile.client.hud.WalkmanHud.showSignalLost();
 		}
