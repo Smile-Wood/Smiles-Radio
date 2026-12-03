@@ -95,11 +95,12 @@ public final class PlaylistTimeline {
 	}
 
 	/**
-	 * @param storedOffset 复用的起点轮次；{@code null} = 现抽一个（要求首曲避开 {@code avoidHead}）。
-	 *                     只有重载后的首次构建才传 null——见 {@link #ROUND_OFFSETS}。
+	 * 现抽起点轮次（要求首曲避开 {@code avoidHead}）。
+	 *
+	 * <p>只有「重载清掉固化实例之后的首次构建」才会走到这里——
+	 * 之后的订阅全部复用 {@link #PINNED} 里那个实例，不再进入构造器。
 	 */
-	private PlaylistTimeline(List<Track> pool, boolean random, long seed, Path avoidHead,
-			Integer storedOffset) {
+	private PlaylistTimeline(List<Track> pool, boolean random, long seed, Path avoidHead) {
 		this.pool = List.copyOf(pool);
 		this.random = random;
 		this.seed = seed;
@@ -111,17 +112,11 @@ public final class PlaylistTimeline {
 		//   <li>重载后<b>不同</b>——否则「重载后第一首还是那首」。</li>
 		//
 		// <p>早期它由每个实例各自现抽——但这意味着<b>每次重建订阅都可能换歌</b>：
-		// 时间轴缓存键带每个文件的 size/mtime（远端曲目边下边写、缓存触碰都会变），
-		// 缓存一 miss 就走新实例、重新抽起点轮次，直接落进另一轮——表现正是
-		// 「空选后再选同一个电台就切歌」（每次重新订阅 TrackID 都不同，实测日志）。
-		// 现在抽出来的值固化在 {@link #ROUND_OFFSETS}（按频道），
-		// 只有重载清缓存时才重抽（那里正是「重置进度、换第一首」的语义所在）。
-		int drawn = 0;
-		if (random) {
-			drawn = storedOffset != null
-					? Math.floorMod(storedOffset, ROUND_OFFSET_MODULUS)
-					: pickFreshRoundOffset(avoidHead);
-		}
+		// 曲池随「远端曲目下载完成 / 缓存过期」波动，每次重建都是新实例、
+		// 重新抽起点轮次，直接落进另一轮。现在整个实例按频道固化在
+		// {@link #PINNED} 里，只有重载清缓存时才重建重抽
+		// （那里正是「重置进度、换第一首」的语义所在）。
+		int drawn = random ? pickFreshRoundOffset(avoidHead) : 0;
 		this.roundOffset = drawn;
 		long total = 0L;
 		for (Track track : this.pool) {
@@ -167,11 +162,14 @@ public final class PlaylistTimeline {
 	/**
 	 * 由曲池构建按轮时间轴。
 	 *
-	 * <p>{@code stationId} 参与缓存键：<b>每个频道各有一份时间轴</b>。
+	 * <p><b>每个频道各有一份时间轴</b>（按 {@code stationId} 固化，见 {@link #PINNED}）。
 	 * 早期不区分频道，同一份目录被两个频道引用时会共用同一个实例
 	 * （同一个起点轮次、同一份顺序），而且「单独刷新某个频道」也无法只清它自己。
 	 *
-	 * @param stationId 频道 id（缓存键的一部分，仅用于隔离，不参与顺序计算）
+	 * <p>固化生效期间 {@code files}/{@code seed}/{@code random} 的变化都被忽略，
+	 * 要等显式刷新（重载/单频道刷新）才重建。
+	 *
+	 * @param stationId 频道 id（固化键，仅用于隔离，不参与顺序计算）
 	 * @param files     曲池源文件（顺序只在无随机时作为基准）
 	 * @param random    是否随机（{@code mode=random} 为 true）
 	 * @param seed      随机种子；相同种子下所有客户端算出相同顺序
@@ -183,13 +181,18 @@ public final class PlaylistTimeline {
 		if (files == null || files.isEmpty()) {
 			return null;
 		}
-		String key = cacheKey(stationId, files, random, seed);
-		PlaylistTimeline cached = CACHE.get(key);
-		if (cached != null) {
-			return cached;
+		// <b>先查固化实例</b>：一个频道在两次显式刷新之间只允许存在一份时间轴。
+		// 只要它还在，无论曲池怎么波动（远端曲目下载完成并入、缓存过期被清、
+		// 源文件被替换），返回的都是同一个实例——定位结果只取决于统一的计时基准，
+		// 取消订阅再重新订阅、换 GUI、中途加入，落进的都是同一首的同一位置。
+		String offsetKey = stationId == null ? "" : stationId;
+		PlaylistTimeline pinned = PINNED.get(offsetKey);
+		if (pinned != null) {
+			return pinned;
 		}
 		// 构建要逐首整文件扫时长（AudioDuration 逐帧解析），50 首约 0.75~1.5 秒。
-		// 订阅发生在服务端主线程，因此按「源文件列表 + 各文件大小/修改时间」缓存。
+		// 订阅发生在服务端主线程，好在只有重载后的首次构建才走到这里，
+		// 之后的订阅全部命中固化实例，不再重复扫描。
 		//
 		// 关键：同一份音频可能同时存在 .ogg 源与 baked .mp3，
 		// 若直接按源文件去重，播放列表里会出现「同一首歌的两个副本」——随机时就可能连着播。
@@ -230,15 +233,12 @@ public final class PlaylistTimeline {
 		if (dropped > 0) {
 			SmileSRadio.LOGGER.debug("播放列表去重：{} 个源文件指向同一份音频，已合并", dropped);
 		}
-		String offsetKey = stationId == null ? "" : stationId;
-		PlaylistTimeline timeline = new PlaylistTimeline(tracks, random, seed, avoidHead,
-				ROUND_OFFSETS.get(offsetKey));
-		// 首次构建（重载后的第一次）把抽到的起点轮次固化下来：
-		// 之后的重建订阅全部复用它，无论时间轴缓存命中与否，落进的都是同一轮。
-		ROUND_OFFSETS.putIfAbsent(offsetKey, timeline.roundOffset());
-		CACHE.put(key, timeline);
-		SmileSRadio.LOGGER.debug("播放列表：{} 首，每段播放 {} ms，随机={} 冷却={} 首",
-				tracks.size(), timeline.roundTotalMillis, random, timeline.cooldownSize());
+		PlaylistTimeline timeline = new PlaylistTimeline(tracks, random, seed, avoidHead);
+		// 首次构建把整个实例固化下来：之后的订阅全部复用它，
+		// 无论曲池怎么变，落进的都是同一份顺序。
+		PINNED.putIfAbsent(offsetKey, timeline);
+		SmileSRadio.LOGGER.info("播放列表时间轴已固化：频道={}，{} 首，每轮 {} ms，随机={} 冷却={} 首",
+				offsetKey, tracks.size(), timeline.roundTotalMillis, random, timeline.cooldownSize());
 		return timeline;
 	}
 
@@ -262,50 +262,42 @@ public final class PlaylistTimeline {
 	}
 
 	/**
-	 * 时间轴缓存。
+	 * 各频道的<b>固化时间轴实例</b>（键 = 频道 id）。
 	 *
-	 * <p>键里带每个文件的大小与修改时间：源文件被替换（例如服主重新转码）时键会变，
-	 * 自动失效，不需要额外的失效逻辑。
+	 * <p>早期时间轴按「曲池内容」缓存（键带每个文件的 size/mtime），但曲池本身
+	 * <b>不是稳定输入</b>：txt 列表里的网络曲目「未下载完挂起、下载完并入、
+	 * 缓存过期被清」，曲池大小随时间波动（实测一次会话内 48→44→46→66 首）。
+	 * 曲池一变，整轮的时长边界全部移动，同一时刻定位到的「第几首」就不同——
+	 * 这正是「取消订阅再重新订阅就切歌」的根因，同时不同时刻订阅的玩家
+	 * 拿到不同实例，多人同步也被破坏。
+	 *
+	 * <p>所以从「固化起点轮次」升级为「固化整个实例」：只要这个表里还有该频道的
+	 * 条目，{@link #of} 一律返回它，定位只取决于统一的计时基准。
+	 * 曲池的变化要等<b>显式刷新</b>才生效——{@link #clearCache()}（全量重载）、
+	 * {@link #clearCacheFor(String)}（单频道刷新、远程文件换代）。
+	 * 「重载 = 重置进度 + 换第一首」的语义保持不变。
 	 */
-	private static final Map<String, PlaylistTimeline> CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+	private static final Map<String, PlaylistTimeline> PINNED = new java.util.concurrent.ConcurrentHashMap<>();
 
 	/**
-	 * 各频道的<b>起点轮次</b>固化表。
+	 * 清空固化实例。
 	 *
-	 * <p>时间轴实例缓存（{@link #CACHE}）的键带每个文件的 size/mtime——远端曲目
-	 * 边下边写、缓存触碰、文件换代都会让它 miss。一旦 miss 就会构建新实例，
-	 * 若起点轮次跟着重抽，<b>重建订阅就等于换歌</b>（实测「空选后再选同一个电台
-	 * 就切歌」，每次重新订阅 TrackID 都不同）。所以抽到的轮次按频道固化在这里：
-	 * 缓存 miss 只是重建「同一轮」的时间轴，听到的还是同一首。
+	 * <p><b>配置重载时必须调用</b>：时间轴实例里固化了曲池与起点轮次。
+	 * 若复用旧实例，重载后的曲池变化不生效——用户会看到
+	 * 「重载了但曲目列表没变」「打乱的第一首还是那首」。
 	 *
-	 * <p>唯一会重抽的时机是 {@link #clearCache()} / {@link #clearCacheFor(String)}——
-	 * 那两处只被重载调用，而「重载重置进度、第一首换掉」正是用户要求的语义。
-	 */
-	private static final Map<String, Integer> ROUND_OFFSETS = new java.util.concurrent.ConcurrentHashMap<>();
-
-	/**
-	 * 清空时间轴缓存。
-	 *
-	 * <p><b>配置重载时必须调用</b>：时间轴实例里固化了
-	 * {@link #roundOffset}（起点轮次随机偏移，见其说明）。
-	 * 若复用旧实例，重载后起点轮次不会变——用户会看到
-	 * 「重载了但打乱的第一首还是那首」。
-	 *
-	 * <p>另外这也顺带保证"改完配置立即生效"：曲目列表、时长都可能变了。
-	 * <b>起点轮次固化表一并清空</b>：重载 = 重置进度 + 换第一首（用户要求的语义），
-	 * 这是它唯一被重抽的时机。
+	 * <p>这也顺带保证"改完配置立即生效"：曲目列表、时长都可能变了。
+	 * 重载 = 重置进度 + 换第一首（既有语义），这是重建的唯一时机。
 	 */
 	public static void clearCache() {
-		CACHE.clear();
-		ROUND_OFFSETS.clear();
+		PINNED.clear();
 	}
 
 	/**
-	 * 只清掉某个频道的时间轴缓存（{@code /radio reload <频道>} 使用）。
+	 * 只清掉某个频道的固化实例（{@code /radio reload <频道>}、远程文件换代使用）。
 	 *
-	 * <p>单频道刷新不能动全局缓存：其他频道仍在用旧实例播放，
-	 * 缓存被清后它们的新订阅会拿到「另一轮」的顺序，与正在听的玩家对不上。
-	 * 该频道的<b>起点轮次</b>一并重抽（单独重载同样要换第一首）。
+	 * <p>单频道刷新不能动其他频道：它们仍在用旧实例播放，
+	 * 换了实例它们的新订阅会拿到另一份顺序，与正在听的玩家对不上。
 	 *
 	 * @param stationId 频道 id
 	 */
@@ -313,26 +305,7 @@ public final class PlaylistTimeline {
 		if (stationId == null) {
 			return;
 		}
-		String prefix = stationId + "@";
-		CACHE.keySet().removeIf(key -> key.startsWith(prefix));
-		ROUND_OFFSETS.remove(stationId);
-	}
-
-	private static String cacheKey(String stationId, List<Path> files, boolean random, long seed) {
-		StringBuilder sb = new StringBuilder();
-		// 频道 id 作为前缀：clearCacheFor() 靠它做前缀匹配。
-		sb.append(stationId == null ? "" : stationId).append('@');
-		sb.append(random ? "R" : "S").append(seed).append('#');
-		for (Path file : files) {
-			sb.append(file).append('|');
-			try {
-				sb.append(Files.size(file)).append('|').append(Files.getLastModifiedTime(file).toMillis());
-			} catch (java.io.IOException e) {
-				sb.append("0|0");
-			}
-			sb.append(';');
-		}
-		return sb.toString();
+		PINNED.remove(stationId);
 	}
 
 	/**
@@ -459,11 +432,6 @@ public final class PlaylistTimeline {
 	 * 它<b>不是序号、不参与任何计算</b>，只是让玩家/日志能对齐「同一段播放」。
 	 */
 	private final int roundOffset;
-
-	/** 本实例固化的起点轮次（供 {@link #ROUND_OFFSETS} 首次登记）。 */
-	int roundOffset() {
-		return this.roundOffset;
-	}
 
 	/** 当前时刻落在第几轮（含启动偏移）。 */
 	public int roundOf(long elapsedMillis) {
