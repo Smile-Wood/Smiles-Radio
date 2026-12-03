@@ -109,6 +109,26 @@ public final class PcmSink {
 	private final AtomicLong underruns = new AtomicLong();
 
 	/**
+	 * 输出自检：连续「玩家要听、声卡却全是 0」的起始时刻；{@code 0} = 正常。
+	 *
+	 * <p><b>为什么需要它</b>：这条链路上「没声音」有五六种互不相干的原因——
+	 * 混音器停在静音分支（{@code stop()} 之后没人再 {@code start()}）、
+	 * 原版音量滑块被拉到 0（总线增益）、服务端推流增益算成 0、
+	 * 音源一个字节都没进来（订阅成功但数据不到）、声卡写入一直失败……
+	 * 它们在日志里全都表现为「一切正常」：订阅 OK、解码 OK、就是听不见。
+	 * 所以这里从<b>最终输出</b>倒着看：只要写着非零数据就说明链路通，
+	 * 连续 3 秒全是 0 就把当时的现场打出来。低频（30 秒一条），不刷屏。
+	 */
+	private volatile long silentOutputSince;
+	/** 上一次打「输出自检」告警的时刻（节流）。 */
+	private long lastSilentOutputLogAt;
+	/** 自检采样计数：每约 0.5 秒真正检查一次，避免每块都遍历音源。 */
+	private int healthTick;
+	/** 声卡写入失败计数与上次告警时刻（失败原本只有 DEBUG，等于看不见）。 */
+	private long lastWriteFailureLogAt;
+	private int writeFailures;
+
+	/**
 	 * 「调台噪」发生器：换台 / 重载 / 静音时盖住音频跳变。
 	 *
 	 * <p>放在混音器里而不是用原版音效，是因为原版音效走 OpenAL，
@@ -2366,9 +2386,100 @@ public final class PcmSink {
 		}
 		try {
 			current.write(data, 0, data.length);
+			this.checkOutputHealth(data);
 		} catch (Exception e) {
-			SmileSRadio.LOGGER.debug("写入声卡失败", e);
+			this.noteWriteFailure(e);
 		}
+	}
+
+	/**
+	 * 声卡写入失败。<b>不能只留 DEBUG</b>：设备被独占、蓝牙耳机被切走、
+	 * 驱动重载时 {@code write} 会一直抛异常，而这时的现象与「没声音」完全一样，
+	 * 日志里却什么都没有。节流成 10 秒一条。
+	 */
+	private void noteWriteFailure(Exception e) {
+		this.writeFailures++;
+		long now = System.currentTimeMillis();
+		if (now - this.lastWriteFailureLogAt < 10000L) {
+			return;
+		}
+		this.lastWriteFailureLogAt = now;
+		SmileSRadio.LOGGER.warn("写入声卡失败（累计 {} 次）：{} —— 若持续出现，通常是音频设备被其它程序独占或已拔出",
+				this.writeFailures, e.toString());
+	}
+
+	/**
+	 * 输出自检：从<b>最终写入声卡的字节</b>判断到底有没有声音。
+	 *
+	 * <p>只在约每 0.5 秒采样一次（每 25 个写块），开销可以忽略。
+	 * 判据是「玩家要听（{@code playbackWanted}）却连续 3 秒输出全 0」——
+	 * 起播预热在 1 秒内就该结束，3 秒足够宽。
+	 *
+	 * @param data 即将写进声卡的 16 位小端交错 PCM
+	 */
+	private void checkOutputHealth(byte[] data) {
+		if (++this.healthTick < 25) {
+			return;
+		}
+		this.healthTick = 0;
+		long now = System.currentTimeMillis();
+		// 抽样即可：每 64 字节取一个采样点，判断有没有「非静音」的样本
+		boolean audible = false;
+		for (int i = 0; i + 1 < data.length; i += 64) {
+			short sample = (short) ((data[i] & 0xFF) | (data[i + 1] << 8));
+			if (sample > 32 || sample < -32) {
+				audible = true;
+				break;
+			}
+		}
+		if (audible || !this.playbackWanted) {
+			this.silentOutputSince = 0L;
+			return;
+		}
+		if (this.silentOutputSince == 0L) {
+			this.silentOutputSince = now;
+			return;
+		}
+		if (now - this.silentOutputSince < 3000L || now - this.lastSilentOutputLogAt < 30000L) {
+			return;
+		}
+		this.lastSilentOutputLogAt = now;
+		SmileSRadio.LOGGER.warn("输出自检：玩家在等声音，但声卡连续 3 秒全是静音 —— {}",
+				this.describeSilence());
+	}
+
+	/** 把「为什么没声」的现场拼成一句话（只在告警时调用）。 */
+	private String describeSilence() {
+		StringBuilder sb = new StringBuilder();
+		sb.append("静音标志=").append(this.silent)
+				.append("，总线增益=").append(String.format(java.util.Locale.ROOT, "%.2f", this.outputBusGain()))
+				.append("（方块 ").append(String.format(java.util.Locale.ROOT, "%.2f", this.vanillaBlocksVolume))
+				.append(" × 主 ").append(String.format(java.util.Locale.ROOT, "%.2f", this.vanillaMasterVolume))
+				.append("），全局音量=").append(String.format(java.util.Locale.ROOT, "%.2f", this.blockVolume));
+		java.util.List<String> parts = new java.util.ArrayList<>();
+		synchronized (this.lock) {
+			for (Map.Entry<Long, SourceBuffer> entry : this.sources.entrySet()) {
+				long key = entry.getKey();
+				SourceBuffer buffer = entry.getValue();
+				int frames = buffer.length / OUT_CHANNELS;
+				float[] spatial = this.spatialCache.get(key);
+				// key 是坐标打包值，直接打出来没人看得懂；耳机那个虚拟坐标尤其要标清楚
+				String where = radiosmile.net.RadioNetworking.isHeadphonesPos(net.minecraft.core.BlockPos.of(key))
+						? "耳机"
+						: net.minecraft.core.BlockPos.of(key).toShortString();
+				parts.add(String.format(java.util.Locale.ROOT,
+						"{%s 频道=%s 预热=%s 可用=%dms 音量=%.2f 推流=%.2f 距离=%.2f}",
+						where,
+						this.blockStations.getOrDefault(key, "-"),
+						buffer.primed,
+						Math.round(frames / (float) OUT_RATE * 1000.0F),
+						this.volumeFor(key),
+						this.streamGainFor(key, this.blockStations.get(key)),
+						spatial != null ? spatial[2] : 1.0F));
+			}
+		}
+		sb.append("，音源=").append(parts.isEmpty() ? "（一个都没有：数据没进来）" : String.join(" ", parts));
+		return sb.toString();
 	}
 
 	/** 按固定格式打开声卡（只打开一次）。 */
