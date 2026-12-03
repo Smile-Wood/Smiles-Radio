@@ -51,5 +51,9 @@ public final class RadioClientHooks {
 				}
 			}
 		});
+
+		// 耳机：戴着且随身听未配对时，随身听的频道在耳边播放。
+		// 每 tick 只更新一个降噪开关，真正的订阅对齐每 0.5 秒一次（幂等）。
+		ClientTickEvents.END_CLIENT_TICK.register(radiosmile.client.radio.HeadphoneAudio::tick);
 	}
 }

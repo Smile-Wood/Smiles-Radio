@@ -134,6 +134,28 @@ public final class RadioNetworking {
 	/** 服务端 -> 客户端：随身听自身状态。载荷：utf(stationId) + float(volume)。 */
 	public static final ResourceLocation S2C_WALKMAN_STATE = SmileSRadio.id("s2c_walkman_state");
 
+	/**
+	 * 耳机（随身听）订阅使用的<b>虚拟音源坐标</b>。
+	 *
+	 * <p>耳机的音频不挂在任何方块上，但整条订阅/推送链路（带宽协商、分包、
+	 * 解码器、抖动缓冲、故障显示）都是「按坐标索引」的——为它单独造一套
+	 * 平行链路既重复又容易漏掉某处的清理逻辑。所以这里给耳机一个
+	 * <b>永远不会存在真实方块</b>的坐标（y = -1000，远低于世界下限），
+	 * 让它<b>原样复用收音机的那条订阅通道</b>：服务端只在这一个坐标上
+	 * 跳过「方块是否还是收音机 / 距离是否够」的校验，换成「耳机还戴着吗 /
+	 * 随身听没配对吗」。
+	 *
+	 * <p>客户端复用同一个键做播放实例（{@code PcmSink}），但<b>不注册世界坐标</b>：
+	 * 没有坐标就不会做距离衰减与声像，声音直接在耳边（这正是耳机的听感）。
+	 */
+	public static final net.minecraft.core.BlockPos HEADPHONES_POS =
+			new net.minecraft.core.BlockPos(0, -1000, 0);
+
+	/** 这个坐标是不是耳机的虚拟音源坐标。 */
+	public static boolean isHeadphonesPos(net.minecraft.core.BlockPos pos) {
+		return HEADPHONES_POS.equals(pos);
+	}
+
 	private RadioNetworking() {
 	}
 

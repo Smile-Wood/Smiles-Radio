@@ -209,6 +209,20 @@ public final class WalkmanRegistry {
 				.send(player, RadioNetworking.S2C_WALKMAN_STATE, buf);
 	}
 
+	/**
+	 * 该玩家的随身听是否<b>已配对</b>某台收音机（不论此刻连不连得上）。
+	 *
+	 * <p>耳机（{@code HeadphonesItem}）要靠它决定「现在该不该自己出声」：
+	 * 配对 = 音频归那台收音机，耳机停播。
+	 */
+	public static boolean isPaired(ServerPlayer player) {
+		if (player == null) {
+			return false;
+		}
+		State state = STATES.get(player.getUUID());
+		return state != null && state.pos != null;
+	}
+
 	/** 更新随身听选择的频道，并即时同步给已配对的收音机。主线程调用。 */
 	public static void setSelection(ServerPlayer player, String stationId) {
 		State state = stateOf(player);

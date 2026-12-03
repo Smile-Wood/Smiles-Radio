@@ -30,5 +30,20 @@ public class SmileSRadioClient implements ClientModInitializer {
 		// 正常播放时这个渲染器完全不出图（见 RadioBlockEntityRenderer#shouldRender）。
 		BlockEntityRendererRegistry.register(
 				ModBlockEntities.RADIO, RadioBlockEntityRenderer::new);
+
+		// 降噪耳机的<b>物品图标</b>染色。
+		//
+		// 原版只给皮革那一组物品注册了 ItemColor，我们这套必须自己注册：
+		// 贴图是灰度的，这里按 {@code display.color} 上色，与皮革装备同一种做法。
+		// 穿在身上的模型不用管——那条路走 DyeableLeatherItem，原版自己会取色。
+		net.fabricmc.fabric.api.client.rendering.v1.ColorProviderRegistry.ITEM.register(
+				(stack, tintIndex) -> {
+					if (tintIndex != 0
+							|| !(stack.getItem() instanceof net.minecraft.world.item.DyeableLeatherItem dyeable)) {
+						return -1;
+					}
+					return dyeable.getColor(stack);
+				},
+				radiosmile.registry.ModItems.HEADPHONES_NC);
 	}
 }

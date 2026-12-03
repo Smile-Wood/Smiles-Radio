@@ -45,13 +45,13 @@ public class WalkmanScreen extends RadioScreen {
 	/**
 	 * 选择登记到服务端的随身听条目（服务端再同步给配对的收音机）。
 	 *
-	 * <p>除了发给服务端，这里还<b>立刻在本机订阅</b>配对的那台机器。
-	 * 不订阅的话，客户端只能等 {@code AutoSubscriber} 每 0.5 秒扫一次方块，
-	 * 发现 NBT 里的频道变了才开始订阅——换台凭空多等最多半秒，
-	 * 而收音机界面点确认时（{@code RadioScreen#onConfirm}）本来就是立即订阅的，
-	 * 两条路径的体感应该一致。
-	 *
-	 * <p>服务端 {@code subscribe()} 是幂等的：即便它已经随
+	 * <p>除了发给服务端，这里还要<b>立刻让本机的音频跟上</b>：
+	 * <ul>
+	 *   <li>已配对：换台后马上订阅那台收音机，不等 {@code AutoSubscriber} 的 0.5 秒扫描；</li>
+	 *   <li>未配对：耳机戴着的话，耳机那条个人音源要换成新频道
+	 *       （见 {@code HeadphoneAudio#refresh}）。</li>
+	 * </ul>
+	 * 服务端 {@code subscribe()} 是幂等的：即便它已经随
 	 * {@code rebuildBlock} 重建过这条订阅，这里再发一次也只是回一个 OK，
 	 * 不会把正在建连的流拆掉。
 	 */
@@ -61,24 +61,24 @@ public class WalkmanScreen extends RadioScreen {
 		boolean changed = !next.equals(ClientRadioNetwork.walkmanSelection());
 		ClientRadioNetwork.setWalkmanStation(next);
 		net.minecraft.core.BlockPos pos = ClientRadioNetwork.walkmanPairedPosHere();
-		if (pos == null) {
-			// 没配对，或那台机器在别的维度：随身听自己不出声，没有可订阅的东西
-			return;
+		if (pos != null) {
+			if (next.isBlank()) {
+				// 空选：本机立刻停掉这条流，不等扫描把方块看空
+				ClientRadioNetwork.unsubscribeAudio(pos);
+				radiosmile.client.audio.ClientAudioPlayer.stop(pos);
+			} else if (changed) {
+				ClientRadioNetwork.subscribeAudio(pos, next);
+			}
 		}
-		if (next.isBlank()) {
-			// 空选：本机立刻停掉这条流，不等扫描把方块看空
-			ClientRadioNetwork.unsubscribeAudio(pos);
-			radiosmile.client.audio.ClientAudioPlayer.stop(pos);
-			return;
-		}
-		if (changed) {
-			ClientRadioNetwork.subscribeAudio(pos, next);
-		}
+		// 未配对时音频在耳机里：换台要立刻生效（已配对时这一步是空操作）
+		radiosmile.client.radio.HeadphoneAudio.refresh();
 	}
 
 	/** 音量同步给服务端的随身听条目（服务端转写给配对的收音机）。 */
 	@Override
 	protected void sendVolumeToServer(float volume) {
 		ClientRadioNetwork.setWalkmanVolume(volume);
+		// 耳机里放的就是随身听这条流：音量要立刻跟着走
+		radiosmile.client.radio.HeadphoneAudio.refresh();
 	}
 }

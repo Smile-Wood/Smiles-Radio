@@ -209,8 +209,15 @@ public final class AudioStreamManager {
 			return null;
 		}
 
-		// 距离校验：与唱片机一致，48 格可听范围
-		if (player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5) > HEAR_RANGE * HEAR_RANGE) {
+		// 距离校验：与唱片机一致，48 格可听范围。
+		// <b>耳机例外</b>：它的虚拟坐标在地底（见 RadioNetworking#HEADPHONES_POS），
+		// 按坐标算距离永远是「太远」。耳机校验的是"还戴着、且随身听没配对"。
+		if (RadioNetworking.isHeadphonesPos(pos)) {
+			if (!canUseHeadphones(player)) {
+				sendStatus(player, pos, AudioStatus.STOPPED);
+				return null;
+			}
+		} else if (player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5) > HEAR_RANGE * HEAR_RANGE) {
 			sendStatus(player, pos, AudioStatus.TOO_FAR);
 			return null;
 		}
@@ -833,6 +840,14 @@ public final class AudioStreamManager {
 				it.remove();
 				continue;
 			}
+			// 耳机订阅没有方块，也就没有距离与「方块还在不在」这回事：
+			// 只校验人还戴着、随身听还没配对。
+			if (RadioNetworking.isHeadphonesPos(sub.pos())) {
+				if (!canUseHeadphones(player)) {
+					it.remove();
+				}
+				continue;
+			}
 			double distSq = player.distanceToSqr(sub.pos().getX() + 0.5,
 					sub.pos().getY() + 0.5, sub.pos().getZ() + 0.5);
 			if (distSq > stopRange) {
@@ -870,74 +885,89 @@ public final class AudioStreamManager {
 			sub.deactivate();
 			return;
 		}
-		// 走远则停止推送。留 4 格滞回，避免在边界上反复断开重连
-		double stopRange = (HEAR_RANGE + 4.0) * (HEAR_RANGE + 4.0);
-		double distSq = player.distanceToSqr(sub.pos().getX() + 0.5, sub.pos().getY() + 0.5, sub.pos().getZ() + 0.5);
-		if (distSq > stopRange) {
-			SmileSRadio.LOGGER.warn("[停止原因E] 距离过远 @{} 距离²={} 上限²={}",
-					sub.pos(), (long) distSq, (long) stopRange);
-			sendStatus(player, sub.pos(), AudioStatus.TOO_FAR);
-			sub.deactivate();
-			return;
-		}
-		if (!ServerPlayNetworking.canSend(player, RadioNetworking.S2C_AUDIO_CHUNK)) {
-			SmileSRadio.LOGGER.warn("[停止原因F] 通道不可发送 @{}", sub.pos());
-			sub.deactivate();
-			return;
-		}
-
-		// 方块被拆 / 被替换 / 频道被改：必须停止推送。
-		// 之前注释写了「方块被拆」但实际没检查，导致拆掉收音机后声音还在播。
-		var level = player.level();
-		if (!level.isLoaded(sub.pos())) {
-			sub.deactivate();
-			return;
-		}
-		var state = level.getBlockState(sub.pos());
-		// 用注册名比较而不是静态字段：静态字段在类未初始化时可能为 null，
-		// 会导致 state.is(null) 返回 false，误判为「方块不是收音机」。
-		net.minecraft.resources.ResourceLocation blockId =
-				net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(state.getBlock());
-		boolean isRadio = blockId != null && "radio-smile".equals(blockId.getNamespace())
-				&& "radio".equals(blockId.getPath());
-		if (!isRadio) {
-			SmileSRadio.LOGGER.warn("[停止原因C] 方块不是收音机 @{} 实际={} (id={})",
-					sub.pos(), state.getBlock(), blockId);
-			sendStatus(player, sub.pos(), AudioStatus.STOPPED);
-			sub.deactivate();
-			return;
-		}
-		// 注意：这里<b>不因方块实体缺失而中断</b>。
+		// ---- 耳机（随身听）订阅：没有方块，只校验"还戴着、且随身听没配对" ----
 		//
-		// 音频能否播放取决于「方块还是不是收音机」（上面已校验）与「玩家是否在范围内」，
-		// 与方块实体的存在与否无关——频道 id 已随订阅请求带来，无需再读 NBT。
-		// 早期版本在这里 return，导致旧存档方块（无 BE）永远收不到音频，
-		// 表现为「订阅成功但完全没声音」。BE 的补建由 subscribe() 在主线程负责，
-		// 失败也不影响播放。
-		radiosmile.block.entity.RadioBlockEntity be = null;
-		if (level.getBlockEntity(sub.pos()) instanceof radiosmile.block.entity.RadioBlockEntity existing) {
-			be = existing;
-		}
-		// 频道变了（别的玩家换了台）才停播。
-		//
-		// 注意竞态：玩家自己刚选完台时，「C2S_SELECT_STATION 写 NBT」与
-		// 「C2S_AUDIO_SUBSCRIBE 建立订阅」是两个独立包，服务端处理顺序不保证。
-		// 若订阅先到，此时 NBT 里的频道还是旧的（或空），直接判为不匹配会
-		// 立刻发 STOPPED——现象就是「订阅成功但没声音」。
-		// 因此这里不因不匹配而停播，而是把方块 NBT 修正为本次订阅的频道；
-		// 真正的「换台打断旧广播」由客户端在订阅新频道时主动退订旧频道保证。
-		// 以本次订阅的频道为准写回 NBT。
-		//
-		// subscribe 是「玩家此刻想要听这个台」的明确意图，直接采信即可：
-		// 若 NBT 里是空的（select 包还没处理）就补写；若是别的台，
-		// 说明玩家正在换台，同样以新订阅为准。
-		// 只有「别人改了频道」才应打断，而那由客户端再次打开界面时自然处理。
-		if (be != null) {
-			String beStation = be.getStation();
-			if (!sub.station().id().equals(beStation)) {
-				be.setStation(sub.station().id());
+		// 它复用收音机的整条订阅通道（同一个 AudioSubscription、同一套分包与
+		// 带宽协商），只是把「方块是否还在 / 距离够不够」换成「人还戴着吗」。
+		// 随身听一旦配对，音频归那台收音机，耳机这条订阅就该停——客户端会
+		// 主动退订，这里兜底（掉线重连、客户端漏发退订时不会一直推）。
+		if (RadioNetworking.isHeadphonesPos(sub.pos())) {
+			if (!canUseHeadphones(player)) {
+				SmileSRadio.LOGGER.info("[停止原因G] 耳机已摘下或随身听已配对，停止推送");
+				sendStatus(player, sub.pos(), AudioStatus.STOPPED);
+				sub.deactivate();
+				return;
 			}
-		}
+		} else {
+			// 走远则停止推送。留 4 格滞回，避免在边界上反复断开重连
+			double stopRange = (HEAR_RANGE + 4.0) * (HEAR_RANGE + 4.0);
+			double distSq = player.distanceToSqr(sub.pos().getX() + 0.5, sub.pos().getY() + 0.5, sub.pos().getZ() + 0.5);
+			if (distSq > stopRange) {
+				SmileSRadio.LOGGER.warn("[停止原因E] 距离过远 @{} 距离²={} 上限²={}",
+						sub.pos(), (long) distSq, (long) stopRange);
+				sendStatus(player, sub.pos(), AudioStatus.TOO_FAR);
+				sub.deactivate();
+				return;
+			}
+			if (!ServerPlayNetworking.canSend(player, RadioNetworking.S2C_AUDIO_CHUNK)) {
+				SmileSRadio.LOGGER.warn("[停止原因F] 通道不可发送 @{}", sub.pos());
+				sub.deactivate();
+				return;
+			}
+
+			// 方块被拆 / 被替换 / 频道被改：必须停止推送。
+			// 之前注释写了「方块被拆」但实际没检查，导致拆掉收音机后声音还在播。
+			var level = player.level();
+			if (!level.isLoaded(sub.pos())) {
+				sub.deactivate();
+				return;
+			}
+			var state = level.getBlockState(sub.pos());
+			// 用注册名比较而不是静态字段：静态字段在类未初始化时可能为 null，
+			// 会导致 state.is(null) 返回 false，误判为「方块不是收音机」。
+			net.minecraft.resources.ResourceLocation blockId =
+				net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(state.getBlock());
+			boolean isRadio = blockId != null && "radio-smile".equals(blockId.getNamespace())
+				&& "radio".equals(blockId.getPath());
+			if (!isRadio) {
+				SmileSRadio.LOGGER.warn("[停止原因C] 方块不是收音机 @{} 实际={} (id={})",
+						sub.pos(), state.getBlock(), blockId);
+				sendStatus(player, sub.pos(), AudioStatus.STOPPED);
+				sub.deactivate();
+				return;
+			}
+			// 注意：这里<b>不因方块实体缺失而中断</b>。
+			//
+			// 音频能否播放取决于「方块还是不是收音机」（上面已校验）与「玩家是否在范围内」，
+			// 与方块实体的存在与否无关——频道 id 已随订阅请求带来，无需再读 NBT。
+			// 早期版本在这里 return，导致旧存档方块（无 BE）永远收不到音频，
+			// 表现为「订阅成功但完全没声音」。BE 的补建由 subscribe() 在主线程负责，
+			// 失败也不影响播放。
+			radiosmile.block.entity.RadioBlockEntity be = null;
+			if (level.getBlockEntity(sub.pos()) instanceof radiosmile.block.entity.RadioBlockEntity existing) {
+				be = existing;
+			}
+			// 频道变了（别的玩家换了台）才停播。
+			//
+			// 注意竞态：玩家自己刚选完台时，「C2S_SELECT_STATION 写 NBT」与
+			// 「C2S_AUDIO_SUBSCRIBE 建立订阅」是两个独立包，服务端处理顺序不保证。
+			// 若订阅先到，此时 NBT 里的频道还是旧的（或空），直接判为不匹配会
+			// 立刻发 STOPPED——现象就是「订阅成功但没声音」。
+			// 因此这里不因不匹配而停播，而是把方块 NBT 修正为本次订阅的频道；
+			// 真正的「换台打断旧广播」由客户端在订阅新频道时主动退订旧频道保证。
+			// 以本次订阅的频道为准写回 NBT。
+			//
+			// subscribe 是「玩家此刻想要听这个台」的明确意图，直接采信即可：
+			// 若 NBT 里是空的（select 包还没处理）就补写；若是别的台，
+			// 说明玩家正在换台，同样以新订阅为准。
+			// 只有「别人改了频道」才应打断，而那由客户端再次打开界面时自然处理。
+			if (be != null) {
+				String beStation = be.getStation();
+				if (!sub.station().id().equals(beStation)) {
+					be.setStation(sub.station().id());
+				}
+			}
+			}
 
 		// <b>不做位置校正</b>。
 		//
@@ -1264,6 +1294,22 @@ public final class AudioStreamManager {
 			}
 		}
 		return null;
+	}
+
+	/**
+	 * 耳机订阅是否仍然成立：<b>人还戴着耳机，且随身听没有配对</b>。
+	 *
+	 * <p>「配对」意味着音频归那台收音机，耳机不该再收自己的一份——
+	 * 否则同一段音乐会在耳边和机器上各响一遍。
+	 *
+	 * <p>这两个条件都由服务端<b>自己看玩家装备与随身听状态</b>，不信任客户端：
+	 * 否则摘掉耳机（或者干脆发个假订阅包）就能继续白听。
+	 */
+	private static boolean canUseHeadphones(ServerPlayer player) {
+		net.minecraft.world.item.ItemStack head =
+				player.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.HEAD);
+		return head.getItem() instanceof radiosmile.item.HeadphonesWearable
+				&& !WalkmanRegistry.isPaired(player);
 	}
 
 	/**

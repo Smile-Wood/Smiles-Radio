@@ -273,6 +273,9 @@ public final class ClientRadioNetwork {
 						if (client.screen instanceof radiosmile.client.gui.WalkmanScreen screen) {
 							screen.applyServerState(station, volume);
 						}
+						// 配对关系变了 → 耳机音频的归属跟着变：
+						// 刚配对就该停掉耳边那条、改为听方块；刚解除则反过来。
+						radiosmile.client.radio.HeadphoneAudio.refresh();
 					});
 				});
 
@@ -314,7 +317,13 @@ public final class ClientRadioNetwork {
 							// 方块记着一个不存在的频道时，玩家听到的应该是底噪，
 							// 而不是死寂——死寂分不清"设备坏了"和"台没了"。
 							// stopForFailure 保留播放意图，底噪因此有依据持续响。
-						if (status == radiosmile.net.AudioStatus.TOO_FAR) {
+						if (radiosmile.net.RadioNetworking.isHeadphonesPos(pos)) {
+							// 耳机订阅失败：直接安静地停掉，<b>不响底噪</b>。
+							// 底噪那套是给"收音机收不到信号"用的拟音；耳机这条
+							// 从来不会有"信号"可言（失败原因通常是没配对/没戴），
+							// 沙沙响反而像设备坏了。HeadphoneAudio 会自己重试。
+							radiosmile.client.audio.ClientAudioPlayer.stop(pos);
+						} else if (status == radiosmile.net.AudioStatus.TOO_FAR) {
 							radiosmile.client.audio.ClientAudioPlayer.stop(pos);
 						} else if (status == radiosmile.net.AudioStatus.TIMEOUT) {
 							// <b>TIMEOUT 走「轻量故障路径」，不拆流、不重订阅。</b>
@@ -346,7 +355,20 @@ public final class ClientRadioNetwork {
 							// 服务端只维护订阅状态机，音频不经服务端）。
 							// 订阅 OK = 服务端认可播放，这里起拉流线程直连上游；
 							// 本地电台则确保没有残留的拉流任务。
-							if (client.level != null
+							if (radiosmile.net.RadioNetworking.isHeadphonesPos(pos)) {
+								// <b>耳机订阅</b>：没有方块可读频道，频道取自随身听缓存。
+								// 耳机固定走 S2C（服务端既然回了 OK，本地台的音频块会自己到）；
+								// 只有网络电台需要本机直连上游——这条通道与收音机完全相同，
+								// 只是键换成了耳机那个虚拟坐标。
+								radiosmile.radio.RadioStation station =
+										radiosmile.client.radio.ClientRadioData.findStation(walkmanSelection);
+								if (station != null && station.isStreaming()) {
+									radiosmile.client.audio.ClientAudioPlayer.startStreamFeed(
+											pos, station.id(), station.file());
+								} else {
+									radiosmile.client.audio.ClientAudioPlayer.stopStreamFeed(pos);
+								}
+							} else if (client.level != null
 									&& client.level.getBlockEntity(pos)
 											instanceof radiosmile.block.entity.RadioBlockEntity be) {
 								radiosmile.radio.RadioStation station =
@@ -578,6 +600,12 @@ public final class ClientRadioNetwork {
 		return walkmanPairedPos != null;
 	}
 
+	/** 本玩家的随身听是否与<b>任何</b>一台收音机处于配对状态（不论在哪个维度）。 */
+	public static boolean isWalkmanPaired() {
+		net.minecraft.core.BlockPos paired = walkmanPairedPos;
+		return paired != null && !paired.equals(net.minecraft.core.BlockPos.ZERO);
+	}
+
 	/** 本玩家的随身听是否正配对着这台收音机。 */
 	public static boolean isWalkmanPairedTo(net.minecraft.core.BlockPos pos) {
 		if (pos == null) {
@@ -668,6 +696,8 @@ public final class ClientRadioNetwork {
 
 	/** 更新随身听音量（服务端转写给配对的收音机；未配对时服务端忽略）。 */
 	public static void setWalkmanVolume(float volume) {
+		// 本地缓存同步更新：耳机音量是即时生效的，等 S2C 回推会有半秒滞后
+		walkmanVolume = Math.max(0.0F, Math.min(1.0F, volume));
 		if (!ClientPlayNetworking.canSend(RadioNetworking.C2S_WALKMAN_VOLUME)) {
 			return;
 		}

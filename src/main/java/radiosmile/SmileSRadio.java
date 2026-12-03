@@ -16,6 +16,7 @@ import radiosmile.registry.ModBlockEntities;
 import radiosmile.registry.ModBlocks;
 import radiosmile.registry.ModItemGroups;
 import radiosmile.registry.ModItems;
+import radiosmile.registry.ModRecipes;
 
 public class SmileSRadio implements ModInitializer {
 	public static final String MOD_ID = "radio-smile";
@@ -54,6 +55,7 @@ public class SmileSRadio implements ModInitializer {
 		ModBlocks.register();
 		ModBlockEntities.register();
 		ModItems.register();
+		ModRecipes.register();
 		ModItemGroups.register();
 		RadioNetworking.registerServer();
 

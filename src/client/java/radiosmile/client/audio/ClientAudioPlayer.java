@@ -377,14 +377,19 @@ public final class ClientAudioPlayer {
 				// 噪声由混音线程逐块生成，flush 只丢掉声卡里已排队的旧字节，
 				// 不会清掉噪声本身；顺序反了会让「旧音频断裂」与「噪声淡入」之间
 				// 多露出几毫秒数字 0。传入 pos 让噪声跟随【该方块自己的音量滑块】。
-				PcmSink.INSTANCE.playTuningNoise(pos);
+				//
+				// 耳机没有方块坐标：传 null 让噪声居中、不衰减——它就在耳边响，
+				// 用虚拟坐标去算距离反而会算成"地底深处"，一点声都听不见。
+				PcmSink.INSTANCE.playTuningNoise(
+						radiosmile.net.RadioNetworking.isHeadphonesPos(pos) ? null : pos);
 				// 清空声卡缓冲，否则上一台已解码的音频还会播完
 				PcmSink.INSTANCE.flush();
 				// 切台是底噪的明确终止点（用户要求：手动切台后停）。
 				// 注意 clearNetworkNoise() 会把 faultReported 一并撤掉，所以换台后
 				// 若新台也连不上，仍然要靠下面重新注册的锚点 + 混音器自己的欠载判定来响。
 				PcmSink.INSTANCE.clearNetworkNoise();
-				PcmSink.INSTANCE.setNetworkNoiseSource(pos);
+				PcmSink.INSTANCE.setNetworkNoiseSource(
+						radiosmile.net.RadioNetworking.isHeadphonesPos(pos) ? null : pos);
 				// <b>标记「这是我们自己造成的空窗」</b>：见 PcmSink#beginTransitionSilence()。
 				//
 				// 上面的 flush() 把抖动缓冲清了，接下来几百毫秒没有任何音源供数——
@@ -451,9 +456,16 @@ public final class ClientAudioPlayer {
 			// {@code overlayNetworkNoise} 就只能退到「玩家最后一次设定的音量」，
 			// 并打出「底噪没有归属方块」那条日志——音量与声像都不跟随本台。
 			// 播放意图和归属必须成对登记，缺一个都不成立。
-			PcmSink.INSTANCE.setNetworkNoiseSource(pos);
-			// 注册方块世界坐标，混音器据此做距离衰减
-			PcmSink.INSTANCE.setSourcePosition(key, pos);
+			PcmSink.INSTANCE.setNetworkNoiseSource(
+					radiosmile.net.RadioNetworking.isHeadphonesPos(pos) ? null : pos);
+			// 注册方块世界坐标，混音器据此做距离衰减。
+			//
+			// <b>耳机不注册坐标</b>：没有坐标就没有距离衰减与声像（混音器查不到
+			// 空间参数时按居中、满增益处理），声音直接落在耳边——这正是耳机。
+			// 虚拟坐标在地底，若照常注册会被算成"隔了几百格"，直接听不见。
+			if (!radiosmile.net.RadioNetworking.isHeadphonesPos(pos)) {
+				PcmSink.INSTANCE.setSourcePosition(key, pos);
+			}
 			PcmSink.INSTANCE.start();
 		}
 		// <b>心跳空包：只刷新"服务端还活着"，绝不能喂给解码器。</b>
