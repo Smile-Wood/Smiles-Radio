@@ -2363,61 +2363,15 @@ public final class RemoteAudioCache {
 	/**
 	 * 按文件头魔数识别音频容器（公开入口）。
 	 *
-	 * <p>为什么需要：正式文件名不再带扩展名（<code>&lt;id&gt;.tmp</code>），
-	 * 转码白名单与「原生 MP3 直推」的判定都改走内容识别——读 12 字节头部，
-	 * 零拷贝零改名，代价可忽略。
+	 * <p><b>实现已收口到 {@link AudioFormatDetector#sniffContainer(Path)}</b>：
+	 * 读 12 字节头部返回扩展名字符串，MP3 帧头判据与 {@link AudioDuration} 一致。
+	 * 这里保留同名委托，原有调用点不用改。
 	 *
 	 * @return 识别出的扩展名（{@code mp3}/{@code ogg}/{@code flac}/{@code wav}/
 	 *         {@code m4a}）；识别不出来返回空串
 	 */
 	public static String sniffAudioKind(Path file) {
-		if (file == null || !Files.isRegularFile(file)) {
-			return "";
-		}
-		String detected = detectByMagic(file);
-		return detected == null ? "" : detected;
-	}
-
-	/**
-	 * 按文件头魔数识别音频容器。
-	 *
-	 * <p>为什么需要：有些服务返回的 URL 没有扩展名（如 {@code /stream?id=123}），
-	 * 只能看内容。识别不出来返回 {@code null}。
-	 */
-	private static String detectByMagic(Path file) {
-		try (InputStream in = Files.newInputStream(file)) {
-			byte[] head = in.readNBytes(12);
-			if (head.length < 4) {
-				return null;
-			}
-			// ID3 标签或 MP3 帧同步
-			if (head[0] == 'I' && head[1] == 'D' && head[2] == '3') {
-				return "mp3";
-			}
-			if ((head[0] & 0xFF) == 0xFF && (head[1] & 0xE0) == 0xE0) {
-				return "mp3";
-			}
-			// OGG
-			if (head[0] == 'O' && head[1] == 'g' && head[2] == 'g' && head[3] == 'S') {
-				return "ogg";
-			}
-			// FLAC
-			if (head[0] == 'f' && head[1] == 'L' && head[2] == 'a' && head[3] == 'C') {
-				return "flac";
-			}
-			// RIFF/WAVE
-			if (head[0] == 'R' && head[1] == 'I' && head[2] == 'F' && head[3] == 'F') {
-				return "wav";
-			}
-			// MP4/ISO-BMFF：第 4..8 字节是 "ftyp"（B 站的 .m4s 就是这种）
-			if (head.length >= 8 && head[4] == 'f' && head[5] == 't'
-					&& head[6] == 'y' && head[7] == 'p') {
-				return "m4a";
-			}
-			return null;
-		} catch (IOException e) {
-			return null;
-		}
+		return AudioFormatDetector.sniffContainer(file);
 	}
 
 	private static HttpURLConnection open(String url) throws IOException {

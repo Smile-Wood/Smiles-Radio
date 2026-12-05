@@ -75,6 +75,9 @@ public class SmileSRadio implements ModInitializer {
 			radiosmile.net.WalkmanRegistry.setServer(server);
 			RadioStationRegistry.load(server.getWorldPath(
 					net.minecraft.world.level.storage.LevelResource.ROOT));
+			// 时长缓存预热（后台）：metadata.cache 冷启动时没有内容，
+			// 不预热的话第一次订阅构建时间轴要在主线程逐首扫盘（0.75~1.5s/50 首）。
+			RadioStationRegistry.kickDurationPreheat();
 			HttpAudioServer.reconfigure();
 		});
 

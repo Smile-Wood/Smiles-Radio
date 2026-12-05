@@ -34,7 +34,7 @@ import radiosmile.radio.RadioStation;
 public class RadioScreen extends Screen {
 	private static final int ROW_HEIGHT = 20;
 	private static final int ROW_STEP = ROW_HEIGHT + 2;
-	private static final int SCROLLBAR_WIDTH = 5;
+	private static final int SCROLLBAR_WIDTH = 6;
 	/** 列表请求节流：避免界面重建时反复打网络。 */
 	private static long lastRequestMillis;
 	/** 音量同步节流间隔（毫秒）。 */
@@ -59,6 +59,16 @@ public class RadioScreen extends Screen {
 	private long lastVolumeSyncAt;
 	/** 是否有因节流而未发出的音量变更。 */
 	private boolean pendingVolumeSync;
+	/** 待发送音量的 activate 标记（从待机拖回有声时为 true）。 */
+	private boolean pendingVolumeSyncActivate;
+	/** 打开界面时方块的实际音量（用于 ESC 取消回滚）。 */
+	private float originalVolume;
+	/** 打开界面时方块是否处于待机（音量=0）。 */
+	private boolean wasStandbyAtOpen;
+	/** 本次界面会话中是否拖动过音量导致过唤醒。 */
+	private boolean volumeChangedAndWoke;
+	/** ESC 关闭时为 true：不 flush 待发音量、若曾唤醒则回滚。 */
+	private boolean cancelOnClose;
 
 	/**
 	 * 本地刚动过音量后的「宽限期」。
@@ -120,7 +130,43 @@ public class RadioScreen extends Screen {
 	private Button unpairButton;
 
 	private String selectedId = "";
+	/** 当前渲染用的滚动位置（像素）。由 {@link #easedScroll} 四舍五入而来。 */
 	private int scroll;
+	/**
+	 * 缓动的<b>小数</b>位置（像素）。
+	 *
+	 * <p>为什么必须是 double：早期直接在 int 的 {@code scroll} 上累加
+	 * {@code round(diff * alpha)}，当剩余距离 × 系数 < 0.5 时四舍五入成 0，
+	 * 滚动会在离目标几像素处<b>永久卡死</b>（残差还会随每次滚轮累积）——
+	 * 表现就是「滚轮滚不动」「滑块不跟手」。小数位置不受舍入影响，
+	 * 渲染时再取整给 {@link #scroll}。
+	 */
+	private double easedScroll;
+	/**
+	 * 滚动目标位置（像素，double）。
+	 *
+	 * <p>滚轮/触控板的小数增量在这里累积（触控板一帧往往只给 ±0.x 行，
+	 * int 会全部丢掉），渲染时再缓动到 {@link #scroll}。
+	 */
+	private double targetScroll;
+	/** 正在拖拽滚动条滑块（按下发生在轨道上，之后鼠标移出轨道也继续跟手）。 */
+	private boolean draggingScrollbar;
+	/** 按下时的鼠标纵坐标：拖拽换算成与它的<b>差量</b>（相对拖动，不是绝对吸附）。 */
+	private double dragPressMouseY;
+	/** 按下那一刻滑块顶端的位置：拖拽始终从这里出发，按下瞬间列表不动。 */
+	private double dragPressThumbTop;
+
+	// 预计算的滚动条几何（渲染时更新，交互直接用，保证所见即所得）
+	private int scrollbarTrackX;
+	private int scrollbarTrackTop;
+	private int scrollbarTrackBottom;
+	private int scrollbarThumbTop;
+	private int scrollbarThumbHeight;
+	private int scrollbarContent;
+	private int scrollbarView;
+	private int scrollbarTravel;
+	/** 上一帧渲染时间（纳秒）：缓动插值按真实帧间隔归一，帧率无关。 */
+	private long lastEaseNano;
 	private int listLeft;
 	private int listRight;
 	private int listTop;
@@ -185,6 +231,15 @@ public class RadioScreen extends Screen {
 			this.openReported = true;
 			net.minecraft.core.BlockPos target = this.volumeTargetsBlock() ? this.volumeBlockPos() : null;
 			ClientRadioNetwork.noteUiOpened(target);
+			// 记录打开时的原始音量与待机状态（用于 ESC 取消回滚）
+			if (this.volumeTargetsBlock() && target != null) {
+				net.minecraft.client.Minecraft client = net.minecraft.client.Minecraft.getInstance();
+				if (client.level != null && client.level.isLoaded(target)
+						&& client.level.getBlockEntity(target) instanceof radiosmile.block.entity.RadioBlockEntity be) {
+					this.originalVolume = be.getVolume();
+					this.wasStandbyAtOpen = this.originalVolume <= 0.0F;
+				}
+			}
 		}
 
 		this.searchBox = new EditBox(this.font, centerX - 110, 26, 220, 18,
@@ -193,6 +248,8 @@ public class RadioScreen extends Screen {
 		this.searchBox.setHint(Component.translatable("gui.radio-smile.search"));
 		this.searchBox.setResponder(value -> {
 			this.scroll = 0;
+			this.easedScroll = 0;
+			this.targetScroll = 0;
 			this.rebuild();
 		});
 		this.addRenderableWidget(this.searchBox);
@@ -215,6 +272,7 @@ public class RadioScreen extends Screen {
 		this.volumeBottom = Math.max(this.volumeTop + 60, this.height - 38);
 
 		this.listLeft = centerX - 170;
+		// 基础右边界（无滚动条时列表的最大宽度）。滚动条可用时内容区会向左收缩 SCROLLBAR_WIDTH。
 		this.listRight = this.volumeLeft - 10;
 		this.listTop = 52;
 		this.listBottom = this.volumeBottom;
@@ -333,14 +391,19 @@ public class RadioScreen extends Screen {
 
 		this.rebuild();
 		this.requestStationsThrottled();
-		this.ensureSelectedVisible();
+		this.ensureSelectedVisible(true);
 		// 随身听界面：构造时填的是随身听自己的音量；若此刻配对连得上，
 		// 立刻改成方块的 RealVolume（否则第一帧会闪一下旧值）。
 		this.syncVolumeFromTarget();
 	}
 
-	/** 让当前选中项在滚动区域内可见（进入界面时默认高亮并滚动到它）。 */
-	private void ensureSelectedVisible() {
+	/**
+	 * 让当前选中项在滚动区域内可见（进入界面时默认高亮并滚动到它）。
+	 *
+	 * @param snap {@code true} 时直接落到目标位置（进入界面无开场滑动）；
+	 *             {@code false} 走缓动动画（键盘选台/点击选中）。
+	 */
+	private void ensureSelectedVisible(boolean snap) {
 		if (this.listBottom <= this.listTop) {
 			// 尚未布局（init 之前）：只记选择，init 末尾会重新对齐
 			return;
@@ -351,12 +414,16 @@ public class RadioScreen extends Screen {
 		}
 		int rowTop = index * ROW_STEP;
 		int view = this.listBottom - this.listTop;
-		if (rowTop < this.scroll) {
-			this.scroll = rowTop;
-		} else if (rowTop + ROW_HEIGHT > this.scroll + view) {
-			this.scroll = rowTop + ROW_HEIGHT - view;
+		if (rowTop < this.targetScroll) {
+			this.targetScroll = rowTop;
+		} else if (rowTop + ROW_HEIGHT > this.targetScroll + view) {
+			this.targetScroll = rowTop + ROW_HEIGHT - view;
 		}
-		this.scroll = clampScroll(this.scroll);
+		this.targetScroll = clampScroll(this.targetScroll);
+		if (snap) {
+			this.easedScroll = this.targetScroll;
+			this.scroll = (int) Math.round(this.targetScroll);
+		}
 	}
 
 	private int indexOf(String id) {
@@ -600,7 +667,7 @@ public class RadioScreen extends Screen {
 		}
 		this.selectedId = station;
 		this.originalStationId = station;
-		this.ensureSelectedVisible();
+		this.ensureSelectedVisible(true);
 	}
 
 	/**
@@ -746,6 +813,8 @@ public class RadioScreen extends Screen {
 			// 无方块界面（随身听等子类）：选择只登记到服务端，不订阅、不播放
 			this.onConfirmNoBlock(this.selectedId == null ? "" : this.selectedId);
 		}
+		// 确认完成：本次会话的自动唤醒已生效，后续 onClose 不再回滚
+		this.volumeChangedAndWoke = false;
 		this.onClose();
 	}
 
@@ -772,7 +841,7 @@ public class RadioScreen extends Screen {
 		}
 		this.selectedId = stationId == null ? "" : stationId;
 		this.originalStationId = this.selectedId;
-		this.ensureSelectedVisible();
+		this.ensureSelectedVisible(true);
 	}
 
 	/**
@@ -796,7 +865,11 @@ public class RadioScreen extends Screen {
 		}
 		this.shown.clear();
 		this.shown.addAll(result);
+		// 列表变短后位置要三处同步：渲染值、小数缓动值、目标值。
+		// 只同步前两个会留下一个过大的 targetScroll，下一次滚轮会被拉回去跳变。
 		this.scroll = clampScroll(this.scroll);
+		this.easedScroll = clampScroll(this.easedScroll);
+		this.targetScroll = this.scroll;
 	}
 
 	private static boolean contains(String value, String query) {
@@ -808,26 +881,52 @@ public class RadioScreen extends Screen {
 		this.renderBackground(graphics);
 		graphics.drawCenteredString(this.font, this.displayTitle(), this.width / 2, 10, 0xFFFFFF);
 
+		this.easeScroll();
 		this.renderList(graphics, mouseX, mouseY);
 		this.renderVolume(graphics);
 
 		super.render(graphics, mouseX, mouseY, partialTick);
 	}
 
+	/**
+	 * 把 {@link #scroll} 向 {@link #targetScroll} 缓动一帧。
+	 *
+	 * <p>插值按<b>真实帧间隔</b>归一（{@code 1 - e^(-speed*dt)}），帧率无关：
+	 * 60 FPS 和 144 FPS 收到同样手感。不用 {@code partialTick}——那是游戏
+	 * tick 内的插值系数，与渲染帧间隔无关。dt 设上限防切后台回来后一步跳到底。
+	 */
+	private void easeScroll() {
+		long now = System.nanoTime();
+		double dt = this.lastEaseNano == 0L ? 0.0 : (now - this.lastEaseNano) / 1.0E9;
+		this.lastEaseNano = now;
+		double diff = this.targetScroll - this.easedScroll;
+		// 拖拽滚动条期间不缓动：滑块必须与鼠标 1:1（目标值由拖拽即时落到 easedScroll）。
+		if (this.draggingScrollbar || Math.abs(diff) < 0.5) {
+			this.easedScroll = this.targetScroll;
+		} else if (dt > 0.0) {
+			double alpha = 1.0 - Math.exp(-14.0 * Math.min(dt, 0.1));
+			// 小数累积：剩余 1px 也照样逼近，不会像 int 累加那样卡死在中途。
+			this.easedScroll += diff * alpha;
+		}
+		this.easedScroll = clampScroll(this.easedScroll);
+		this.scroll = (int) Math.round(this.easedScroll);
+	}
+
 	private void renderList(GuiGraphics graphics, int mouseX, int mouseY) {
-		graphics.fill(this.listLeft - 2, this.listTop - 2, this.listRight + 2, this.listBottom + 2, 0x66000000);
+		int contentRight = effectiveListRight();
+		graphics.fill(this.listLeft - 2, this.listTop - 2, contentRight + 2, this.listBottom + 2, 0x66000000);
 
 		if (this.shown.isEmpty()) {
 			Component empty = ClientRadioData.isLoaded()
 					? Component.translatable("gui.radio-smile.empty")
 					: Component.translatable("gui.radio-smile.loading");
 			graphics.drawCenteredString(this.font, empty,
-					(this.listLeft + this.listRight) / 2, (this.listTop + this.listBottom) / 2 - 4, 0xA0A0A0);
+					(this.listLeft + contentRight) / 2, (this.listTop + this.listBottom) / 2 - 4, 0xA0A0A0);
 			this.renderScrollbar(graphics);
 			return;
 		}
 
-		graphics.enableScissor(this.listLeft, this.listTop, this.listRight, this.listBottom);
+		graphics.enableScissor(this.listLeft, this.listTop, contentRight, this.listBottom);
 		int rowTop = this.listTop - this.scroll;
 		for (int i = 0; i < this.shown.size(); i++) {
 			int top = rowTop + i * ROW_STEP;
@@ -839,13 +938,14 @@ public class RadioScreen extends Screen {
 			// 幂等，且已有足够大的图会直接返回，所以每帧调用没有代价。
 			radiosmile.client.radio.ClientIconLoader.request(station.id());
 			boolean selected = station.id().equals(this.selectedId);
-			boolean hoveredRow = mouseX >= this.listLeft && mouseX <= this.listRight
+			// 悬停高亮避开滚动条轨道：轨道不算行的一部分
+			boolean hoveredRow = mouseX >= this.listLeft && mouseX <= contentRight
 					&& mouseY >= top && mouseY < top + ROW_HEIGHT;
 			if (selected) {
-				graphics.fill(this.listLeft, top, this.listRight, top + ROW_HEIGHT, 0x884C8F4C);
+				graphics.fill(this.listLeft, top, contentRight, top + ROW_HEIGHT, 0x884C8F4C);
 				graphics.fill(this.listLeft, top, this.listLeft + 2, top + ROW_HEIGHT, 0xFF9BE09B);
 			} else if (hoveredRow) {
-				graphics.fill(this.listLeft, top, this.listRight, top + ROW_HEIGHT, 0x33FFFFFF);
+				graphics.fill(this.listLeft, top, contentRight, top + ROW_HEIGHT, 0x33FFFFFF);
 			}
 
 			int textY = top + (ROW_HEIGHT - 8) / 2;
@@ -869,8 +969,8 @@ public class RadioScreen extends Screen {
 			// 于是短文案（如 NETWORK）的右端正好压在滚动条下面，看起来像"没显示"。
 			String rate = station.displayRate();
 			int rateWidth = this.font.width(rate);
-			// 右边界 = 列表右边界 - 滚动条宽度 - 内边距
-			int rateRight = this.listRight - SCROLLBAR_WIDTH - 4;
+			// 右边界 = 当前有效内容区右边界 - 内边距
+			int rateRight = contentRight - 4;
 			int rateX = rateRight - rateWidth;
 
 			String name = station.name() == null || station.name().isBlank() ? station.id() : station.name();
@@ -890,18 +990,52 @@ public class RadioScreen extends Screen {
 		this.renderScrollbar(graphics);
 	}
 
+	/**
+	 * 右侧滚动条：右侧 6px 宽的轨道。
+	 *
+	 * <ul>
+	 *   <li>内容不可滚动：轨道灰色、滑块不画，不响应点击；</li>
+	 *   <li>内容可滚动：滑块白色，轨道灰色，两者皆可交互（类浏览器滚动条）。</li>
+	 * </ul>
+	 *
+	 * <p>渲染时预计算滑块几何，存入字段供点击/拖拽判定直接使用，避免重复计算
+	 * 且保证「看到的」就是「能点的」。
+	 */
 	private void renderScrollbar(GuiGraphics graphics) {
 		int content = this.shown.size() * ROW_STEP;
 		int view = this.listBottom - this.listTop;
-		if (content <= view || view <= 0) {
+		// 不可滚动：完全不画滚动条，内容区保持满宽（effectiveListRight = listRight）
+		if (view <= 0 || content <= view) {
+			this.scrollbarThumbTop = -1;
+			this.scrollbarThumbHeight = 0;
+			this.scrollbarTrackX = this.listRight; // 占位，不会被点中
+			this.scrollbarTrackTop = this.listTop;
+			this.scrollbarTrackBottom = this.listBottom;
 			return;
 		}
-		int trackX = this.listRight - SCROLLBAR_WIDTH;
+		// 可滚动：灰色轨道 + 白色滑块，轨道位于内容区右侧（effectiveListRight 到 listRight 之间）
+		int trackX = effectiveListRight();
 		graphics.fill(trackX, this.listTop, this.listRight, this.listBottom, 0x33FFFFFF);
 		int thumbHeight = Math.max(12, view * view / content);
 		int travel = view - thumbHeight;
-		int offset = travel * this.scroll / Math.max(1, content - view);
-		graphics.fill(trackX, this.listTop + offset, this.listRight, this.listTop + offset + thumbHeight, 0xFFB0B0B0);
+		int thumbTop;
+		if (travel <= 0) {
+			thumbTop = this.listTop;
+		} else {
+			double ratio = clampScroll(this.easedScroll) / (content - view);
+			thumbTop = this.listTop + (int) Math.round(ratio * travel);
+		}
+		graphics.fill(trackX, thumbTop, this.listRight, thumbTop + thumbHeight, 0xFFFFFFFF);
+
+		// 预计算几何存字段，供交互直接用
+		this.scrollbarTrackX = trackX;
+		this.scrollbarTrackTop = this.listTop;
+		this.scrollbarTrackBottom = this.listBottom;
+		this.scrollbarThumbTop = thumbTop;
+		this.scrollbarThumbHeight = thumbHeight;
+		this.scrollbarContent = content;
+		this.scrollbarView = view;
+		this.scrollbarTravel = travel;
 	}
 
 	private void renderVolume(GuiGraphics graphics) {
@@ -953,7 +1087,13 @@ public class RadioScreen extends Screen {
 				this.updateVolumeFromMouse(mouseY);
 				return true;
 			}
-			if (mouseX >= this.listLeft && mouseX <= this.listRight
+			// 滚动条轨道必须先于行点击命中：轨道 [listRight-W, listRight] 落在
+			// 列表区域之内，若先算行会把这次点击当成选台。
+			if (this.dragScrollbarFrom(mouseX, mouseY)) {
+				return true;
+			}
+			int contentRight = effectiveListRight();
+			if (mouseX >= this.listLeft && mouseX <= contentRight
 					&& mouseY >= this.listTop && mouseY <= this.listBottom
 					&& !this.shown.isEmpty()) {
 				int index = (int) ((mouseY - this.listTop + this.scroll) / ROW_STEP);
@@ -970,6 +1110,89 @@ public class RadioScreen extends Screen {
 	}
 
 	/**
+	 * 点击落在可滚动滚动条的轨道上：
+	 * <ul>
+	 *   <li>点在<b>滑块（白）</b>上：无反应；但按住拖动 = 严格像素级跟随鼠标Y，
+	 *       按下点即为计算原点（零延迟）。</li>
+	 *   <li>点在<b>轨道空白（灰）</b>：单击 = 翻页一屏（有动画）；
+	 *       长按 = 快速连续翻页（有动画）。</li>
+	 * </ul>
+	 *
+	 * @return 本次点击被滚动条消费
+	 */
+	private boolean dragScrollbarFrom(double mouseX, double mouseY) {
+		if (mouseX < this.scrollbarTrackX || mouseX > this.listRight
+				|| mouseY < this.scrollbarTrackTop || mouseY > this.scrollbarTrackBottom) {
+			return false;
+		}
+		if (!isScrollable()) {
+			return false;
+		}
+		// 使用渲染时预计算的几何
+		int thumbTop = this.scrollbarThumbTop;
+		int thumbHeight = this.scrollbarThumbHeight;
+		if (mouseY >= thumbTop && mouseY < thumbTop + thumbHeight) {
+			// 点在滑块上：不跳变、不吸附，记录按下现场后进入自由拖拽
+			// dragPressThumbTop 存「滑块顶端在轨道内的相对位置」(0~travel)，不是屏幕绝对坐标
+			this.draggingScrollbar = true;
+			this.dragPressMouseY = mouseY;
+			this.dragPressThumbTop = thumbTop - this.scrollbarTrackTop;
+			return true;
+		}
+		// 点在轨道空白处：翻页一屏（向鼠标方向），有动画
+		this.pageScrollToward(mouseY);
+		return true;
+	}
+
+	/** 内容高度超出可视区（滚动条处于可交互状态）。 */
+	private boolean isScrollable() {
+		return this.shown.size() * ROW_STEP > this.listBottom - this.listTop;
+	}
+
+	/** 当前列表内容区的有效右边界：可滚动时留出滚动条宽度，不可滚动时用最大宽度。 */
+	private int effectiveListRight() {
+		return isScrollable() ? this.listRight - SCROLLBAR_WIDTH : this.listRight;
+	}
+
+	/**
+	 * 滑块<b>相对拖拽</b>：把「按下以来鼠标的移动量」按比例映射到滚动位置。
+	 *
+	 * <p>按下时记录鼠标位置与滑块位置，之后滑块只跟随<b>差量</b>移动——
+	 * 按下瞬间位置不变（点在滑块上没有跳变），滑块到轨道两端即停（到头）。
+	 * 整个滑块均可自由拖动，无方向限制。
+	 */
+	private void updateScrollFromRelativeDrag(double mouseY) {
+		if (this.scrollbarTravel <= 0) {
+			return;
+		}
+		double dy = mouseY - this.dragPressMouseY;
+		double thumbTop = Math.max(0.0, Math.min(this.scrollbarTravel, this.dragPressThumbTop + dy));
+		double ratio = thumbTop / this.scrollbarTravel;
+		// 拖拽期间缓动被禁用（见 tickEase），三值同步落位保证滑块与鼠标 1:1
+		this.targetScroll = ratio * (this.scrollbarContent - this.scrollbarView);
+		this.easedScroll = this.targetScroll;
+		this.scroll = (int) Math.round(this.targetScroll);
+	}
+
+	/**
+	 * 轨道空白点击：向鼠标方向翻页一个可视区（有动画）。
+	 * 长按时由 mouseDragged 重复调用，形成快速翻页。
+	 */
+	private void pageScrollToward(double mouseY) {
+		if (this.scrollbarTravel <= 0) {
+			return;
+		}
+		int view = this.scrollbarView;
+		double thumbCenter = this.scrollbarThumbTop + this.scrollbarThumbHeight / 2.0;
+		double newScroll = (mouseY < thumbCenter)
+				? this.targetScroll - view
+				: this.targetScroll + view;
+		newScroll = Math.max(0.0, Math.min(this.scrollbarContent - view, newScroll));
+		// 有动画：只改 targetScroll，由 easeScroll 缓动过去
+		this.targetScroll = newScroll;
+	}
+
+	/**
 	 * 键盘操作：上下方向键移动选择，Enter/小键盘 Enter 确认。
 	 * 搜索框获得焦点时把按键让给输入框。
 	 */
@@ -977,6 +1200,12 @@ public class RadioScreen extends Screen {
 	public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
 		if (this.searchBox != null && this.searchBox.isFocused()) {
 			return super.keyPressed(keyCode, scanCode, modifiers);
+		}
+		// ESC = 取消：不保存未确认的音量，若本次拖动曾把待机机器唤醒则回滚回静音。
+		if (keyCode == 256) { // ESC
+			this.cancelOnClose = true;
+			this.onClose();
+			return true;
 		}
 		if (this.shown.isEmpty()) {
 			return super.keyPressed(keyCode, scanCode, modifiers);
@@ -1013,21 +1242,30 @@ public class RadioScreen extends Screen {
 		}
 		this.selectedId = this.shown.get(index).id();
 		this.selectionDirty = true;
-		this.ensureSelectedVisible();
+		this.ensureSelectedVisible(false);
 	}
 
 	@Override
 	public boolean mouseReleased(double mouseX, double mouseY, int button) {
-		if (button == 0 && this.draggingVolume) {
-			this.draggingVolume = false;
-			// 松手时补发最终音量，保证服务端拿到准确值
-			this.flushVolumeSync();
+		if (button == 0) {
+			this.draggingScrollbar = false;
+			if (this.draggingVolume) {
+				this.draggingVolume = false;
+				// 松手时补发最终音量，保证服务端拿到准确值
+				this.flushVolumeSync();
+			}
 		}
 		return super.mouseReleased(mouseX, mouseY, button);
 	}
 
 	@Override
 	public boolean mouseDragged(double mouseX, double mouseY, int button, double dragX, double dragY) {
+		// 拖拽滚动条后鼠标移出 6px 窄轨道仍然跟手：由 draggingScrollbar
+		// 状态驱动，不再校验指针是否在轨道内；松手（mouseReleased）才结束。
+		if (this.draggingScrollbar && button == 0) {
+			this.updateScrollFromRelativeDrag(mouseY);
+			return true;
+		}
 		if (this.draggingVolume && button == 0) {
 			this.updateVolumeFromMouse(mouseY);
 			return true;
@@ -1081,21 +1319,35 @@ public class RadioScreen extends Screen {
 		// 它走 {@link #sendVolumeToServer} → {@code HeadphoneAudio.refresh()}，
 		// 由耳机那条流自己的 per-key 增益生效，不能污染方块混音的全局兜底值。
 
-		// 2) 同步到服务端（节流）
-		this.syncVolumeThrottled(volume);
+		// 2) 同步到服务端（节流 + 自动唤醒）
+		// <b>拖动音量条从 0 拖到 >0 时，直接唤醒待机机器并开始订阅</b>（不用点确定）。
+		// 判据：目标音量 > 0 且方块当前实际音量 = 0（待机）。
+		boolean activate = false;
+		if (this.volumeTargetsBlock() && target != null) {
+			net.minecraft.client.Minecraft client = net.minecraft.client.Minecraft.getInstance();
+			if (client.level != null && client.level.isLoaded(target)
+					&& client.level.getBlockEntity(target) instanceof radiosmile.block.entity.RadioBlockEntity be) {
+				if (volume > 0.0F && be.getVolume() <= 0.0F) {
+					activate = true; // 从待机拖回有声 → 自动唤醒并订阅
+					this.volumeChangedAndWoke = true;
+				}
+			}
+		}
+		this.syncVolumeThrottled(volume, activate);
 	}
 
 	/** 音量同步节流：拖动时每秒最多 10 次，松手时强制补发最终值。 */
-	private void syncVolumeThrottled(float volume) {
+	private void syncVolumeThrottled(float volume, boolean activate) {
 		long now = System.currentTimeMillis();
 		if (now - this.lastVolumeSyncAt < VOLUME_SYNC_INTERVAL_MS) {
 			this.pendingVolumeSync = true;
+			this.pendingVolumeSyncActivate = activate;
 			return;
 		}
 		this.lastVolumeSyncAt = now;
 		this.pendingVolumeSync = false;
-		// 拖动中：只设设备音量，绝不把待机中的机器唤醒。
-		this.sendVolumeToServer(volume, false);
+		// 拖动中：设设备音量；如果 activate=true（从待机拖回有声）则允许唤醒。
+		this.sendVolumeToServer(volume, activate);
 	}
 
 	/**
@@ -1126,15 +1378,17 @@ public class RadioScreen extends Screen {
 		// 于是「把某台机器拧到 0（待机）之后再开关一次随身听界面」＝
 		// 把随身听自己的音量写成 0 —— 耳机那条流的增益随之变成 0，
 		// 走远、拆方块、Magiclink 全都听不到声（用户实测）。
-		// 关界面兜底同样是「只设音量」，不能把待机机器唤醒。
-		this.sendVolumeToServer(this.currentVolume, false);
+		// 关界面兜底同样是「只设音量」，不能把待机机器唤醒（activate=false）。
+		boolean activate = this.pendingVolumeSyncActivate;
+		this.pendingVolumeSyncActivate = false;
+		this.sendVolumeToServer(this.currentVolume, activate);
 	}
 
 	/**
-	 * 鼠标滚轮：在列表区域内滚动并切换选中项。
+	 * 鼠标滚轮：在列表区域内<b>纯滚动</b>，不改变选中项。
 	 *
-	 * <p>把滚轮同时用作「选择」是刻意的——收音机需要快速换台，
-	 * 单纯滚动列表还得再点一下，多一步操作。
+	 * <p>选台走点击/方向键/回车。增量是 double 累积到 {@link #targetScroll}：
+	 * 触控板一次给的小数行增量不会被 int 截掉，手感是连续的平滑滚动。
 	 */
 	@Override
 	public boolean mouseScrolled(double mouseX, double mouseY, double delta) {
@@ -1145,7 +1399,7 @@ public class RadioScreen extends Screen {
 		if (this.shown.isEmpty()) {
 			return false;
 		}
-		this.moveSelection(delta > 0 ? -1 : 1);
+		this.targetScroll = clampScroll(this.targetScroll - delta * ROW_STEP);
 		return true;
 	}
 
@@ -1156,8 +1410,39 @@ public class RadioScreen extends Screen {
 		return Math.max(0, Math.min(value, max));
 	}
 
+	/** 滚动目标的像素级边界：与 int 版同一算式，保留小数（触控板累积增量）。 */
+	private double clampScroll(double value) {
+		int content = this.shown.size() * ROW_STEP;
+		int view = this.listBottom - this.listTop;
+		double max = Math.max(0, content - view);
+		return Math.max(0.0, Math.min(value, max));
+	}
+
 	@Override
 	public void onClose() {
+		// ESC 取消：不发送待发音量、若曾唤醒则回滚回静音。
+		if (this.cancelOnClose) {
+			this.cancelOnClose = false;
+			if (this.volumeChangedAndWoke && this.volumeTargetsBlock()) {
+				net.minecraft.core.BlockPos pos = this.volumeBlockPos();
+				if (pos != null) {
+					net.minecraft.client.Minecraft client = net.minecraft.client.Minecraft.getInstance();
+					if (client.level != null && client.level.isLoaded(pos)
+							&& client.level.getBlockEntity(pos) instanceof radiosmile.block.entity.RadioBlockEntity be) {
+						// 回滚到打开时的待机状态（音量=0）
+						ClientRadioNetwork.setVolume(pos, 0.0F, false);
+						radiosmile.client.audio.ClientAudioPlayer.setVolume(pos, 0.0F);
+					}
+				}
+			}
+			// 清理待发状态，不 flush
+			this.pendingVolumeSync = false;
+			this.pendingVolumeSyncActivate = false;
+			this.volumeChangedAndWoke = false;
+			super.onClose();
+			return;
+		}
+
 		// 关闭界面时兜底再同步一次音量，避免有未发出的变更。
 		//
 		// <b>但只在真的拖过滑块时发</b>：滑块显示的是真实响度，而待机时实际增益是 0；

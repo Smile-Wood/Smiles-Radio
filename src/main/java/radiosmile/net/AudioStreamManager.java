@@ -390,18 +390,45 @@ public final class AudioStreamManager {
 		return openSource(station, 0);
 	}
 
+	/**
+	 * URL 是否<b>显式</b>声明了非 MP3 扩展名（.ogg/.flac/.wav/...）。
+	 *
+	 * <p>只看最后一个路径段的扩展名，查询串（{@code ?token=...}）不参与。
+	 * 无扩展名返回 {@code false}——格式未知不等于非 MP3，交给客户端识别。
+	 */
+	private static boolean isExplicitlyNonMp3Url(String url) {
+		if (url == null || url.isBlank()) {
+			return false;
+		}
+		String path = url;
+		int query = path.indexOf('?');
+		if (query >= 0) {
+			path = path.substring(0, query);
+		}
+		int slash = path.lastIndexOf('/');
+		String name = slash >= 0 ? path.substring(slash + 1) : path;
+		int dot = name.lastIndexOf('.');
+		if (dot < 0 || dot == name.length() - 1) {
+			return false;
+		}
+		String ext = name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+		return !ext.equals("mp3");
+	}
+
 	private static AudioSource openSource(RadioStation station, int preferredKbps) {
 		try {
 			if (station.isStreaming()) {
 				// 网络直播流无法 seek：从连上那一刻开始顺序播放。
 				//
-				// <b>但必须确认它确实是 MP3</b>：网络流是原样透传、不经过转码的，
-				// 而模组里只剩下 MP3 解码器。若服主把 .ogg 直播流地址填进来，
-				// 客户端会收到 UNKNOWN 格式、按 MP3 去解，JLayer 搜不到同步字 →
-				// 「订阅成功但完全没声音」这种最难排查的静默失败。
-				// 宁可明确拒绝并告知原因，也不要产出无声的假成功。
-				if (radiosmile.radio.AudioFormat.ofFile(station.file())
-						!= radiosmile.radio.AudioFormat.MP3) {
+				// <b>只拦「显式声明非 MP3」的地址</b>：模组里只剩 MP3 解码器，
+				// 服主把 .ogg 直播流地址填进来必须被拒绝——否则客户端按 MP3 去解，
+				// JLayer 搜不到同步字 → 「订阅成功但完全没声音」这种最难排查的静默失败。
+				//
+				// 但<b>无扩展名地址（/stream?id=123 这类）不再判格式</b>：
+				// URL 看不出格式，真正的识别在客户端首块字节（AudioFormatDetector
+				// 的 fromStreaming / OggS 拒绝）。早期这里一律要求 MP3 扩展名，
+				// 无扩展名的 MP3 流会被误拦。
+				if (isExplicitlyNonMp3Url(station.file())) {
 					SmileSRadio.LOGGER.error(
 							"网络流不是 MP3，拒绝播放（模组内已无 OGG 解码器，请改用 MP3 直播流地址）：{}",
 							station.file());

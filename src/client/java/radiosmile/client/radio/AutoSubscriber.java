@@ -158,38 +158,6 @@ public final class AutoSubscriber implements ClientModInitializer {
 	}
 
 	/**
-	 * 读取方块 NBT 里的音量并应用给混音器。
-	 *
-	 * <p>音量存在方块实体里（服务端权威值），客户端同步后可直接读到。
-	 * 若读不到（区块未加载完 / 旧存档无 BE），退回 1.0。
-	 */
-	private void applyBlockVolume(Minecraft client, net.minecraft.core.BlockPos pos) {
-		float volume;
-		try {
-			if (client.level != null
-					&& client.level.getBlockEntity(pos)
-					instanceof radiosmile.block.entity.RadioBlockEntity be) {
-				volume = be.getVolume();
-			} else {
-				// <b>读不到方块实体就什么都别写</b>。
-				//
-				// 早期这里退回 1.0 并<b>照写不误</b>，于是"读不到"被当成"音量是满的"：
-				// 只要扫描时方块实体恰好还没同步上来（刚进世界、区块重新加载），
-				// 玩家已经拖到 0 的音量就会被悄悄改回 100%，
-				// 而弱网底噪正是拿这张表算增益的——听感就是"静音了还有沙声"。
-				//
-				// 静音是玩家设定，不是可以被"读不到"覆盖的默认值：
-				// 这里宁可什么都不做，等下一轮扫描（0.5 秒后）读到真值再说。
-				return;
-			}
-		} catch (Throwable ignored) {
-			// 区块状态异常：同样不改写已有设定
-			return;
-		}
-		radiosmile.client.audio.PcmSink.INSTANCE.setVolumeFor(pos.asLong(), volume);
-	}
-
-	/**
 	 * 该频道是否是<b>网络电台</b>（http/https 流）。
 	 *
 	 * <p>判断依据是服务端随列表下发的 {@code file} 字段，
@@ -227,13 +195,13 @@ public final class AutoSubscriber implements ClientModInitializer {
 	 *
 	 * @param found 本次扫描找到的「有频道」的收音机
 	 */
-	private void logScanOnce(Map<BlockPos, String> found) {
+	private void logScanOnce(Map<BlockPos, FoundRadio> found) {
 		StringBuilder sb = new StringBuilder();
-		for (Map.Entry<BlockPos, String> entry : found.entrySet()) {
+		for (Map.Entry<BlockPos, FoundRadio> entry : found.entrySet()) {
 			if (sb.length() > 0) {
 				sb.append(", ");
 			}
-			sb.append(entry.getKey().toShortString()).append('=').append(entry.getValue());
+			sb.append(entry.getKey().toShortString()).append('=').append(entry.getValue().stationId());
 		}
 		String summary = found.size() + "|" + sb;
 		if (summary.equals(this.lastScanSummary)) {
@@ -249,9 +217,20 @@ public final class AutoSubscriber implements ClientModInitializer {
 				found.size(), sb, ClientRadioData.isLoaded());
 	}
 
+	/**
+	 * 一次扫描结果里的一台收音机：频道 id + 音量。
+	 *
+	 * <p>扫描主循环里已经拿到了方块实体，把 {@code station}/{@code volume} 一起带下去，
+	 * 后面的订阅/故障判定就<b>不用再查一遍 {@code getBlockEntity()}</b>——
+	 * 早期一轮扫描每台要查 4 次（扫描 + 音量同步 + 两处「方块还在」判定），
+	 * 现在一轮只查 1 次。
+	 */
+	private record FoundRadio(String stationId, float volume) {
+	}
+
 	private void scanAndSync(Minecraft client) {
 		BlockPos playerPos = client.player.blockPosition();
-		Map<BlockPos, String> found = new HashMap<>();
+		Map<BlockPos, FoundRadio> found = new HashMap<>();
 
 		int chunkRadius = (SCAN_RADIUS + 15) / 16;
 		int pcx = playerPos.getX() >> 4;
@@ -275,22 +254,24 @@ public final class AutoSubscriber implements ClientModInitializer {
 					if (playerPos.distSqr(pos) > (double) SCAN_RADIUS * SCAN_RADIUS) {
 						continue;
 					}
-					// <b>音量 0 = 待机：不订阅。</b>
-					//
-					// 机器还留着频道，但没人听得见——继续收流只是白占带宽与解码器。
-					// 这里<b>故意不放进 found</b>：
-					//   - 下面的故障判定不会为它点亮红灯（静音不是故障）；
-					//   - 末尾的「消失即退订」会把它已有的订阅拆掉一次，
-					//     之后 {@code subscribed} 里也不再记它，不会反复发退订包。
-					// 音量被拧回来时它会重新出现在 found 里，走正常的「新订阅」路径。
-					//
-					// 混音器仍然要拿到 0：那是「这台机器现在是静音的」这条事实，
-					// 与「要不要收流」是两回事。
-					if (be.getVolume() <= 0.0F) {
-						this.applyBlockVolume(client, pos);
-						continue;
-					}
-					found.put(pos.immutable(), station);
+				// <b>音量 0 = 待机：不订阅。</b>
+				//
+				// 机器还留着频道，但没人听得见——继续收流只是白占带宽与解码器。
+				// 这里<b>故意不放进 found</b>：
+				//   - 下面的故障判定不会为它点亮红灯（静音不是故障）；
+				//   - 末尾的「消失即退订」会把它已有的订阅拆掉一次，
+				//     之后 {@code subscribed} 里也不再记它，不会反复发退订包。
+				// 音量被拧回来时它会重新出现在 found 里，走正常的「新订阅」路径。
+				//
+				// 混音器仍然要拿到 0：那是「这台机器现在是静音的」这条事实，
+				// 与「要不要收流」是两回事。
+				// 音量这里已经拿到手了，直接写混音器，不再多查一次方块实体。
+				float volume = be.getVolume();
+				if (volume <= 0.0F) {
+					radiosmile.client.audio.PcmSink.INSTANCE.setVolumeFor(pos.asLong(), volume);
+					continue;
+				}
+				found.put(entry.getKey(), new FoundRadio(station, volume));
 				}
 			}
 		}
@@ -300,7 +281,7 @@ public final class AutoSubscriber implements ClientModInitializer {
 		this.logScanOnce(found);
 
 		// 新增 / 频道变化 / <b>播放已中断</b> 的：重新订阅
-		for (Map.Entry<BlockPos, String> entry : found.entrySet()) {
+		for (Map.Entry<BlockPos, FoundRadio> entry : found.entrySet()) {
 			// <b>每次扫描都同步一次方块音量</b>，不能只在订阅时抓一次快照。
 			//
 			// 音量存在方块 NBT 里，客户端只有主动去读才知道当前值。
@@ -309,14 +290,26 @@ public final class AutoSubscriber implements ClientModInitializer {
 			// 这就是「不打开 UI 就不受收音机音量控制」的根因。
 			//
 			// 每 10 tick（0.5 秒）读一个 float 字段，开销可忽略。
-			this.applyBlockVolume(client, entry.getKey());
+			// 音量在扫描循环里已经随 found 带下来了，直接写混音器即可。
+			radiosmile.client.audio.PcmSink.INSTANCE.setVolumeFor(
+					entry.getKey().asLong(), entry.getValue().volume());
 
+			String stationId = entry.getValue().stationId();
 			String previous = this.subscribed.get(entry.getKey());
-			boolean isNew = previous == null || !previous.equals(entry.getValue());
+			boolean isNew = previous == null || !previous.equals(stationId);
 			// <b>流对象根本不存在</b>：这不是"网络抖动"，而是本机这边没有这条订阅
 			// （刚进世界、区块重新加载、服务端清理过订阅等）。
 			// 只有这种情况才需要向服务端发起订阅。
-			boolean notStreaming = !isNew && !ClientAudioPlayer.isStreaming(entry.getKey());
+			//
+			// <b>网络电台特殊：订阅 OK 后 startStreamFeed 会立即创建 StreamFeed 放入 FEEDS
+			// 并启动拉流线程</b>，但 STREAMS（解码器）要等第一块数据到达才创建——
+			// 两者之间有约 1 秒"连上游、等首块"的间隙。若只查 STREAMS，会在这个
+			// 间隙里误判为"订阅缺失"并重发订阅（日志会刷"订阅缺失，重新建立"）。
+			// 所以这里<b>同时查 FEEDS 和 STREAMS</b>：只要拉流任务在跑（FEEDS 里有）
+			// 或解码器已存在（STREAMS 里有），就不算缺失。
+			boolean notStreaming = !isNew
+					&& !radiosmile.client.audio.ClientAudioPlayer.isStreaming(entry.getKey())
+					&& !radiosmile.client.audio.ClientAudioPlayer.hasFeedTask(entry.getKey());
 			// <b>流僵住</b>：流对象还在，但很久没收到数据。
 			//
 			// <b>这不算"要重订阅"，只是"要显示故障"</b>——这是本轮最重要的语义区分：
@@ -346,15 +339,15 @@ public final class AutoSubscriber implements ClientModInitializer {
 					.getOrDefault(entry.getKey(), 0L) >= retryInterval;
 			if (isNew || (notStreaming && canRetry)) {
 				if (isNew) {
-					SmileSRadio.LOGGER.info("[自动订阅] 开始接收 {} @{}", entry.getValue(), entry.getKey());
+					SmileSRadio.LOGGER.info("[自动订阅] 开始接收 {} @{}", stationId, entry.getKey());
 				} else if (!this.retryLogged.contains(entry.getKey())) {
 					// 同一方块在一次故障里只报一次。
 					this.retryLogged.add(entry.getKey());
 					SmileSRadio.LOGGER.warn("[自动订阅] 订阅缺失，重新建立 {} @{}",
-							entry.getValue(), entry.getKey());
+							stationId, entry.getKey());
 				}
 				this.lastResubscribeAt.put(entry.getKey(), now);
-				ClientRadioNetwork.subscribeAudio(entry.getKey(), entry.getValue());
+				ClientRadioNetwork.subscribeAudio(entry.getKey(), stationId);
 			} else if (warming && !isNew && canRetry
 					&& ClientAudioPlayer.isStreaming(entry.getKey())
 					&& now - this.joinedAt > COLD_SILENCE_MILLIS
@@ -374,7 +367,7 @@ public final class AutoSubscriber implements ClientModInitializer {
 				this.lastResubscribeAt.put(entry.getKey(), now);
 				SmileSRadio.LOGGER.warn(
 						"[自动订阅] {} 有数据但一帧都没解出来，重建解码器（第 {}/{} 次）@{}",
-						entry.getValue(), kicks, MAX_COLD_KICKS, entry.getKey());
+						stationId, kicks, MAX_COLD_KICKS, entry.getKey());
 				ClientAudioPlayer.restartStream(entry.getKey());
 			}
 			// 数据超时：点亮红灯 + 屏幕 NOSIGNAL，让玩家知道「不是设备坏了，是没信号」。
@@ -419,11 +412,12 @@ public final class AutoSubscriber implements ClientModInitializer {
 			// 现在进服会主动请求列表（见 AudioLifecycleHooks），
 			// 并且这里再加一道保险：<b>未加载时不作任何未知判定</b>。
 			boolean stationListKnown = ClientRadioData.isLoaded();
-			// 同样要求方块实体还在（理由见下面 stale 处的说明）
-			boolean blockPresent = client.level != null
-					&& client.level.getBlockEntity(entry.getKey()) instanceof RadioBlockEntity;
+			// 同样要求方块实体还在（理由见下面 stale 处的说明）。
+			// entry 本身就来自本轮 found（扫描时方块实体还活着），
+			// 用 containsKey 判定即可，不再重查一遍 getBlockEntity()。
+			boolean blockPresent = found.containsKey(entry.getKey());
 			boolean unknownStation = stationListKnown && blockPresent
-					&& ClientRadioData.findStation(entry.getValue()) == null;
+					&& ClientRadioData.findStation(stationId) == null;
 			if (unknownStation) {
 				// 未知频道：直接点亮 + 持续噪音（不再等 8 秒超时窗口，它注定不会好）
 				ClientRadioNetwork.markLocalFault(entry.getKey(),
@@ -440,10 +434,9 @@ public final class AutoSubscriber implements ClientModInitializer {
 			//
 			// 判据用"方块实体是否还在"，而不是等退订扫描：两者之间有一两 tick 的窗口，
 			// 足够让一次假故障冒出来。
-			boolean blockStillPresent = client.level != null
-					&& client.level.getBlockEntity(entry.getKey())
-							instanceof RadioBlockEntity;
-			if (stale && blockStillPresent && isStreamingStation(entry.getValue())) {
+			// 与 blockPresent 同理：本轮 found 里还在就视为在场，不再重查方块实体。
+			boolean blockStillPresent = found.containsKey(entry.getKey());
+			if (stale && blockStillPresent && isStreamingStation(stationId)) {
 				ClientRadioNetwork.markLocalFault(entry.getKey(),
 						radiosmile.net.AudioStatus.TIMEOUT);
 				// 本地判定为故障：告诉混音器"这是明确故障，不必等本流出过声就可以响"。
@@ -511,6 +504,8 @@ public final class AutoSubscriber implements ClientModInitializer {
 		}
 
 		this.subscribed.clear();
-		this.subscribed.putAll(found);
+		for (Map.Entry<BlockPos, FoundRadio> entry : found.entrySet()) {
+			this.subscribed.put(entry.getKey(), entry.getValue().stationId());
+		}
 	}
 }

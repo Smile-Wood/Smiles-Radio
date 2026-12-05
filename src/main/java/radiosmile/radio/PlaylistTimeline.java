@@ -267,11 +267,11 @@ public final class PlaylistTimeline {
 	/**
 	 * 是否为 MP3（时间轴唯一接受的格式）。
 	 *
-	 * <p>判定统一走 {@link AudioTranscoder#extensionOf}：普通文件看扩展名，
-	 * 远程缓存的 {@code <id>.tmp} 按内容魔数识别——扩展名解析只应有一处实现。
+	 * <p>判定统一走 {@link AudioFormatDetector#isPlayableMp3}：普通文件看扩展名，
+	 * 远程缓存的 {@code <id>.tmp} 按内容魔数识别——格式判定只应有一处实现。
 	 */
 	private static boolean isMp3(Path file) {
-		return file != null && "mp3".equals(AudioTranscoder.extensionOf(file));
+		return AudioFormatDetector.isPlayableMp3(file);
 	}
 
 	/**
@@ -368,7 +368,7 @@ public final class PlaylistTimeline {
 	 * <p>因此：<b>任何消费 {@link #fileAt(int, int)} 的代码都必须先检查
 	 * {@link #isPlayableAt(int, int)}</b>，否则会把不可播文件直接推给客户端。
 	 */
-	private static Path streamFileOf(Path source) {
+	static Path streamFileOf(Path source) {
 		// 本身就是 MP3 就不必算整文件哈希去查缓存。
 		// isMp3 已改走 AudioTranscoder.extensionOf：远程缓存的 <id>.tmp
 		// 按内容魔数识别，MP3 内容直接原生推流（省一次无谓的重编码）。

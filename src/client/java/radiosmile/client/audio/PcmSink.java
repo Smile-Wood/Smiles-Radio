@@ -120,12 +120,9 @@ public final class PcmSink {
 	 * 连续 3 秒全是 0 就把当时的现场打出来。低频（30 秒一条），不刷屏。
 	 */
 	private volatile long silentOutputSince;
-	/** 上一次打「输出自检」告警的时刻（节流）。 */
-	private long lastSilentOutputLogAt;
 	/** 自检采样计数：每约 0.5 秒真正检查一次，避免每块都遍历音源。 */
 	private int healthTick;
-	/** 声卡写入失败计数与上次告警时刻（失败原本只有 DEBUG，等于看不见）。 */
-	private long lastWriteFailureLogAt;
+	/** 声卡写入失败计数（告警限流见 {@link radiosmile.util.RateLimiter}）。 */
 	private int writeFailures;
 
 	/**
@@ -657,6 +654,32 @@ public final class PcmSink {
 		SourceBuffer buffer = this.sources.computeIfAbsent(blockPos, k -> new SourceBuffer());
 		// 上限用「本音源自己的抖动目标」算，且放到锁外（读配置不该占着混音器的锁）
 		int maxFloats = this.maxBufferedFloats();
+		// 低水位同样要在锁外算好（读配置不进锁）：溢出时把缓冲一次性拉回到这里。
+		int watermarkFloats = (this.jitterTargetFrames() + OUT_RATE / 2) * OUT_CHANNELS;
+		// <b>入库前的背压等待（对齐 ffplay 的队列流控）</b>。
+		//
+		// ffplay 的 read_thread 在包队列攒够（>1 秒时长）后只是<b>等待消费者腾出空间</b>，
+		// 永远不丢数据；突发型 CDN 建连瞬间灌进来的积压由队列本身吸收。
+		// 这一层与之对应：缓冲深过「抖动目标 + 500ms」水位时，解码线程先小睡等混音器
+		// 消耗——解码暂停 → MP3 管道写满阻塞 → 拉流线程的 socket 读阻塞
+		// → TCP 背压一路传回 CDN。数据一个字节都不丢，只是晚点入库。
+		//
+		// 之前没有这一层：拉流线程的节流检查与入库之间隔着「一次 16KB 读取在 64kbps 台
+		// 解出约 2 秒音频」的距离，检查通过后一次入库仍能直接顶穿溢出上限——
+		// 这就是「别的网络台偶发溢出」的残余来源（检查点粒度太粗）。
+		//
+		// 等待有 2 秒期限：超过就走下面的兜底丢弃，不会因混音器停滞而永久卡住解码线程
+		// （静音/停台路径都会清缓冲，正常情况下到不了期限）。
+		long backpressureDeadline = System.currentTimeMillis() + 2000L;
+		while (this.bufferedMillis(blockPos) > this.ingestWatermarkMillis()
+				&& System.currentTimeMillis() < backpressureDeadline) {
+			try {
+				Thread.sleep(5L);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				return;
+			}
+		}
 		synchronized (this.lock) {
 			// 限制积压上限：抖动目标 + 2 秒余量（按<b>本音源自身</b>的长度算）。
 			//
@@ -669,26 +692,35 @@ public final class PcmSink {
 			// 错误拼接，听感就是「声音有但顺序全乱」。正确做法是丢弃整段旧数据，
 			// 保留近期连续的内容（见 HANDOVER 第七节第 7 条）。
 			if (buffer.length + converted.length > maxFloats) {
+				// <b>丢弃量拉到低水位，而不是只丢「刚好放得下」的那一点</b>。
+				//
+				// 只丢最小溢出量的 bug：供给速率 == 消费速率（实时流都如此）时，
+				// 缓冲一旦顶到上限就<b>永远排不掉</b>——每个新块都溢出、每块都丢
+				// 20ms，听感是持续的碎片跳动，而且播放位置永远落后直播 3 秒。
+				// 实测案例：蜻蜓 FM 直播 CDN 建连瞬间突发下发数秒积压数据，
+				// 客户端 1 秒内顶满上限，之后持续丢块。
+				//
+				// 丢到低水位（抖动目标 + 500ms）则一次性解决：
+				// 混音器存量仍远高于起播需求，同时腾出约 1.5 秒余量吸收后续突发；
+				// 播放位置也同步追回，延迟不再钉死在上限。
 				int overflow = buffer.length + converted.length - maxFloats;
+				int dropFloats = Math.max(overflow, buffer.length - watermarkFloats);
 				// 向上取整到整帧边界，保证不会切在采样中间
-				int dropFloats = Math.min(buffer.length,
-						((overflow + OUT_CHANNELS - 1) / OUT_CHANNELS) * OUT_CHANNELS);
+				dropFloats = Math.min(buffer.length,
+						((dropFloats + OUT_CHANNELS - 1) / OUT_CHANNELS) * OUT_CHANNELS);
 				buffer.dropFront(dropFloats);
 				// <b>丢弃必须留痕</b>：这里丢掉的是<b>最旧</b>的音频，
 				// 听感是「一长串音频突然少了一块、后面的接上来」——不会报错、不会静音，
 				// 只会让人觉得"音质怪"。历史上这个症状被反复误判成解码/网络问题，
 				// 因为没有日志可查。
 				//
-				// <p>真正该触发它的场景极少（服务端配速严重过快，或客户端长时间卡住）。
-				// 一旦出现就说明<b>上游供数比声卡消费快</b>，属于 QoS 异常，必须能看见。
-				// 限流到每 5 秒最多一条，避免故障时刷屏。
-				long nowMs = System.currentTimeMillis();
-				if (nowMs - this.lastOverflowLogAt > 5000L) {
-					this.lastOverflowLogAt = nowMs;
+				// <p>限流到每 5 秒最多一条，避免故障时刷屏。
+				if (radiosmile.util.RateLimiter.shouldLog("PcmSink.overflow", 5000L)) {
 					SmileSRadio.LOGGER.warn(
-							"抖动缓冲溢出，丢弃 {} ms 最旧音频（缓冲上限 {} ms）——"
-									+ "通常意味着服务端发送速率高于实时播放速率",
+							"抖动缓冲溢出，一次性丢弃 {} ms 最旧音频（回落到低水位 {} ms，上限 {} ms）"
+									+ "——上游供数快于实时播放速率（直播源建连突发属正常现象）",
 							Math.round(dropFloats / (float) OUT_CHANNELS / OUT_RATE * 1000),
+							Math.round(watermarkFloats / (float) OUT_CHANNELS / OUT_RATE * 1000),
 							Math.round(maxFloats / (float) OUT_CHANNELS / OUT_RATE * 1000));
 				}
 			}
@@ -714,6 +746,37 @@ public final class PcmSink {
 			}
 			return (int) ((long) buffer.length / OUT_CHANNELS * 1000L / OUT_RATE);
 		}
+	}
+
+	/** 抖动缓冲稳态目标（毫秒），供拉流节流判据使用。 */
+	public int jitterTargetMillis() {
+		return this.jitterTargetFrames() * 1000 / OUT_RATE;
+	}
+
+	/**
+	 * 拉流节流与入库背压<b>共用</b>的水位（毫秒）：抖动目标 + 500ms。
+	 *
+	 * <p>两处必须同源：拉流线程在这个水位停读，解码入库在这个水位等待，
+	 * 上下游对「多深算太深」的认知一致，缓冲才能稳定悬在目标附近。
+	 */
+	private int ingestWatermarkMillis() {
+		return this.jitterTargetMillis() + 500;
+	}
+
+	/**
+	 * 拉流线程的节流判据：该方块缓冲是否已到「可以停一拍」的水位。
+	 *
+	 * <p>客户端直连的直播源（CDN）在<b>建连或断流恢复</b>的瞬间会突发下发积压数据，
+	 * 速率远高于实时；拉流线程若照单全收，抖动缓冲会直接顶到溢出上限，
+	 * 之后供给与消费同为实时速率，这份积压<b>永远排不掉</b>——每个新块都触发丢弃。
+	 * 实测案例：蜻蜓 FM 直播流建连后 1 秒内顶满 3 秒缓冲。
+	 *
+	 * <p>水位取「抖动目标 + 500ms」（与溢出低水位同源）：到水位返回 {@code true}，
+	 * 拉流线程停读几十毫秒——TCP 背压会把多余数据留在 CDN 侧，
+	 * 拉流速率自动贴合实时播放速率，缓冲稳定在目标附近而不是钉死在上限。
+	 */
+	public boolean shouldThrottleIngest(long blockPos) {
+		return this.bufferedMillis(blockPos) > this.ingestWatermarkMillis();
 	}
 
 	/** 采样率/声道转换。 */
@@ -1633,9 +1696,8 @@ public final class PcmSink {
 			// 所以留一条限流日志，下次再有人说"静音了还有底噪"能直接定位。
 			pan = new float[]{center, center};
 			gain = this.blockVolume * FALLBACK_DISTANCE_GAIN;
-			long nowMs = System.currentTimeMillis();
-			if (gain > 0.0001F && nowMs - this.lastNoAnchorLogAt > 5000L) {
-				this.lastNoAnchorLogAt = nowMs;
+			// 限流放在 gain > 0 分支内部：混音热路径上不该每帧都做字符串常量查找。
+			if (gain > 0.0001F && radiosmile.util.RateLimiter.shouldLog("PcmSink.noAnchor", 5000L)) {
 				SmileSRadio.LOGGER.info(
 						"底噪没有归属方块，按最近一次设定的音量 {} 播放（当前底噪增益 {}）",
 						this.blockVolume, gain);
@@ -1654,14 +1716,6 @@ public final class PcmSink {
 	 * （48 格可听边界的中间），是一个不会冒犯人的折中。
 	 */
 	private static final float FALLBACK_DISTANCE_GAIN = 0.6F;
-
-	/**
-	 * 「底噪没有归属方块」这条日志的限流时刻。
-	 *
-	 * <p>只有混音线程读写，不需要同步。正常情况下永远不会打出来——
-	 * 一旦出现，说明有条起播路径漏了 {@code setNetworkNoiseSource()}。
-	 */
-	private long lastNoAnchorLogAt;
 
 	/**
 	 * 把单声道样本按增益与声像叠加到交错立体声混音缓冲。
@@ -2370,8 +2424,6 @@ public final class PcmSink {
 	 * 太小会被直播流的正常块抖动误触发，太大会让真断线迟迟不提示。
 	 */
 	private static final int UNDERRUN_ALERT_BLOCKS = 8;
-	/** 上次打印「缓冲溢出」告警的时刻，用于限流（每次溢出都打会刷屏）。 */
-	private volatile long lastOverflowLogAt;
 
 	/** 当前已连续欠载的块数。 */
 	private int consecutiveUnderruns;
@@ -2450,11 +2502,9 @@ public final class PcmSink {
 	 */
 	private void noteWriteFailure(Exception e) {
 		this.writeFailures++;
-		long now = System.currentTimeMillis();
-		if (now - this.lastWriteFailureLogAt < 10000L) {
+		if (!radiosmile.util.RateLimiter.shouldLog("PcmSink.writeFail", 10000L)) {
 			return;
 		}
-		this.lastWriteFailureLogAt = now;
 		SmileSRadio.LOGGER.warn("写入声卡失败（累计 {} 次）：{} —— 若持续出现，通常是音频设备被其它程序独占或已拔出",
 				this.writeFailures, e.toString());
 	}
@@ -2491,10 +2541,10 @@ public final class PcmSink {
 			this.silentOutputSince = now;
 			return;
 		}
-		if (now - this.silentOutputSince < 3000L || now - this.lastSilentOutputLogAt < 30000L) {
+		if (now - this.silentOutputSince < 3000L
+				|| !radiosmile.util.RateLimiter.shouldLog("PcmSink.silentOut", 30000L)) {
 			return;
 		}
-		this.lastSilentOutputLogAt = now;
 		SmileSRadio.LOGGER.warn("输出自检：玩家在等声音，但声卡连续 3 秒全是静音 —— {}",
 				this.describeSilence());
 	}

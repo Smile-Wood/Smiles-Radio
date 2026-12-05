@@ -111,7 +111,11 @@ public final class ClientAudioPlayer {
 	 */
 	public static void setPendingMetadata(long skipMillis) {
 		pendingSkipMillis = Math.max(0L, skipMillis);
-		SmileSRadio.LOGGER.debug("握手元数据: 跳过={} ms（客户端只解 MP3）", pendingSkipMillis);
+		// 这条 debug 早期没有限流，每次订阅确认都打一条；换成统一限流后
+		// 正常换台不受影响（间隔远大于 5 秒），只有故障场景的反复重订阅会被压掉。
+		if (radiosmile.util.RateLimiter.shouldLog("CliAudio.handshake", 5000L)) {
+			SmileSRadio.LOGGER.debug("握手元数据: 跳过={} ms（客户端只解 MP3）", pendingSkipMillis);
+		}
 	}
 
 	/** 由网络线程调用：只入队，立即返回，不阻塞渲染。 */
@@ -269,11 +273,7 @@ public final class ClientAudioPlayer {
 	 *
 	 * <p><b>不能只看开头几个字节</b>：服务端是按固定字节数切块推送的，
 	 * 首块很可能从 MP3 帧中间开始（实测该电台首块前 31 字节是流首部填充，
-	 * 之后才是第一个帧同步）。因此这里在前若干字节内扫描特征：
-	 * <ul>
-	 *   <li>{@code ID3} 标签 → MP3</li>
-	 *   <li>{@code 0xFF 0xEx} 且后随合法的比特率/采样率索引 → MP3 帧同步</li>
-	 * </ul>
+	 * 之后才是第一个帧同步）。因此这里在前若干字节内扫描特征。
 	 * 判不出来时返回 UNKNOWN，由调用方按 MP3 处理——JLayer 会逐帧搜索同步字，
 	 * 首块的错位字节会被丢弃，不会导致整个流失败。
 	 *
@@ -284,29 +284,15 @@ public final class ClientAudioPlayer {
 	 * <p><b>这里永远不会返回 OGG</b>：OGG 解码链路已从客户端删除，
 	 * 返回一个没人能处理的值只会让调用方白白重建一次解码器。
 	 * 真正的 OGG 拒绝在 {@link #looksLikeOgg(byte[])} 里做，那里只返回布尔值、
-	 * 不引用任何格式枚举，因此服务端删掉 OGG 枚举值之后本类仍然能编译。
+	 * 不引用任何格式枚举。
+	 *
+	 * <p><b>实现已收口到 {@link AudioFormatDetector#fromStreaming(byte[])}</b>：
+	 * 扫描口径（2KB、ID3 + 严格帧同步）与原实现一致。
 	 */
 	private static radiosmile.radio.AudioFormat guess(byte[] data) {
-		if (data == null || data.length < 4) {
-			return radiosmile.radio.AudioFormat.UNKNOWN;
-		}
-		// 注意：这里刻意<b>不识别 OGG</b>。识别出来也没有解码器可用，反而要走一遍重建。
-		// 真正的 OGG 拒绝在 looksLikeOgg() 里做，那里只返回布尔值、不涉及格式枚举。
-		int scan = Math.min(data.length - 4, 2048);
-		for (int i = 0; i < scan; i++) {
-			if (data[i] == 'I' && data[i + 1] == 'D' && data[i + 2] == '3') {
-				return radiosmile.radio.AudioFormat.MP3;
-			}
-			if ((data[i] & 0xFF) == 0xFF && (data[i + 1] & 0xE0) == 0xE0) {
-				int h2 = data[i + 2] & 0xFF;
-				int bitrateIndex = (h2 >> 4) & 0x0F;
-				int sampleRateIndex = (h2 >> 2) & 0x03;
-				if (bitrateIndex != 0 && bitrateIndex != 15 && sampleRateIndex != 3) {
-					return radiosmile.radio.AudioFormat.MP3;
-				}
-			}
-		}
-		return radiosmile.radio.AudioFormat.UNKNOWN;
+		// 注意：fromStreaming 刻意<b>不识别 OGG</b>。识别出来也没有解码器可用，
+		// 反而要走一遍重建；真正的 OGG 拒绝在 looksLikeOgg() 里做。
+		return radiosmile.radio.AudioFormatDetector.fromStreaming(data);
 	}
 
 	/**
@@ -318,23 +304,11 @@ public final class ClientAudioPlayer {
 	 * 表现是「完全没有声音，日志里也看不出原因」。
 	 * 这里主动认出来并明确拒绝，比让解码器静默空转有用得多。
 	 *
-	 * <p><b>只用字节魔数、不引用格式枚举</b>：服务端那边 OGG 枚举值已删除，
-	 * 客户端若还引用它就会编译失败；布尔判定没有这个耦合。
+	 * <p><b>实现已收口到 {@link AudioFormatDetector#looksLikeOgg(byte[])}</b>：
+	 * 扫描口径（8KB、整块扫 OggS）与原实现一致。
 	 */
 	private static boolean looksLikeOgg(byte[] data) {
-		if (data == null || data.length < 4) {
-			return false;
-		}
-		// 首块可能正好切在 OGG 页中间，页头不一定在最前面，所以要扫完整个块
-		// （服务端单块上限 8KB，只在建流时扫一次，开销可忽略）。
-		// MP3 压缩数据里偶然出现 "OggS" 这 4 个字节的概率约 1/2^32，可以不管。
-		int scan = Math.min(data.length - 4, 1 << 13);
-		for (int i = 0; i < scan; i++) {
-			if (data[i] == 'O' && data[i + 1] == 'g' && data[i + 2] == 'g' && data[i + 3] == 'S') {
-				return true;
-			}
-		}
-		return false;
+		return radiosmile.radio.AudioFormatDetector.looksLikeOgg(data);
 	}
 
 
@@ -845,13 +819,29 @@ public final class ClientAudioPlayer {
 	}
 
 	/**
-	 * 某个方块当前是否真正在接收音频流。
+	 * 某个方块当前是否真正在接收音频流（解码器已建立、能解出帧）。
 	 *
 	 * <p>用于自动订阅判断「是否已中断」：服务端可能因走远/换台主动停推，
 	 * 但客户端记录还停留在「已订阅」，需要据此重新发起订阅。
 	 */
 	public static boolean isStreaming(BlockPos pos) {
 		return STREAMS.containsKey(pos.asLong());
+	}
+
+	/**
+	 * 该方块当前是否有拉流任务正在跑（{@link #FEEDS} 里有条目且线程存活）。
+	 *
+	 * <p>配合 {@link #isStreaming} 用于 AutoSubscriber：网络电台订阅 OK 后
+	 * {@link #startStreamFeed} 立即创建 StreamFeed 放入 FEEDS、启动拉流线程，
+	 * 但 STREAMS（解码器）要等第一块数据到达才创建——两者之间有约 1 秒
+	 * "连上游、等首块"的间隙。只查 STREAMS 会在这个间隙误判为"订阅缺失"。
+	 */
+	public static boolean hasFeedTask(BlockPos pos) {
+		if (pos == null) {
+			return false;
+		}
+		StreamFeed feed = FEEDS.get(pos.asLong());
+		return feed != null && feed.thread.isAlive();
 	}
 
 	/**
@@ -1158,8 +1148,24 @@ public final class ClientAudioPlayer {
 			radiosmile.radio.StreamAudioSource source =
 					new radiosmile.radio.StreamAudioSource(this.url);
 			try {
-				while (!this.stopped) {
-					byte[] data = source.read(16384);
+			while (!this.stopped) {
+				// <b>按缓冲水位节流拉流</b>：直播 CDN 在建连/断流恢复瞬间会突发下发
+				// 积压数据（实测蜻蜓 FM：1 秒内灌满 3 秒抖动缓冲）。这里缓冲到水位
+				// 就停读 50ms，让播放先追一段——TCP 背压把多余数据留在 CDN 侧，
+				// 拉流速率贴合实时，缓冲稳定在抖动目标附近而不是钉死在溢出上限。
+				// （此前注释写「不需要配速」只对严格实时的上游成立，对突发型 CDN 不成立。）
+				//
+				// <b>读取粒度对齐 ffplay 的「逐包」口径</b>：16KB 在 64kbps 台能解出
+				// 约 2 秒音频，一次入库就能顶穿节流点与溢出上限之间 1.5 秒的余量
+				// （「别的台偶发溢出」的残余来源）。4096 字节 ≈ 最多半秒音频，
+				// 单次入库的过冲被压进余量之内；真正的深度突发由
+				// PcmSink#offer 的入库背压等待兜住。ffplay 也是这个思路：
+				// 队列上限（15MB）远大于单次读取（一个包），溢出在结构上不可能。
+				if (PcmSink.INSTANCE.shouldThrottleIngest(this.pos.asLong())) {
+					Thread.sleep(50L);
+					continue;
+				}
+				byte[] data = source.read(4096);
 					if (data == null) {
 						// 订阅被主动关闭（close 后 read 返回 null）
 						break;
@@ -1313,10 +1319,24 @@ public final class ClientAudioPlayer {
 				data = java.util.Arrays.copyOfRange(data, start, data.length);
 			}
 		}
-		if (!stream.feed(radiosmile.radio.AudioFormat.MP3, data)) {
+		// 格式不再硬编码 MP3：显式 .mp3 的 URL 直接声明 MP3；
+		// 无扩展名（/stream?id=123 这类）与其它扩展名传 UNKNOWN，
+		// 让 Stream#feed 的内容兜底（fromStreaming + OggS 拒绝）有机会跑——
+		// 硬编码 MP3 时兜底永远不执行，扩展名说谎的流只能靠 looksLikeOgg 撞运气。
+		if (!stream.feed(formatOfStreamUrl(feed.url), data)) {
 			// 数据不可解码：保留 rejected 流（防止重建风暴），只把混音器里的残留清掉
 			PcmSink.INSTANCE.removeSource(key);
 		}
+	}
+
+	/**
+	 * 从流 URL 推断格式声明：显式 {@code .mp3} → MP3（跳过内容猜测）；
+	 * 其余（无扩展名 / 其它扩展名）→ UNKNOWN，交给首块内容兜底。
+	 */
+	private static radiosmile.radio.AudioFormat formatOfStreamUrl(String url) {
+		return radiosmile.radio.AudioFormat.ofFile(url) == radiosmile.radio.AudioFormat.MP3
+				? radiosmile.radio.AudioFormat.MP3
+				: radiosmile.radio.AudioFormat.UNKNOWN;
 	}
 
 

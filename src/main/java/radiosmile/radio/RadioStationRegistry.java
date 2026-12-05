@@ -66,21 +66,6 @@ public final class RadioStationRegistry {
 	private static final String EXAMPLE_ASSETS_DIR = "example";
 	/** 顶层频道列表的键名。写进用户文件，故用英文、不翻译。 */
 	private static final String STATIONS_KEY = "stations";
-	/** 顶层 {@code stations} 的说明文字键名（下划线开头 = 给人看的注释，不会被当成配置读）。 */
-	private static final String DESC_STATIONS_KEY = "_说明_stations";
-	/**
-	 * 顶层 {@code stations} 的说明文字。
-	 *
-	 * <p>提成常量是因为 {@link #writeDefaultIndex}（整份新建）与
-	 * {@link #addDefaultStations}（加载时补缺失）要写同一段话：
-	 * 这两条路径对用户是同一件事，分散成两份字面量迟早会不一致。
-	 */
-	private static final String DESC_STATIONS =
-		"电台列表：每个元素是一个频道，至少要有 id（频道标识，同一文件内不能重复）"
-		+ "与 file（audio/ 下的文件名、子目录、.txt 播放列表，或 http 直播地址）。"
-		+ "mode 决定播放方式：block/false/0 单曲循环，sequence/loop/true/1 按列表顺序循环，"
-		+ "random 随机播放（各客户端听到的顺序一致）；rate 只影响列表右侧显示的频率档位。"
-		+ "id 为 " + EXAMPLE_ID + " 的条目只是示范、不会被加载，把 id 改成别的名字即正式生效";
 	/** 正常补齐缺失键时的备份后缀：原文件复制成 {@code stations.json.bak}。 */
 	private static final String BACKUP_SUFFIX = ".bak";
 	/** 顶层整份文件无法解析时的备份后缀：{@code stations.json.broken.bak}。 */
@@ -468,8 +453,62 @@ public final class RadioStationRegistry {
 				// 预热失败不影响正确性：正式 reload 会自己再做一遍校验
 				SmileSRadio.LOGGER.debug("网络校验预热失败（reload 会自行重试）：{}", t.toString());
 			}
+			try {
+				preheatDurations();
+			} catch (Throwable t) {
+				// 预热失败不影响正确性：时间轴构建会照旧逐首扫盘（只是主线程慢一点）
+				SmileSRadio.LOGGER.debug("时长预热失败（reload 会自行重扫）：{}", t.toString());
+			}
 			onScanDone.accept(changed);
 		});
+	}
+
+	/**
+	 * 启动后的异步时长预热：丢给扫描线程，见 {@link #preheatDurations()}。
+	 *
+	 * <p>首次启动时 metadata.cache 还没有内容，第一次订阅构建时间轴仍会逐首
+	 * 扫盘；这里把扫描挪到后台，之后正常 reload/重启全部命中缓存。
+	 */
+	public static void kickDurationPreheat() {
+		SCAN_POOL.execute(() -> {
+			try {
+				preheatDurations();
+			} catch (Throwable t) {
+				SmileSRadio.LOGGER.debug("启动时长预热失败（不影响正确性）：{}", t.toString());
+			}
+		});
+	}
+
+	/**
+	 * 时长预热（后台）：把当前曲池里每首的<b>实际推流文件</b>扫一遍时长，
+	 * 写入 {@code cache/metadata.cache}（含整文件 SHA-256 校验，见
+	 * {@link AudioDuration#preheat}）。
+	 *
+	 * <p>正式 reload 后 {@code PlaylistTimeline.of()} 在主线程同步构建时，
+	 * {@code AudioDuration.millis()} 全部命中缓存——「50 首约 0.75~1.5 秒逐首
+	 * 扫盘卡主线程」的耗时被挪到这里的后台线程，主线程只剩毫秒级纯内存计算。
+	 *
+	 * <p>文件收集与时间轴同一口径：{@link #resolveTracks} →
+	 * {@code PlaylistTimeline.streamFileOf}（.ogg 映射到 baked .mp3，
+	 * 没有产物时原样返回——那种文件扫不出时长，预热跳过即可）。
+	 */
+	private static void preheatDurations() {
+		java.util.List<Path> actual = new java.util.ArrayList<>();
+		for (RadioStation station : stations) {
+			List<Path> tracks = resolveTracks(station);
+			if (tracks.isEmpty()) {
+				continue;
+			}
+			for (Path file : tracks) {
+				Path streamFile = radiosmile.radio.PlaylistTimeline.streamFileOf(file);
+				if (streamFile != null) {
+					actual.add(streamFile);
+				}
+			}
+		}
+		if (!actual.isEmpty()) {
+			AudioDuration.preheat(actual);
+		}
 	}
 
 	/**
@@ -794,6 +833,11 @@ public final class RadioStationRegistry {
 		addDefaultCacheLimit(root, patched);
 		addDefaultDownload(root, patched);
 		addDefaultStations(root, patched);
+		// 旧版本会把「_说明_*」注释键写进配置；说明已撤，加载时顺手清掉历史残留。
+		// 走 repaired 通道：备份原文件后写回，与格式修复同一条安全路径。
+		if (stripLegacyDescriptionKeys(root)) {
+			repaired = true;
+		}
 		// http_audio 不能套用上面三个 helper 的写法——它没有「单键缺失」这种半残状态可补：
 		// {@link HttpAudioConfig#fromJson} 要么整节读到、要么整节回退默认，
 		// 所以只有「整节缺失」才需要动手。而 addDefaultJson 是<b>无条件</b>
@@ -1114,15 +1158,6 @@ public final class RadioStationRegistry {
 			root.addProperty("ffmpeg", "");
 			changed = true;
 		}
-		if (!root.has("_说明_ffmpeg")) {
-			root.addProperty("_说明_ffmpeg", "ffmpeg 可执行文件的完整路径。留空则使用系统 PATH 里的 ffmpeg；"
-					+ "仅当服务器上 ffmpeg 不在 PATH、或需要指定某个特定版本时才填"
-					+ "（例如 C:\\tools\\ffmpeg\\bin\\ffmpeg.exe 或 /usr/local/bin/ffmpeg）");
-			// 说明文字同样按「键表里的一项」处理：缺了就补，补了就算一次变更。
-			// 否则会出现「内存里补了、文件里没写」的半生效状态——
-			// 下一次启动又要再补一遍，而且永远落不了盘。
-			changed = true;
-		}
 		if (changed && added != null) {
 			added.add("ffmpeg");
 		}
@@ -1147,22 +1182,6 @@ public final class RadioStationRegistry {
 			root.addProperty("targetLoudness", DEFAULT_TARGET_LOUDNESS);
 			changed = true;
 		}
-		if (!root.has("_说明_targetLoudness")) {
-			root.addProperty("_说明_targetLoudness",
-					"逐曲响度归一化的目标电平（LUFS），默认 " + DEFAULT_TARGET_LOUDNESS
-							+ "；填 0 或正数表示关闭。"
-							+ "开启后服务器会在预热阶段用 ffmpeg 实测每首曲目的响度，"
-							+ "结果存进 cache/loudness/（按文件哈希命名），播放时按"
-							+ "「目标电平 − 实测电平」自动换算增益下发，"
-							+ "多首不同母带的曲子响度就能对齐。"
-							+ "实测只在首次预热时做一次，改这个目标值立刻生效、不用重测；"
-							+ "要重测某首，删掉 cache/loudness/ 下对应条目再重载配置即可。"
-							+ "默认值 -19 是按网络电台的实测电平定的：本地曲目对齐网络电台，"
-							+ "网络电台本身原样透传、不做任何处理。"
-							+ "只衰减不放大——比目标还轻的曲子保持原电平，不会被抬起来");
-			// 缺说明也算一次变更，理由同 {@link #addDefaultFfmpeg}。
-			changed = true;
-		}
 		if (changed && added != null) {
 			added.add("targetLoudness");
 		}
@@ -1183,20 +1202,6 @@ public final class RadioStationRegistry {
 		boolean changed = false;
 		if (!root.has("cache_limit_mb")) {
 			root.addProperty("cache_limit_mb", 0);
-			changed = true;
-		}
-		if (!root.has("_说明_cache_limit_mb")) {
-			root.addProperty("_说明_cache_limit_mb",
-					"缓存总上限（MB）。填 0 或不填 = 按磁盘剩余空间自动决定，推荐保持 0。"
-							+ "自动规则：缓存最多占用「清理缓存后的可用空间」的 25%，"
-							+ "并且磁盘余量低于 800MB 时完全停止写入缓存（只在线播放）——"
-							+ "避免把磁盘写满导致 Minecraft 写存档失败。"
-							+ "空间越紧自动降质转码：128k → 96k → 64k。"
-							+ "超出上限的部分按「最后访问时间」从旧到新删除，"
-							+ "所以常听的曲子会被保留，久放不播的会先被清掉。"
-							+ "手动填一个数值可以压得更紧（例如 300），"
-							+ "但实际生效值不会超过可用空间的 60%，填再大也不会写满磁盘");
-			// 缺说明也算一次变更，理由同 {@link #addDefaultFfmpeg}。
 			changed = true;
 		}
 		if (changed && added != null) {
@@ -1224,29 +1229,8 @@ public final class RadioStationRegistry {
 			root.addProperty("max_concurrent_downloads", DownloadConfig.DEFAULT_MAX_CONCURRENT);
 			changed = true;
 		}
-		if (!root.has("_说明_max_concurrent_downloads")) {
-			root.addProperty("_说明_max_concurrent_downloads",
-					"同时下载的网络音频数量上限，默认 " + DownloadConfig.DEFAULT_MAX_CONCURRENT
-							+ "（可填 1~" + DownloadConfig.MAX_CONCURRENT_CAP + "）。"
-							+ "txt 播放列表里还没缓存的网络条目会在后台按**播放顺序**依次下载："
-							+ "先把下一个要播的拉下来，再顺着往后补。"
-							+ "并发太多会和正在播放的流抢带宽（听感是「一下载就卡」），"
-							+ "上行很小的机器建议调成 2~3；"
-							+ "带宽充足、列表几十首的机器可以调到 8~16，预热更快。"
-							+ "改完 /radio reload 立即生效，不用重启");
-			changed = true;
-		}
 		if (!root.has("fast_download")) {
 			root.addProperty("fast_download", DownloadConfig.DEFAULT_FAST);
-			changed = true;
-		}
-		if (!root.has("_说明_fast_download")) {
-			root.addProperty("_说明_fast_download",
-					"快速下载：默认 false。开启后把**单个文件**按上面的并发数等分成若干段，"
-							+ "用 HTTP Range 并行拉取（需要源站支持 Range，不支持会自动退回单流下载并打一条日志）。"
-							+ "代价是**不能边下边播**——分片按偏移写入，必须整首到齐才是完整文件，"
-							+ "所以开启后首次播放某首要等它整个下完；关闭时仍然是「下够 512KB 就先开播」。"
-							+ "宽带够、更在意「尽快把整个列表补齐」时再打开");
 			changed = true;
 		}
 		if (changed && added != null) {
@@ -1325,13 +1309,21 @@ public final class RadioStationRegistry {
 					+ "请把它改成一个 JSON 数组，每个元素是一个频道对象",
 					INDEX_NAME, STATIONS_KEY, root.get(STATIONS_KEY).getClass().getSimpleName());
 		}
-		if (!root.has(DESC_STATIONS_KEY)) {
-			root.addProperty(DESC_STATIONS_KEY, DESC_STATIONS);
-			changed = true;
-		}
 		if (changed && added != null) {
 			added.add(STATIONS_KEY);
 		}
+	}
+
+	/** 移除旧版本写进配置的「_说明_*」注释键（幂等）。有移除返回 {@code true}。 */
+	private static boolean stripLegacyDescriptionKeys(JsonObject root) {
+		boolean removed = false;
+		for (String key : List.copyOf(root.keySet())) {
+			if (key.startsWith("_说明_")) {
+				root.remove(key);
+				removed = true;
+			}
+		}
+		return removed;
 	}
 
 	/**
@@ -1374,17 +1366,6 @@ public final class RadioStationRegistry {
 		// 且只绑回环地址；用户自己写的这一节一个字都不动（见 {@link #prepareConfig}）。
 		HttpAudioConfig.addDefaultJson(root, DebugMode.verbose());
 
-		// 配置说明：写进文件本身，服主打开就能看懂，不必回来翻文档。
-		root.addProperty("_说明_播放模式", "mode 可选值见下面的示例条目；"
-				+ "单曲循环=block/false/0，列表循环=sequence/loop/true/1，随机播放=random");
-		root.addProperty("_说明_rate", "rate 是列表右侧显示的频率/档位，例如 FM90.7；不填显示 NETWORK");
-		root.addProperty("_说明_icon", "icon 可以写 icons/ 下的文件名，也可以直接写 http(s) 图片地址；"
-				+ "服务端会按客户端界面尺寸自动缩放并统一转成 PNG（远程图会缓存到 icons/.remote/）");
-		root.addProperty("_说明_txt", "file 也可以指向一个 .txt（每行一个本地文件或网络地址）；"
-				+ "txt 的第一行是打乱顺序开关：false/0=按顺序（默认），true/1=打乱");
-		root.addProperty("_说明_示例", "id 为 " + EXAMPLE_ID + " 的条目只是示范，不会被加载；"
-				+ "把 id 改成别的名字即生效");
-
 		JsonArray arr = new JsonArray();
 		arr.add(sampleStation(EXAMPLE_ID,
 				"示例1：单个音频｜单曲循环（mode=block，也可写 false / 0）",
@@ -1406,8 +1387,6 @@ public final class RadioStationRegistry {
 				"示例5：网络直播流（file 直接写 http 地址，不能写进 txt）",
 				EXAMPLE_ASSETS_DIR + "/webradio.png", "https://example.com/stream.mp3",
 				"block"));
-		// 说明紧挨着列表写：打开文件第一眼就能看到「这个数组是什么、每个元素要填什么」。
-		root.addProperty(DESC_STATIONS_KEY, DESC_STATIONS);
 		root.add(STATIONS_KEY, arr);
 
 		try {

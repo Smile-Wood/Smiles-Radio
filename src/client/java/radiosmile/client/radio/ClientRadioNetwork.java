@@ -328,11 +328,36 @@ public final class ClientRadioNetwork {
 							// 而不是死寂——死寂分不清"设备坏了"和"台没了"。
 							// stopForFailure 保留播放意图，底噪因此有依据持续响。
 						if (radiosmile.net.RadioNetworking.isHeadphonesPos(pos)) {
-							// 耳机订阅失败：直接安静地停掉，<b>不响底噪</b>。
-							// 底噪那套是给"收音机收不到信号"用的拟音；耳机这条
-							// 从来不会有"信号"可言（失败原因通常是没配对/没戴），
-							// 沙沙响反而像设备坏了。HeadphoneAudio 会自己重试。
-							radiosmile.client.audio.ClientAudioPlayer.stop(pos);
+							// 耳机订阅失败按原因分流（用户实测反馈：不存在的电台在耳机上
+							// 既没有"无信号"提示、也没有底噪——死寂分不清设备坏了还是台没了）：
+							//
+							//   UNKNOWN_STATION / TIMEOUT：<b>持续性故障</b>——
+							//     台不存在（永远不会有数据）或上游断了（短时间内回不来）。
+							//     复用 AutoSubscriber 耳机看门狗的同一套动作：
+							//     保留播放意图 + markFaultReported（打开混音器的
+							//     faultSignalAllowed）+ 全局归属底噪 + 随身听 HUD 提示。
+							//     显示必须走 WalkmanHud.showSignalLost()（自带 8 秒冷却），
+							//     不能走 markFault——它的显示收窄依赖方块实体，
+							//     虚拟坐标查不到区块会被收窄成 OK。
+							//
+							//   TOO_FAR / STOPPED：没戴耳机 / 没配对——这是"暂时不要"，
+							//     保持安静地停（原行为）：设备没毛病，沙沙响反而误导。
+							if ((status == radiosmile.net.AudioStatus.UNKNOWN_STATION
+									|| status == radiosmile.net.AudioStatus.TIMEOUT)
+									&& radiosmile.client.audio.ClientAudioPlayer.wantsStream(pos)) {
+								radiosmile.client.audio.PcmSink.INSTANCE.setPlaybackWanted(true);
+								radiosmile.client.audio.PcmSink.INSTANCE.markFaultReported();
+								// 底噪归属与看门狗同一规则：没有方块归属时才登记全局
+								// （归属是单一字段，见 PcmSink#hasNoiseBlockAnchor）。
+								if (!radiosmile.client.audio.PcmSink.INSTANCE.hasNoiseBlockAnchor()) {
+									radiosmile.client.audio.PcmSink.INSTANCE.setNetworkNoiseSource(null);
+								}
+								// 数据若真回来（台修好 / 重连成功），第一块音频让底噪自然淡出
+								radiosmile.client.audio.ClientAudioPlayer.noteFaultNoise(pos);
+								radiosmile.client.hud.WalkmanHud.showSignalLost();
+							} else {
+								radiosmile.client.audio.ClientAudioPlayer.stop(pos);
+							}
 						} else if (status == radiosmile.net.AudioStatus.TOO_FAR) {
 							radiosmile.client.audio.ClientAudioPlayer.stop(pos);
 						} else if (status == radiosmile.net.AudioStatus.TIMEOUT) {
