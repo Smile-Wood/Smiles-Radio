@@ -45,4 +45,8 @@ build-verify/audio/OUTPUT.txt
 
 # verification scratch (disassembled vanilla classes, compiled probes) - not published
 build-verify/
-.handover-en/
+.handover-en
+
+# local engineering notes - not published
+/HANDOVER*.md
+/docs//

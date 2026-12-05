@@ -368,14 +368,6 @@ Requires JDK 17+.
 
 ---
 
-## Developer documentation
-
-The engineering handover covers the architecture, network protocol, the audio pipeline and the
-pitfalls that have already been hit (English: [HANDOVER.md](HANDOVER.md), Chinese:
-[HANDOVER.zh-CN.md](HANDOVER.zh-CN.md)).
-
----
-
 ## License
 
 MIT — see [LICENSE](LICENSE).

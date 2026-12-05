@@ -355,13 +355,6 @@ https://example.com/song.mp3
 
 ---
 
-## 开发者文档
-
-开发交接文档记录了架构、网络协议、音频链路与已经踩过的坑
-（英文：[HANDOVER.md](HANDOVER.md)，中文：[HANDOVER.zh-CN.md](HANDOVER.zh-CN.md)）。
-
----
-
 ## 许可证
 
 MIT，详见 [LICENSE](LICENSE)。
