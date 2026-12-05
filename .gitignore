@@ -49,4 +49,7 @@ build-verify/
 
 # local engineering notes - not published
 /HANDOVER*.md
-/docs//
+/docs/
+
+# local mock server for API playlist testing - not published
+/mock-server/

@@ -55,7 +55,12 @@ public final class AudioFormatDetector {
 	public static String extensionOf(Path file) {
 		String ext = fromExtension(file);
 		if ("tmp".equals(ext) || ext.isEmpty()) {
-			// .tmp 缓存文件与无扩展名文件：一律看内容，不做扩展名猜测
+			// .tmp 缓存文件与无扩展名文件：一律看内容，不做扩展名猜测。
+			// 缓存目录里音频与网络 txt 共用 .tmp 后缀（统一命名），txt 是纯文本、
+			// 没有音频魔数，靠同名 .proof 的类型标记区分（见 RemoteTxtPlaylist）。
+			if (RemoteTxtPlaylist.isTxtCache(file)) {
+				return "txt";
+			}
 			return sniffContainer(file);
 		}
 		return ext;

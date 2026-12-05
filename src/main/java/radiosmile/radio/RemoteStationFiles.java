@@ -131,8 +131,33 @@ public final class RemoteStationFiles {
 		}
 	}
 
-	/** 单个频道的解析：已缓存就直接换代；否则先判定性质，是文件才下载。 */
+	/** 单个频道的解析：网络 txt 先落地，其余按文件/直播流判定。 */
 	private static void resolve(Task task) {
+		// <b>网络 txt 播放列表优先拦截</b>：file 写 http(s) 的 .txt 时，
+		// 它不是音频文件也不是直播流，而是「每行一个音频来源」的列表。
+		// 下载成本地 txt 后换代，后续解析/时间轴/预热全部走本地播放列表那条路
+		// （与 txt 里逐条网络地址的处理完全同构，见 RemoteTxtPlaylist）。
+		if (RemoteTxtPlaylist.isTxtUrl(task.url())) {
+			Path txt = RemoteTxtPlaylist.resolve(task.url());
+			if (txt == null) {
+				SmileSRadio.LOGGER.warn("网络播放列表下载失败，暂不切换：{}", task.url());
+				return;
+			}
+			if (!RadioStationRegistry.promoteRemoteFile(
+					task.stationId(), task.url(), txt)) {
+				SmileSRadio.debug("网络播放列表换代跳过（频道已变更）：{}", task.stationId());
+				return;
+			}
+			// 换代后清一次解析缓存：新 txt 的 quickHash 已变，旧解析结果必须失效。
+			// 其中每条网络地址会在下次 parse 时由 TxtPlaylist 自动排队下载，
+			// 不需要在这里额外预热（那是 load 阶段一次性做的事）。
+			TxtPlaylist.clearCache();
+			SmileSRadio.LOGGER.info("频道 {} 已切换为网络播放列表：{}",
+					task.stationId(), task.url());
+			refreshClients();
+			return;
+		}
+
 		Path cached = RemoteAudioCache.cachedFileIfValid(task.url(), true);
 		if (cached == null) {
 			RemoteMedia.Info info = RemoteMedia.probe(task.url());
