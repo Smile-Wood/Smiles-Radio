@@ -34,6 +34,15 @@ import radiosmile.radio.RadioStation;
 public class RadioScreen extends Screen {
 	private static final int ROW_HEIGHT = 20;
 	private static final int ROW_STEP = ROW_HEIGHT + 2;
+
+	/**
+	 * 滚动缓动速度（指数衰减的时间常数倒数）。越大越跟手。
+	 *
+	 * <p>14 是「明显有动画」的档位：滚一格大约 200ms 才停稳，连续滚起来会觉得拖沓。
+	 * 26 大约是它的一倍速 —— 大约 80ms 落位，仍然看得出是滑过去而不是瞬移。与库的
+	 * 配置界面共用这一个值，两边手感才一致。</p>
+	 */
+	private static final double EASE_SPEED = 26.0;
 	private static final int SCROLLBAR_WIDTH = 6;
 	/** 列表请求节流：避免界面重建时反复打网络。 */
 	private static long lastRequestMillis;
@@ -904,7 +913,7 @@ public class RadioScreen extends Screen {
 		if (this.draggingScrollbar || Math.abs(diff) < 0.5) {
 			this.easedScroll = this.targetScroll;
 		} else if (dt > 0.0) {
-			double alpha = 1.0 - Math.exp(-14.0 * Math.min(dt, 0.1));
+			double alpha = 1.0 - Math.exp(-EASE_SPEED * Math.min(dt, 0.1));
 			// 小数累积：剩余 1px 也照样逼近，不会像 int 累加那样卡死在中途。
 			this.easedScroll += diff * alpha;
 		}
